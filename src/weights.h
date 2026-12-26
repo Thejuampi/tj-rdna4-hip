@@ -4,6 +4,8 @@
 #include "gguf_reader.h"
 #include "safetensors.h"
 #include <array>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -50,6 +52,9 @@ struct LayerWeights {
 
 // Host-resident embedding table (mmap zero-copy, 0 VRAM).
 struct HostEmbed {
+  HostEmbed();
+  ~HostEmbed();
+
   bool is_bf16 = false;
   GgufFile gguf;
   const uint16_t* bf16 = nullptr; // [VOCAB, H] bf16 (GGUF)
@@ -61,6 +66,12 @@ struct HostEmbed {
   size_t row_bytes = 0;         // H * 3 / 8 = 2496
 
   void embed_rows(const int* ids, int T, float* out) const;
+  void close();
+
+private:
+  struct Bf16Pool;
+  mutable std::mutex rows_mutex_;
+  mutable std::unique_ptr<Bf16Pool> bf16_pool_;
 };
 
 struct ModelWeights {

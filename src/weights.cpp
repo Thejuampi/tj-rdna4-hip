@@ -1,6 +1,7 @@
 #include "weights.h"
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <thread>
 
@@ -20,31 +21,90 @@ static void fwht512_inplace(float* a) {
   }
 }
 
-void HostEmbed::embed_rows(const int* ids, int T, float* out) const {
-  if (is_bf16) {
-    auto do_bf16 = [&](int t) {
+namespace {
+struct Bf16Batch {
+  const uint16_t* bf16;
+  const int* ids;
+  float* out;
+  size_t rows;
+
+  void convert(size_t begin, size_t end) const {
+    for (size_t t = begin; t < end; ++t) {
       int row = ids[t];
       if (row < 0 || row >= VOCAB) row = 0;
       const uint16_t* src = bf16 + static_cast<size_t>(row) * H;
-      float* dst = out + static_cast<size_t>(t) * H;
+      float* dst = out + t * H;
       for (int k = 0; k < H; k++) {
         uint32_t u = static_cast<uint32_t>(src[k]) << 16;
         std::memcpy(dst + k, &u, 4);
       }
-    };
-    if (T <= 16) {
-      for (int t = 0; t < T; t++) do_bf16(t);
-      return;
     }
-    int nthreads = std::min(T, 8);
-    std::vector<std::thread> pool;
-    pool.reserve(nthreads);
-    for (int wi = 0; wi < nthreads; wi++) {
-      pool.emplace_back([&, wi]() {
-        for (int t = wi; t < T; t += nthreads) do_bf16(t);
+  }
+};
+} // namespace
+
+struct HostEmbed::Bf16Pool {
+  static constexpr size_t kWorkers = 4;
+  std::mutex mutex;
+  std::condition_variable_any ready;
+  std::condition_variable done;
+  Bf16Batch batch{};
+  size_t generation = 0;
+  size_t remaining = 0;
+  // Destroyed first, so stop-aware waits and joins also work on partial startup.
+  std::array<std::jthread, kWorkers> workers;
+
+  Bf16Pool() {
+    for (size_t i = 0; i < kWorkers; ++i) {
+      workers[i] = std::jthread([this, i](std::stop_token stop) {
+        size_t seen = 0;
+        std::unique_lock lock(mutex);
+        while (ready.wait(lock, stop, [&] { return generation != seen; })) {
+          seen = generation;
+          const auto job = batch;
+          lock.unlock();
+          job.convert(job.rows * i / kWorkers, job.rows * (i + 1) / kWorkers);
+          lock.lock();
+          if (--remaining == 0) done.notify_one();
+        }
       });
     }
-    for (auto& th : pool) th.join();
+  }
+
+  void run(const Bf16Batch& job) {
+    std::unique_lock lock(mutex);
+    batch = job;
+    remaining = kWorkers;
+    ++generation;
+    ready.notify_all();
+    done.wait(lock, [&] { return remaining == 0; });
+  }
+};
+
+HostEmbed::HostEmbed() = default;
+HostEmbed::~HostEmbed() = default;
+
+void HostEmbed::close() {
+  std::lock_guard lock(rows_mutex_);
+  bf16_pool_.reset();
+  file.close();
+  gguf.close();
+  bf16 = nullptr;
+  is_bf16 = false;
+}
+
+void HostEmbed::embed_rows(const int* ids, int T, float* out) const {
+  // Keep one batch in flight and its mapped table alive until every row is ready.
+  std::lock_guard lock(rows_mutex_);
+  if (is_bf16) {
+    if (T <= 0) return;
+    const Bf16Batch job{bf16, ids, out, static_cast<size_t>(T)};
+    if (T <= 16) {
+      job.convert(0, job.rows);
+      return;
+    }
+    if (!bf16_pool_) bf16_pool_ = std::make_unique<Bf16Pool>();
+    bf16_pool_->run(job);
     return;
   }
   auto do_row = [&](int t) {
@@ -255,6 +315,12 @@ bool ModelWeights::load_gguf(const std::string& gguf_path, hipModule_t mod, std:
   };
 
   size_t total_gpu_bytes = 0;
+  if (!upload_gguf_w("output.weight", g_head)) {
+    if (d_tmp) (void)hipFree(d_tmp);
+    return false;
+  }
+  if (d_tmp) { (void)hipFree(d_tmp); d_tmp = nullptr; cap_tmp = 0; }
+  total_gpu_bytes += embed.gguf.require("output.weight").nbytes;
   for (int li = 0; li < LAYERS; li++) {
     std::string pfx = "blk." + std::to_string(li) + ".";
     LayerWeights& L = layers[li];
@@ -278,12 +344,7 @@ bool ModelWeights::load_gguf(const std::string& gguf_path, hipModule_t mod, std:
     L.post_ffn_ln = upload_norm(pfx + "post_ffw_norm.weight", true);
   }
 
-  if (!upload_gguf_w("output.weight", g_head)) {
-    if (d_tmp) (void)hipFree(d_tmp);
-    return false;
-  }
   if (d_tmp) (void)hipFree(d_tmp);
-  total_gpu_bytes += embed.gguf.require("output.weight").nbytes;
   final_norm = upload_norm("output_norm.weight", false);
 
   std::vector<float> h_invf(HD / 2);
@@ -488,10 +549,7 @@ bool ModelWeights::load(const std::string& model_dir, hipModule_t mod, bool fp32
 void ModelWeights::free_all() {
   for (void* p : gpu_allocs) { if (p) (void)hipFree(p); }
   gpu_allocs.clear();
-  embed.file.close();
-  embed.gguf.close();
-  embed.bf16 = nullptr;
-  embed.is_bf16 = false;
+  embed.close();
   is_gguf = false;
 }
 

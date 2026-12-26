@@ -50,7 +50,7 @@ if (-not $KernelsOnly) {
   $t0 = [Diagnostics.Stopwatch]::StartNew()
   $hArgs = @(
     "--target=x86_64-pc-windows-msvc",
-    "-O2", "-std=c++20", "-DNDEBUG",
+    "-O3", "-march=native", "-std=c++20", "-DNDEBUG",
     "-D__HIP_PLATFORM_AMD__=1",
     "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX",
     "-I", (Join-Path $root "src"),

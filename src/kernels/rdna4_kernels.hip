@@ -155,21 +155,38 @@ extern "C" __global__ void repack_p2perm_gs(const uint8_t* __restrict__ q2,
   }
 }
 
+// DPP16 row_xmask exchanges bits within each 16-lane row.
+template<int CTRL>
+__device__ __forceinline__ float pre16_xor(float x) {
+  int bits = __builtin_bit_cast(int, x);
+  return __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(bits, CTRL, 0xf, 0xf, false));
+}
+
+// RMSNorm and draft attention reduce in descending XOR order. Only XOR16
+// crosses a DPP row boundary.
+__device__ __forceinline__ float wave32_sum_xor(float v) {
+  v += __shfl_xor_sync(0xFFFFFFFFull, v, 16);
+  v += pre16_xor<0x168>(v);
+  v += pre16_xor<0x164>(v);
+  v += pre16_xor<0x162>(v);
+  v += pre16_xor<0x161>(v);
+  return v;
+}
+
 // =========================================================================
 // 2. Norms, elementwise, fused QK-norm + RoPE + K/native-Vt write
 // =========================================================================
 __device__ __forceinline__ float block_reduce_sum_shfl(float v) {
-  const unsigned long long M = 0xFFFFFFFFull;
-  #pragma unroll
-  for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(M, v, off);
+  v = wave32_sum_xor(v);
   __shared__ float sh[8];
   int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   if (lane == 0) sh[warp] = v;
   __syncthreads();
   float sum = (warp == 0 && lane < 8) ? sh[lane] : 0.f;
   if (warp == 0) {
-    #pragma unroll
-    for (int off = 4; off > 0; off >>= 1) sum += __shfl_xor_sync(M, sum, off);
+    sum += pre16_xor<0x164>(sum);
+    sum += pre16_xor<0x162>(sum);
+    sum += pre16_xor<0x161>(sum);
     if (lane == 0) sh[0] = sum;
   }
   __syncthreads();
@@ -1247,6 +1264,23 @@ extern "C" __global__ void gemm_q4_i8_sk128_f32(const int8_t* qa, const float* a
 // Both PAGE_TOKENS=256 and WINP=2304 are exact multiples of 64, so EVERY
 // 64-key tile [kb0, kb0+63] is 100% contiguous in K AND Vt!
 // =========================================================================
+// Both softmax reductions use ascending XOR order within a 16-lane row.
+__device__ __forceinline__ float softmax_row_max(float v) {
+  v = fmaxf(v, pre16_xor<0x161>(v));
+  v = fmaxf(v, pre16_xor<0x162>(v));
+  v = fmaxf(v, pre16_xor<0x164>(v));
+  v = fmaxf(v, pre16_xor<0x168>(v));
+  return v;
+}
+
+__device__ __forceinline__ float softmax_row_sum(float v) {
+  v += pre16_xor<0x161>(v);
+  v += pre16_xor<0x162>(v);
+  v += pre16_xor<0x164>(v);
+  v += pre16_xor<0x168>(v);
+  return v;
+}
+
 extern "C" __global__ void __launch_bounds__(256, 2)
 attention_vt_sk(const float* __restrict__ Q,
                 const _Float16* __restrict__ Kb,
@@ -1298,6 +1332,8 @@ attention_vt_sk(const float* __restrict__ Q,
       bool full_tile = (kb0 >= clo) && (kb0 + 31 <= chi);
       int off0 = full_tile ? c : (min(max(kb0 + c, clo), chi) - kb0);
       int off1 = full_tile ? (16 + c) : (min(max(kb0 + 16 + c, clo), chi) - kb0);
+      // Bound live fragments to pairs without adding thread synchronization.
+      #pragma unroll
       for (int u = 0; u < 8; u++) {
         int kp = u * 16 + h * 8;
         float4 fa = *(const float4*)(qrow + kp), fb = *(const float4*)(qrow + kp + 4);
@@ -1307,6 +1343,7 @@ attention_vt_sk(const float* __restrict__ Q,
         half8 Kf1 = *(const half8*)(K_tile + off1 * KV_DIM + kp);
         accS0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(Qf, Kf0, accS0);
         accS1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(Qf, Kf1, accS1);
+        if (u & 1) __builtin_amdgcn_sched_barrier(0);
       }
       bool v0 = full_tile || (kb0 + c >= clo && kb0 + c <= chi);
       bool v1 = full_tile || (kb0 + 16 + c >= clo && kb0 + 16 + c <= chi);
@@ -1318,9 +1355,7 @@ attention_vt_sk(const float* __restrict__ Q,
 
       #pragma unroll
       for (int i = 0; i < 8; i++) {
-        float v = fmaxf(accS0[i], accS1[i]);
-        #pragma unroll
-        for (int off_s = 1; off_s < 16; off_s <<= 1) v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFull, v, off_s));
+        float v = softmax_row_max(fmaxf(accS0[i], accS1[i]));
         float nm = fmaxf(m[i], v);
         float sf = (m[i] > -1e29f) ? exp2f((m[i] - nm) * LOG2E) : 0.f;
         m[i] = nm;
@@ -1329,20 +1364,23 @@ attention_vt_sk(const float* __restrict__ Q,
         for (int d = 0; d < 8; d++) accO[d][i] *= sf;
         float p0 = (v > -1e29f) ? exp2f((accS0[i] - nm) * LOG2E) : 0.f;
         float p1 = (v > -1e29f) ? exp2f((accS1[i] - nm) * LOG2E) : 0.f;
-        float ss = p0 + p1;
-        #pragma unroll
-        for (int off_s = 1; off_s < 16; off_s <<= 1) ss += __shfl_xor_sync(0xFFFFFFFFull, ss, off_s);
-        l[i] += ss;
+        l[i] += softmax_row_sum(p0 + p1);
         Psh_w[(h * 8 + i) * 32 + c] = (_Float16)p0;
         Psh_w[(h * 8 + i) * 32 + 16 + c] = (_Float16)p1;
+        if (i & 1) __builtin_amdgcn_sched_barrier(0);
       }
       __syncwarp();
       half8 Pf0 = *(const half8*)&Psh_w[c * 32 + h * 8];
       half8 Pf1 = *(const half8*)&Psh_w[c * 32 + 16 + h * 8];
+      const _Float16* Vt_lane = Vt_tile + (int64_t)c * vt_stride + h * 8;
+      #pragma unroll
       for (int dt = 0; dt < 8; dt++) {
-        const _Float16* Vt_row = Vt_tile + (int64_t)(dt * 16 + c) * vt_stride;
-        accO[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(Pf0, *(const half8*)(Vt_row + h * 8), accO[dt]);
-        accO[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(Pf1, *(const half8*)(Vt_row + 16 + h * 8), accO[dt]);
+        const _Float16* Vt_row = Vt_lane + (int64_t)(dt * 16) * vt_stride;
+        half8 V0 = *(const half8*)Vt_row;
+        half8 V1 = *(const half8*)(Vt_row + 16);
+        accO[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(Pf0, V0, accO[dt]);
+        accO[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(Pf1, V1, accO[dt]);
+        if (dt & 1) __builtin_amdgcn_sched_barrier(0);
       }
       __syncwarp();
     }
@@ -1374,13 +1412,6 @@ attention_vt_sk(const float* __restrict__ Q,
 }
 
 // Multi-query tiled prefill attention (16 queries x 32 keys per wave).
-// DPP16 row_xmask exchanges bits within each 16-lane softmax row.
-template<int CTRL>
-__device__ __forceinline__ float pre16_xor(float x) {
-  int bits = __builtin_bit_cast(int, x);
-  return __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(bits, CTRL, 0xf, 0xf, false));
-}
-
 extern "C" __global__ void __launch_bounds__(256, 2)
 attention_vt_pre16(const float* __restrict__ Q,
                    const _Float16* __restrict__ Kb,
@@ -1488,11 +1519,7 @@ attention_vt_pre16(const float* __restrict__ Q,
 
     #pragma unroll
     for (int i = 0; i < 8; i++) {
-      float v = fmaxf(accS0[i], accS1[i]);
-      v = fmaxf(v, pre16_xor<0x161>(v));
-      v = fmaxf(v, pre16_xor<0x162>(v));
-      v = fmaxf(v, pre16_xor<0x164>(v));
-      v = fmaxf(v, pre16_xor<0x168>(v));
+      float v = softmax_row_max(fmaxf(accS0[i], accS1[i]));
       float nm = fmaxf(m[i], v);
       float sf = (m[i] > -1e29f) ? exp2f((m[i] - nm) * LOG2E) : 0.f;
       m[i] = nm;
@@ -1501,14 +1528,10 @@ attention_vt_pre16(const float* __restrict__ Q,
       for (int d = 0; d < 8; d++) accO[d][i] *= sf;
       float p0 = (v > -1e29f) ? exp2f((accS0[i] - nm) * LOG2E) : 0.f;
       float p1 = (v > -1e29f) ? exp2f((accS1[i] - nm) * LOG2E) : 0.f;
-      float ss = p0 + p1;
-      ss += pre16_xor<0x161>(ss);
-      ss += pre16_xor<0x162>(ss);
-      ss += pre16_xor<0x164>(ss);
-      ss += pre16_xor<0x168>(ss);
-      l[i] += ss;
+      l[i] += softmax_row_sum(p0 + p1);
       Psh_w[(h * 8 + i) * 32 + c] = (_Float16)p0;
       Psh_w[(h * 8 + i) * 32 + 16 + c] = (_Float16)p1;
+      if (i & 1) __builtin_amdgcn_sched_barrier(0);
     }
     __syncwarp();
     half8 Pf0 = *(const half8*)&Psh_w[c * 32 + h * 8];
@@ -1552,14 +1575,23 @@ extern "C" __global__ void attention_merge_gqa(const float* __restrict__ pacc,
   int tok = blockIdx.x >> 5, head = blockIdx.x & 31, d = threadIdx.x;
   int64_t stride = (int64_t)T * HEADS;
   int64_t base0 = (int64_t)tok * HEADS + head;
+  // The 128-thread block handles S = 32 or 128. Reuse each maximum's
+  // slot for its weight once the sequential maximum pass has finished.
+  if (d < S) {
+    sh_w[d] = pm[d * stride + base0];
+    sh_w[128 + d] = pl[d * stride + base0];
+  }
+  __syncthreads();
   if (d == 0) {
     float gm = -1e30f;
-    for (int s = 0; s < S; s++) gm = fmaxf(gm, pm[s * stride + base0]);
+    #pragma unroll 2
+    for (int s = 0; s < S; s++) gm = fmaxf(gm, sh_w[s]);
     float den = 0.f;
+    #pragma unroll 2
     for (int s = 0; s < S; s++) {
-      float w = (pm[s * stride + base0] > -1e29f) ? exp2f((pm[s * stride + base0] - gm) * LOG2E) : 0.f;
+      float w = (sh_w[s] > -1e29f) ? exp2f((sh_w[s] - gm) * LOG2E) : 0.f;
       sh_w[s] = w;
-      den += w * pl[s * stride + base0];
+      den += w * sh_w[128 + s];
     }
     sh_den = (den > 0.f) ? (1.0f / den) : 0.f;
   }
@@ -1567,6 +1599,7 @@ extern "C" __global__ void attention_merge_gqa(const float* __restrict__ pacc,
   float acc = 0.f;
   int64_t o_stride = (int64_t)T * Q_DIM;
   int64_t o_base = (int64_t)tok * Q_DIM + head * HD + d;
+  #pragma unroll 2
   for (int s = 0; s < S; s++) acc += sh_w[s] * pacc[s * o_stride + o_base];
   out[o_base] = acc * sh_den;
 }
@@ -1706,14 +1739,12 @@ extern "C" __global__ void draft_att2(const float* __restrict__ q,
   float qv[4] = {qp[0], qp[1], qp[2], qp[3]};
   int koff = (h >> 2) * 128 + lane * 4;
   float m = -INFINITY, z = 0.f, y[4] = {};
-  const unsigned long long M = 0xFFFFFFFFull;
   for (int j = j0; j < j1; j++) {
     int slot = j % 2064;
     union { uint2 u; _Float16 h[4]; } kp, vp;
     kp.u = *(const uint2*)(K + slot * 1024 + koff);
     float s = qv[0] * (float)kp.h[0] + qv[1] * (float)kp.h[1] + qv[2] * (float)kp.h[2] + qv[3] * (float)kp.h[3];
-    #pragma unroll
-    for (int sh = 16; sh > 0; sh >>= 1) s += __shfl_xor_sync(M, s, sh);
+    s = wave32_sum_xor(s);
     s *= ATTN_SCALE;
     float nm = fmaxf(m, s), a = exp2f((m - nm) * LOG2E), b = exp2f((s - nm) * LOG2E);
     z = z * a + b; m = nm;
@@ -1744,11 +1775,12 @@ extern "C" __global__ void draft_att2(const float* __restrict__ q,
   }
 }
 
-extern "C" __global__ void gemm_q4_i8_r128_f32(const int8_t* __restrict__ qa,
-                                               const float* __restrict__ ascales,
-                                               const uint8_t* __restrict__ q,
-                                               const float* __restrict__ s,
-                                               float* __restrict__ y, int T, int rows, int K) {
+extern "C" __global__ void __launch_bounds__(256, 1)
+gemm_q4_i8_r128_f32(const int8_t* __restrict__ qa,
+                    const float* __restrict__ ascales,
+                    const uint8_t* __restrict__ q,
+                    const float* __restrict__ s,
+                    float* __restrict__ y, int T, int rows, int K) {
   __shared__ int8_t Bsh[64 * 136];
   __shared__ float assh[64];
   __shared__ float wssh[128 * 2];
@@ -1804,11 +1836,12 @@ extern "C" __global__ void gemm_q4_i8_r128_f32(const int8_t* __restrict__ qa,
   }
 }
 
-extern "C" __global__ void gemm_q4_i8_r128_f16(const int8_t* __restrict__ qa,
-                                               const float* __restrict__ ascales,
-                                               const uint8_t* __restrict__ q,
-                                               const _Float16* __restrict__ s,
-                                               float* __restrict__ y, int T, int rows, int K) {
+extern "C" __global__ void __launch_bounds__(256, 1)
+gemm_q4_i8_r128_f16(const int8_t* __restrict__ qa,
+                    const float* __restrict__ ascales,
+                    const uint8_t* __restrict__ q,
+                    const _Float16* __restrict__ s,
+                    float* __restrict__ y, int T, int rows, int K) {
   __shared__ int8_t Bsh[64 * 136];
   __shared__ float assh[64];
   __shared__ float wssh[128 * 2];

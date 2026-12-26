@@ -222,7 +222,7 @@ bool DFlashDraft::load_gguf(Engine& eng, const std::string& path, std::string* e
     // Native Q4_K, including the original scale/min bits. Q and K already
     // use the split-half row order consumed by draft_norm_rope.
     w->format = DraftLinear::Q4_K;
-    int nsb = w->K / 256, words = ggml_type_info(t->type).block_bytes / 2;
+    int nsb = w->K / 256;
     size_t stride = t->nbytes / w->rows;
     int chunk = static_cast<int>(staging_bytes / stride) & ~15;
     for (int r = 0; r < w->rows; r += chunk) {
@@ -230,8 +230,9 @@ bool DFlashDraft::load_gguf(Engine& eng, const std::string& path, std::string* e
       size_t bytes = rows * stride;
       uint8_t* dst = w->data + r * stride;
       CK_HIP(hipMemcpyAsync(d_feats_, t->data + r * stride, bytes, hipMemcpyHostToDevice, eng.stream()));
-      void* args[] = {&d_feats_, &dst, &rows, &nsb, &words};
-      eng.launch_kernel("repack_ggml_r16", static_cast<int>((bytes / 2 + 255) / 256), 1, 1, 256, args);
+      int groups = (rows / 16) * nsb;
+      void* args[] = {&d_feats_, &dst, &nsb, &groups};
+      eng.launch_kernel("draft_repack_q4_k", (groups + 7) / 8, 1, 1, 256, args);
     }
   }
   // Do not feed packed weight bytes to the graph warmup on reload.
@@ -277,11 +278,14 @@ bool DFlashDraft::load(Engine& eng, const std::string& path, std::string* err) {
     }
   }
   auto fb = [&](size_t n, size_t m) { return static_cast<float*>(galloc(n * m * 4, gpu_allocs_)); };
-  d_dx_ = fb(16, H); d_du_ = fb(16, H); d_du2_ = fb(16, H); d_dd_ = fb(16, 1664);
-  d_dq_ = fb(16, 4096); d_dkn_ = fb(16, 1024); d_dk_ = fb(16, 1024); d_dv_ = fb(16, 1024);
-  d_da_ = fb(16, 4096); d_dout_ = fb(16, H); d_dco_ = fb(16, H);
-  d_dm1_ = fb(16, INTER); d_dm2_ = fb(16, INTER); d_dz_ = fb(16, H);
-  d_dact_ = gguf ? nullptr : fb(16, INTER);
+  d_dx_ = fb(16, H); d_du_ = fb(16, H); d_dd_ = fb(16, 1664);
+  d_dq_ = fb(16, 4096); d_dout_ = fb(16, H);
+  d_dm1_ = fb(16, INTER); d_dz_ = fb(16, H);
+  auto npz_tmp = [&](int n) { return gguf ? nullptr : fb(16, n); };
+  d_da_ = npz_tmp(4096);
+  d_du2_ = npz_tmp(H); d_dco_ = npz_tmp(H);
+  d_dkn_ = npz_tmp(1024); d_dk_ = npz_tmp(1024); d_dv_ = npz_tmp(1024);
+  d_dm2_ = npz_tmp(INTER); d_dact_ = npz_tmp(INTER);
   d_denc_ = fb(maxt_, H); d_dencn_ = fb(maxt_, H);
   d_dkraw_ = fb(maxt_, 1024); d_dknI_ = fb(maxt_, 1024); d_dvraw_ = fb(maxt_, 1024);
   // GGUF maxima are 8 splits of [16,H] and 4 splits of [max_t,1024].
@@ -344,15 +348,14 @@ void DFlashDraft::run_npz_gemm(Engine& eng, const DraftLinear& w, float* out, in
   eng.launch_kernel("gemm_q4_i8_r128_f32", (rows + 127) / 128, (T + 63) / 64, 1, 256, ag);
 }
 
-void DFlashDraft::run_gguf_linear(Engine& eng, const DraftLinear& w, float* xin, float* out,
+int DFlashDraft::run_gguf_linear(Engine& eng, const DraftLinear& w, float* xin, float* out,
                                    int T, bool prepared) {
   int K = w.K, rows = w.rows, splits;
   uint8_t* data = w.data;
   if (w.format == DraftLinear::BF16) {
     // Only the two 16-token convolution projections per block use BF16.
     splits = H / 512;
-    void* ap[] = {&xin, &d_half_};
-    eng.launch_kernel("draft_bf16_input", 16 * H / (8 * 256), 1, 1, 256, ap);
+    // draft_rms_bf16 also emits the BF16 residual tiles.
     void* ag[] = {&d_half_, &data, &d_part_};
     eng.launch_kernel("draft_bf16_conv_proj", rows / 128, 1, splits, 256, ag);
   } else {
@@ -363,7 +366,7 @@ void DFlashDraft::run_gguf_linear(Engine& eng, const DraftLinear& w, float* xin,
     float* dst = splits == 1 ? out : d_part_;
     if (T == 1) {
       void* ag[] = {&xin, &data, &dst, &rows, &K, &splits};
-      eng.launch_kernel("ggml_gemv_sk_Q4_K", rows / 128, splits, 1, 256, ag);
+      eng.launch_kernel("draft_gemv_q4_k", rows / 128, splits, 1, 256, ag);
     } else {
       if (!prepared) {
         int n = T * K;
@@ -372,16 +375,20 @@ void DFlashDraft::run_gguf_linear(Engine& eng, const DraftLinear& w, float* xin,
       }
       void* ag[] = {&d_half_, &data, &dst, &T, &rows, &K, &splits};
       if (T <= 16)
-        eng.launch_kernel("ggml_gemm_v16_sk_Q4_K", rows / 128, 1, splits, 256, ag);
+        eng.launch_kernel("draft_gemm_v16_q4_k", rows / 128, 1, splits, 256, ag);
       else
-        eng.launch_kernel("ggml_gemm_pre64_Q4_K", (rows / 64) * ((T + 255) / 256), splits, 1, 256, ag);
+        eng.launch_kernel("draft_gemm_pre64_q4_k", rows / 64, splits, (T + 255) / 256, 256, ag);
     }
   }
-  if (splits > 1) {
+  if (out != d_part_ && splits > 1) {
     int total = T * rows;
     void* args[] = {&d_part_, &out, &total, &splits};
-    eng.launch_kernel("sum_partials", (total / 4 + 255) / 256, 1, 1, 256, args);
+    if (w.format == DraftLinear::BF16)
+      eng.launch_kernel("draft_bf16_sum13", total / 256, 1, 1, 256, args);
+    else
+      eng.launch_kernel("sum_partials", (total / 4 + 255) / 256, 1, 1, 256, args);
   }
+  return splits;
 }
 
 void DFlashDraft::run_lin(Engine& eng, const DraftLinear& w, float* xin, float* out, int T, bool prepared) {
@@ -436,57 +443,85 @@ void DFlashDraft::run_propose_body(Engine& eng) {
   int conv_grid = (16 * H + 255) / 256;
   int side0 = 0, side1 = 1, h32 = 32, h8 = 8, n_xh = 16 * H, n_act = 16 * INTER;
 
+  auto conv_in = [&](float* norm, const DraftLinear& proj, float* base) {
+    if (gguf) {
+      float eps = RMS_EPS;
+      void* ar[] = {&d_dx_, &norm, &d_du_, &d_half_, &eps};
+      eng.launch_kernel("draft_rms_bf16", 16, 1, 1, 256, ar);
+      run_gguf_linear(eng, proj, nullptr, d_dd_, 16, true);
+      void* ac[] = {&d_du_, &d_dd_, &base, &d_half_};
+      eng.launch_kernel("draft_conv_half", conv_grid, 1, 1, 256, ac);
+    } else {
+      run_rms(eng, d_dx_, norm, d_du_, 16);
+      run_lin(eng, proj, d_du_, d_dd_, 16);
+      void* ac[] = {&d_du_, &d_dd_, &base, &d_du2_, &side0};
+      eng.launch_kernel("draft_conv", conv_grid, 1, 1, 256, ac);
+    }
+  };
+  auto conv_out = [&](float* base) {
+    if (gguf) {
+      void* ac[] = {&d_dout_, &d_dd_, &base, &d_dx_};
+      eng.launch_kernel("draft_conv_add", conv_grid, 1, 1, 256, ac);
+    } else {
+      void* ac[] = {&d_dout_, &d_dd_, &base, &d_dco_, &side1};
+      eng.launch_kernel("draft_conv", conv_grid, 1, 1, 256, ac);
+      void* aa[] = {&d_dx_, &d_dco_, &n_xh};
+      eng.launch_kernel("add_into", conv_grid, 1, 1, 256, aa);
+    }
+  };
+  auto parts = [&](const DraftLinear& proj) {
+    return run_gguf_linear(eng, proj, nullptr, d_part_, 16, true);
+  };
+
   for (int i = 0; i < 5; i++) {
     DraftLayer& L = layers_[i];
-    run_rms(eng, d_dx_, L.attn_norm, d_du_, 16);
-    run_lin(eng, L.attn_conv_proj, d_du_, d_dd_, 16);
-    void* ac0[] = {&d_du_, &d_dd_, &L.attn_conv_base, &d_du2_, &side0};
-    eng.launch_kernel("draft_conv", conv_grid, 1, 1, 256, ac0);
-
-    run_lin(eng, L.q, d_du2_, d_dq_, 16);
-    void* arq[] = {&d_dq_, &L.attn_q_norm, &invf_, &d_dq_, &d_pos_, &h32};
-    eng.launch_kernel("draft_norm_rope", 16 * 32, 1, 1, 128, arq);
-
-    // GGUF shares the same FP16 input across Q/K/V and across gate/up.
-    run_lin(eng, L.k, d_du2_, d_dk_, 16, gguf);
-    void* ark[] = {&d_dk_, &L.attn_k_norm, &invf_, &d_dkn_, &d_pos_, &h8};
-    eng.launch_kernel("draft_norm_rope", 16 * 8, 1, 1, 128, ark);
-    void* ask[] = {&d_dkn_, &kvK_[i], &d_pos_};
-    eng.launch_kernel("draft_store", 64, 1, 1, 256, ask);
-
-    run_lin(eng, L.v, d_du2_, d_dv_, 16, gguf);
-    void* asv[] = {&d_dv_, &kvV_[i], &d_pos_};
-    eng.launch_kernel("draft_store", 64, 1, 1, 256, asv);
-
-    void* aat[] = {&d_dq_, &kvK_[i], &kvV_[i], &d_da_, &d_pos_};
-    eng.launch_kernel("draft_att2", 512, 1, 1, 256, aat);
-
-    run_lin(eng, L.o, d_da_, d_dout_, 16);
-    void* ac1[] = {&d_dout_, &d_dd_, &L.attn_conv_base, &d_dco_, &side1};
-    eng.launch_kernel("draft_conv", conv_grid, 1, 1, 256, ac1);
-    void* aa1[] = {&d_dx_, &d_dco_, &n_xh};
-    eng.launch_kernel("add_into", conv_grid, 1, 1, 256, aa1);
-
-    run_rms(eng, d_dx_, L.ffn_norm, d_du_, 16);
-    run_lin(eng, L.ffn_conv_proj, d_du_, d_dd_, 16);
-    void* ac2[] = {&d_du_, &d_dd_, &L.ffn_conv_base, &d_du2_, &side0};
-    eng.launch_kernel("draft_conv", conv_grid, 1, 1, 256, ac2);
-
-    run_lin(eng, L.gate, d_du2_, d_dm1_, 16);
-    run_lin(eng, L.up, d_du2_, d_dm2_, 16, gguf);
+    conv_in(L.attn_norm, L.attn_conv_proj, L.attn_conv_base);
     if (gguf) {
-      void* asil[] = {&d_dm1_, &d_dm2_, &d_half_, &n_act};
-      eng.launch_kernel("silu_mul_f16", (n_act + 255) / 256, 1, 1, 256, asil);
+      // Q/K/V share the converted convolution output. Consume each partial
+      // buffer before the following projection overwrites it.
+      _Float16* no_k = nullptr;
+      float* no_q = nullptr;
+      int sq = parts(L.q);
+      void* aq[] = {&d_part_, &L.attn_q_norm, &invf_, &d_dq_, &no_k, &d_pos_, &h32, &sq};
+      eng.launch_kernel("draft_sum_rope", 16 * 32, 1, 1, 128, aq);
+      int sk = parts(L.k);
+      void* ak[] = {&d_part_, &L.attn_k_norm, &invf_, &no_q, &kvK_[i], &d_pos_, &h8, &sk};
+      eng.launch_kernel("draft_sum_rope", 16 * 8, 1, 1, 128, ak);
+      int sv = parts(L.v);
+      void* av[] = {&d_part_, &kvV_[i], &d_pos_, &sv};
+      eng.launch_kernel("draft_sum_store", 64, 1, 1, 256, av);
+    } else {
+      run_lin(eng, L.q, d_du2_, d_dq_, 16);
+      void* arq[] = {&d_dq_, &L.attn_q_norm, &invf_, &d_dq_, &d_pos_, &h32};
+      eng.launch_kernel("draft_norm_rope", 16 * 32, 1, 1, 128, arq);
+      run_lin(eng, L.k, d_du2_, d_dk_, 16);
+      void* ark[] = {&d_dk_, &L.attn_k_norm, &invf_, &d_dkn_, &d_pos_, &h8};
+      eng.launch_kernel("draft_norm_rope", 16 * 8, 1, 1, 128, ark);
+      void* ask[] = {&d_dkn_, &kvK_[i], &d_pos_};
+      eng.launch_kernel("draft_store", 64, 1, 1, 256, ask);
+      run_lin(eng, L.v, d_du2_, d_dv_, 16);
+      void* asv[] = {&d_dv_, &kvV_[i], &d_pos_};
+      eng.launch_kernel("draft_store", 64, 1, 1, 256, asv);
+    }
+    void* aat[] = {&d_dq_, &kvK_[i], &kvV_[i], gguf ? (void*)&d_half_ : (void*)&d_da_, &d_pos_};
+    eng.launch_kernel(gguf ? "draft_att_half" : "draft_att2", 512, 1, 1, 256, aat);
+    run_lin(eng, L.o, d_da_, d_dout_, 16, gguf);
+    conv_out(L.attn_conv_base);
+
+    conv_in(L.ffn_norm, L.ffn_conv_proj, L.ffn_conv_base);
+    run_lin(eng, L.gate, d_du2_, d_dm1_, 16, gguf);
+    if (gguf) {
+      int su = parts(L.up);
+      void* asil[] = {&d_dm1_, &d_part_, &d_half_, &n_act, &su};
+      eng.launch_kernel("draft_sum_silu", n_act / 256, 1, 1, 256, asil);
       run_lin(eng, L.down, nullptr, d_dout_, 16, true);
     } else {
+      run_lin(eng, L.up, d_du2_, d_dm2_, 16);
       void* asil[] = {&d_dm1_, &d_dm2_, &d_dact_, &n_act};
       eng.launch_kernel("silu_mul", (n_act + 255) / 256, 1, 1, 256, asil);
       run_lin(eng, L.down, d_dact_, d_dout_, 16);
     }
-    void* ac3[] = {&d_dout_, &d_dd_, &L.ffn_conv_base, &d_dco_, &side1};
-    eng.launch_kernel("draft_conv", conv_grid, 1, 1, 256, ac3);
-    void* aa2[] = {&d_dx_, &d_dco_, &n_xh};
-    eng.launch_kernel("add_into", conv_grid, 1, 1, 256, aa2);
+    conv_out(L.ffn_conv_base);
   }
 
   run_rms(eng, d_dx_, output_norm_, d_dz_, 16);

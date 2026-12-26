@@ -59,7 +59,8 @@ private:
   void run_inject_body(Engine& eng, int T);
   void run_propose_body(Engine& eng);
   void run_npz_gemm(Engine& eng, const DraftLinear& w, float* out, int T);
-  void run_gguf_linear(Engine& eng, const DraftLinear& w, float* xin, float* out, int T, bool prepared);
+  // Passing d_part_ as output leaves split-K results for a fused consumer.
+  int run_gguf_linear(Engine& eng, const DraftLinear& w, float* xin, float* out, int T, bool prepared);
   void run_lin(Engine& eng, const DraftLinear& w, float* xin, float* out, int T, bool prepared = false);
   void run_rms(Engine& eng, float* x, float* w, float* y, int T);
 

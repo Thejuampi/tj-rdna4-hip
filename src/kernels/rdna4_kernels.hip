@@ -2276,3 +2276,4 @@ gemm_q4_i8_r128_f16(const int8_t* __restrict__ qa,
 
 #include "ggml_kernels.hip"
 #include "prefill_fused.hip"
+#include "draft_fast.hip"

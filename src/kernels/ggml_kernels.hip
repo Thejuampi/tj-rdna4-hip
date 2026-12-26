@@ -1664,11 +1664,14 @@ __device__ __forceinline__ __attribute__((convergent)) void pre64_lds_barrier() 
   __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 }
 
+enum class Pre64Out { Plain, SiluPack, SigPack };
+
 // Full 64x256 tile, no split-K. Each wave owns all 64 rows for 32 tokens.
-template <int QT>
+template <int QT, Pre64Out Mode = Pre64Out::Plain, typename Out>
 __device__ __forceinline__ void ggml_gemm_pre64_direct_impl(const _Float16* __restrict__ xh,
                                                             const uint8_t* __restrict__ w,
-                                                            float* __restrict__ y, int rows, int K) {
+                                                            Out* __restrict__ y, int rows, int K,
+                                                            const float* __restrict__ other = nullptr) {
   __shared__ alignas(16) _Float16 Ash[2][64 * 64];
   __shared__ alignas(16) uint32_t grid_lds[IqGridLds<QT>::WORDS];
   constexpr int N16 = sb256_bytes<QT>() >> 1;
@@ -1784,14 +1787,41 @@ __device__ __forceinline__ void ggml_gemm_pre64_direct_impl(const _Float16* __re
   }
   consume(last, false, []() {});
 
+  // Retire all waves' final A reads before repurposing Ash for wave-local transposes.
+  if constexpr (Mode != Pre64Out::Plain) {
+    pre64_lds_barrier();
+    __builtin_amdgcn_sched_barrier(0);
+  }
   #pragma unroll
   for (int m = 0; m < 4; ++m) {
     #pragma unroll
     for (int b = 0; b < 2; ++b) {
+      int row = 64 * rowBlock + 16 * m + c;
+      _Float16* tile = &Ash[0][wv * 256];
       #pragma unroll
       for (int i = 0; i < 8; ++i) {
         int tok = 32 * wv + 16 * b + 8 * h + i;
-        y[(int64_t)tok * rows + 64 * rowBlock + 16 * m + c] = acc[m][b][i];
+        int64_t idx = (int64_t)tok * rows + row;
+        if constexpr (Mode != Pre64Out::Plain) {
+          // Bound live expf/division temporaries while the remaining accumulators are live.
+          if (i == 4) __builtin_amdgcn_sched_barrier(0);
+          float v = other[idx], a = acc[m][b][i];
+          // Transpose eight tokens per lane into eight adjacent rows per packed lane.
+          int dst_lane = 16 * (c >> 3) + 8 * h + i;
+          if constexpr (Mode == Pre64Out::SiluPack)
+            tile[8 * dst_lane + (c & 7)] = (_Float16)((v / (1.0f + expf(-v))) * a);
+          else
+            tile[8 * dst_lane + (c & 7)] = (_Float16)(v * (1.0f / (1.0f + expf(-a))));
+        } else {
+          y[idx] = acc[m][b][i];
+        }
+      }
+      if constexpr (Mode != Pre64Out::Plain) {
+        __syncwarp();
+        int dst = ((4 * rowBlock + m) * 16 + 2 * wv + b) * 32 + lane;
+        reinterpret_cast<half8*>(y)[dst] = reinterpret_cast<const half8*>(tile)[lane];
+        __syncwarp();
+        __builtin_amdgcn_sched_barrier(0);
       }
     }
   }
@@ -2036,6 +2066,16 @@ extern "C" __global__ void silu_mul_f16_packed256(const float* __restrict__ m1,
       const _Float16* __restrict__ xh, const uint8_t* __restrict__ w, \
       float* __restrict__ y, int T, int rows, int K, int nsk) { \
     ggml_hip::ggml_gemm_pre64_direct_impl<QT>(xh, w, y, rows, K); \
+  } \
+  extern "C" __global__ void __launch_bounds__(256, 1) ggml_gemm_pre64_direct_silu_##NAME( \
+      const _Float16* __restrict__ xh, const uint8_t* __restrict__ w, \
+      const float* __restrict__ gate, _Float16* __restrict__ y, int rows, int K) { \
+    ggml_hip::ggml_gemm_pre64_direct_impl<QT, ggml_hip::Pre64Out::SiluPack>(xh, w, y, rows, K, gate); \
+  } \
+  extern "C" __global__ void __launch_bounds__(256, 1) ggml_gemm_pre64_direct_sig_##NAME( \
+      const _Float16* __restrict__ xh, const uint8_t* __restrict__ w, \
+      const float* __restrict__ attn, _Float16* __restrict__ y, int rows, int K) { \
+    ggml_hip::ggml_gemm_pre64_direct_impl<QT, ggml_hip::Pre64Out::SigPack>(xh, w, y, rows, K, attn); \
   }
 
 INST_GGML_KERNELS(Q8_0,    8)

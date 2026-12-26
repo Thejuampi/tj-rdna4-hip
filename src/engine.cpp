@@ -570,6 +570,17 @@ void Engine::run_forward_body(int T, bool /*for_graph*/) {
   _Float16* attn_plain = packed_chain && !paired_kv ? d_zh_ : nullptr;
   _Float16* attn_packed = attn_plain ? d_zh_ + T * H : d_zh_;
   float* linear_input = packed_chain ? nullptr : d_h_;
+  // The GEMM still reads its packed input from d_zh_. Reuse its FP32 output slot.
+  auto gated_gemm = [&](const char* op, const GgufWeight& w, const _Float16* input,
+                        const float* other, float* slot) {
+    int rows = w.rows, K = w.K;
+    auto* out = reinterpret_cast<_Float16*>(slot);
+    char name[64];
+    std::snprintf(name, sizeof(name), "ggml_gemm_pre64_direct_%s_%s", op, ggml_kernel_suffix(w.type));
+    void* args[] = {&input, const_cast<uint8_t**>(&w.data), &other, &out, &rows, &K};
+    launch_timed(2, name, rows / 64, 1, 1, 256, args);
+    return out;
+  };
   auto add_norm_pack = [&](float* src, const float* post, const float* pre,
                            _Float16* packed, _Float16* plain) {
     void* args[] = {&d_x_, &src, &post, &pre, &packed, &plain};
@@ -600,7 +611,7 @@ void Engine::run_forward_body(int T, bool /*for_graph*/) {
         run_gguf_linear(L.g_k, linear_input, d_kbuf_, T, T > 1, 3, packed);
         run_gguf_linear(L.g_v, linear_input, d_vbuf_, T, T > 1, 3, packed);
       }
-      run_gguf_linear(L.g_gate, linear_input, d_gatebuf_, T, T > 1, 2, packed);
+      if (!packed_chain) run_gguf_linear(L.g_gate, linear_input, d_gatebuf_, T, T > 1, 2, packed);
     } else if (T == 1) {
       _Float16* zh0 = d_zh_;
       _Float16* zh1 = d_zh_ + H;
@@ -677,6 +688,10 @@ void Engine::run_forward_body(int T, bool /*for_graph*/) {
         void* asig[] = {&d_attnbuf_, &d_gatebuf_, &d_gatedbuf_, &nq};
         launch_timed(1, "sigmoid_mul", (nq + 255) / 256, 1, 1, 256, asig);
         run_gguf_linear(L.g_o, d_gatedbuf_, d_obuf_, 1, false, 2);
+      } else if (packed_chain) {
+        // Q/K/V and attention leave attn_packed intact until the gate consumes it here.
+        auto* gated = gated_gemm("sig", L.g_gate, attn_packed, d_attnbuf_, d_gatebuf_);
+        run_gguf_linear(L.g_o, nullptr, d_obuf_, T, true, 2, gated);
       } else {
         bool pack = L.g_o.K == Q_DIM && gguf_pre64(L.g_o, T, cfg_.max_t).direct;
         void* asig[] = {&d_attnbuf_, &d_gatebuf_, &d_zh_, &nq};
@@ -699,12 +714,16 @@ void Engine::run_forward_body(int T, bool /*for_graph*/) {
       const auto* packed = packed_chain ? d_zh_ :
           prepare_gguf_input(d_h_, T, H, {&L.g_mlp_gate, &L.g_mlp_up});
       run_gguf_linear(L.g_mlp_gate, linear_input, d_m1_, T, T > 1, 2, packed);
-      run_gguf_linear(L.g_mlp_up,   linear_input, d_m2_, T, T > 1, 2, packed);
+      const bool fuse = packed && direct(L.g_mlp_up, INTER, H) && direct(L.g_mlp_down, H, INTER);
+      if (!fuse) run_gguf_linear(L.g_mlp_up, linear_input, d_m2_, T, T > 1, 2, packed);
       int nm = T * INTER;
       if (T == 1) {
         void* asil[] = {&d_m1_, &d_m2_, &d_act_, &nm};
         launch_timed(1, "silu_mul", (nm + 255) / 256, 1, 1, 256, asil);
         run_gguf_linear(L.g_mlp_down, d_act_, d_downbuf_, 1, false, 2);
+      } else if (fuse) {
+        auto* act = gated_gemm("silu", L.g_mlp_up, packed, d_m1_, d_m2_);
+        run_gguf_linear(L.g_mlp_down, nullptr, d_downbuf_, T, true, 2, act);
       } else {
         bool pack = L.g_mlp_down.K == INTER && gguf_pre64(L.g_mlp_down, T, cfg_.max_t).direct;
         void* asil[] = {&d_m1_, &d_m2_, &d_zh_, &nm};

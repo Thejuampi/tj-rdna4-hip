@@ -4,6 +4,7 @@
 #include "server.h"
 #include "weights.h"
 #include <array>
+#include <functional>
 #include <initializer_list>
 #include <memory>
 #include <string>
@@ -13,6 +14,15 @@
 namespace rdna4 {
 
 class DFlashDraft;
+
+// A streaming GenRequest can store both callbacks in its on_token callable.
+struct GenStreamCallbacks {
+  std::function<bool(int)> on_token;
+  // loaded includes cached; computed counts completed uncached positions. False stops generation.
+  std::function<bool(int loaded, int total, int cached, int computed, double elapsed_ms)> on_prefill;
+
+  bool operator()(int token) const { return !on_token || on_token(token); }
+};
 
 struct EngineConfig {
   std::string model_dir = R"(G:\models\Muse-Glimmer-1.5-30B)";

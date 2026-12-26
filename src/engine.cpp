@@ -6,6 +6,16 @@
 #include <cstring>
 
 namespace rdna4 {
+namespace {
+
+struct PrefillEvent {
+  hipEvent_t handle = nullptr;
+  ~PrefillEvent() {
+    if (handle) (void)hipEventDestroy(handle);
+  }
+};
+
+} // namespace
 
 Engine::Engine() = default;
 Engine::~Engine() { shutdown(); }
@@ -1189,30 +1199,75 @@ GenResult Engine::generate(const GenRequest& req) {
                    (C != ckpt_.aligned_pos || ckpt_.prefix_ids.size() != static_cast<size_t>(C) ||
                     !std::equal(ckpt_.prefix_ids.begin(), ckpt_.prefix_ids.end(), prompt.begin()));
 
-  double t_pre0 = now_ms();
+  const auto* streaming = req.on_token.target<GenStreamCallbacks>();
+  const auto* on_prefill = streaming && streaming->on_prefill ? &streaming->on_prefill : nullptr;
   int last_T = 1;
-  while (pos_ < P) {
-    int end = (need_ckpt && pos_ < C) ? C : P;
-    int seg = std::min(cfg_.max_t, end - pos_);
-    forward_tokens(prompt.data() + pos_, seg, pos_);
-    // The next snapshot or proposal needs the full ring, including 16 rewind slots.
-    constexpr int draft_ring = 2064;
-    if (draft_on && pos_ + seg > end - draft_ring)
-      draft_->inject(*this, pos_, seg);
-    resident_ids_.insert(resident_ids_.end(), prompt.begin() + pos_, prompt.begin() + pos_ + seg);
-    pos_ += seg;
-    last_T = seg;
-    if (need_ckpt && pos_ == C) {
-      CK_HIP(hipStreamSynchronize(stream_));
-      ckpt_.aligned_pos = C;
-      ckpt_.prefix_ids.assign(prompt.begin(), prompt.begin() + C);
-      kv_.save_sliding_to_host(ckpt_.slide_k, ckpt_.slide_v);
-      if (draft_on) draft_->save_kv_to_host(ckpt_.draft_k, ckpt_.draft_v);
-      need_ckpt = false;
+  {
+    PrefillEvent event;
+    int reported = cached;
+    int pending = 0;
+    const int progress_step = P - cached <= 4096 ? 1 : 1024;
+    constexpr int max_host_lead = 2048;
+    if (on_prefill && !(*on_prefill)(pos_, P, cached, 0, 0.0)) {
+      // Cache selection may have rewound the resident prefix without rewriting its sliding window.
+      reset();
+      return res;
     }
+    const double t_pre0 = now_ms();
+
+    bool cancelled = false;
+    while (pos_ < P) {
+      int end = (need_ckpt && pos_ < C) ? C : P;
+      int seg = std::min(cfg_.max_t, end - pos_);
+      forward_tokens(prompt.data() + pos_, seg, pos_);
+      // The next snapshot or proposal needs the full ring, including 16 rewind slots.
+      constexpr int draft_ring = 2064;
+      if (draft_on && pos_ + seg > end - draft_ring)
+        draft_->inject(*this, pos_, seg);
+      resident_ids_.insert(resident_ids_.end(), prompt.begin() + pos_, prompt.begin() + pos_ + seg);
+      pos_ += seg;
+      last_T = seg;
+      if (need_ckpt && pos_ == C) {
+        CK_HIP(hipStreamSynchronize(stream_));
+        ckpt_.aligned_pos = C;
+        ckpt_.prefix_ids.assign(prompt.begin(), prompt.begin() + C);
+        kv_.save_sliding_to_host(ckpt_.slide_k, ckpt_.slide_v);
+        if (draft_on) draft_->save_kv_to_host(ckpt_.draft_k, ckpt_.draft_v);
+        need_ckpt = false;
+      }
+      if (!on_prefill) continue;
+
+      if (pending != 0) {
+        hipError_t ready = hipEventQuery(event.handle);
+        if (ready == hipErrorNotReady && pos_ - pending >= max_host_lead) {
+          // Wait on the old marker only, with newer work already queued on the stream.
+          ready = hipEventSynchronize(event.handle);
+        }
+        if (ready == hipErrorNotReady) continue;
+        CK_HIP(ready);
+        reported = pending;
+        pending = 0;
+        if (!(*on_prefill)(reported, P, cached, reported - cached, now_ms() - t_pre0)) {
+          cancelled = true;
+          break;
+        }
+      }
+      if (pos_ < P && pos_ - reported >= progress_step) {
+        if (!event.handle) CK_HIP(hipEventCreateWithFlags(&event.handle, hipEventDisableTiming));
+        CK_HIP(hipEventRecord(event.handle, stream_));
+        pending = pos_;
+      }
+    }
+    CK_HIP(hipStreamSynchronize(stream_));
+    res.prefill_ms = now_ms() - t_pre0;
+    if (cancelled) {
+      // An interrupted prefill may have overwritten a checkpoint or skipped draft KV rows.
+      reset();
+      clear_prefix_ckpt();
+      return res;
+    }
+    if (on_prefill && !(*on_prefill)(P, P, cached, P - cached, res.prefill_ms)) return res;
   }
-  CK_HIP(hipStreamSynchronize(stream_));
-  res.prefill_ms = now_ms() - t_pre0;
 
   Sampler sampler(req.sampler);
   const bool sampler_active = req.sampler.active();

@@ -15,12 +15,14 @@
 
 #include "server.h"
 #include "chat_template.h"
+#include "engine.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -142,7 +144,8 @@ bool send_sse_chunk(SOCKET sock,
                     const json::Value& base,
                     const json::Value& delta,
                     const char* finish_reason = nullptr,
-                    const json::Value* usage = nullptr) {
+                    const json::Value* usage = nullptr,
+                    const json::Value* prefill_progress = nullptr) {
   json::Value choice = json::Value::object();
   choice.set("index", 0);
   choice.set("delta", delta);
@@ -157,9 +160,43 @@ bool send_sse_chunk(SOCKET sock,
   if (usage && !usage->is_null()) {
     pkt.set("usage", *usage);
   }
+  if (prefill_progress) {
+    pkt.set("prefill_progress", *prefill_progress);
+  }
 
   std::string frame = "data: " + json::dumps_compact(pkt) + "\n\n";
   return send_all(sock, frame);
+}
+
+auto make_prefill_reporter(SOCKET client, const json::Value& base, bool inkling, bool& client_broken) {
+  return [client, &base, inkling, &client_broken](int loaded, int total, int cached,
+                                                 int computed, double elapsed_ms) {
+    if (!std::isfinite(elapsed_ms) || elapsed_ms < 0.0) elapsed_ms = 0.0;
+    const int remaining = total - loaded;
+    const double tok_s = computed > 0 && elapsed_ms >= 50.0 ? computed * 1000.0 / elapsed_ms : 0.0;
+    const double eta_s = tok_s > 0.0 ? remaining / tok_s : 0.0;
+    json::Value progress = json::Value::object();
+    progress.set("loaded", loaded);
+    progress.set("total", total);
+    progress.set("cached", cached);
+    progress.set("computed", computed);
+    progress.set("remaining", remaining);
+    progress.set("elapsed_ms", elapsed_ms);
+    progress.set("tok_s", tok_s);
+    progress.set("eta_s", std::isfinite(eta_s) ? eta_s : 0.0);
+
+    if (inkling) {
+      char comment[96];
+      std::snprintf(comment, sizeof(comment), ": inkling-prefill %d %d %d %.0f\n\n",
+                    loaded, total, computed, std::min(elapsed_ms, static_cast<double>(UINT32_MAX)));
+      if (!send_all(client, comment)) {
+        client_broken = true;
+        return false;
+      }
+    }
+    client_broken = !send_sse_chunk(client, base, json::Value::object(), nullptr, nullptr, &progress);
+    return !client_broken;
+  };
 }
 
 bool send_sse_done(SOCKET sock) {
@@ -589,13 +626,15 @@ struct HttpServer::Impl {
                       const SamplerParams& sampler,
                       const json::Value& base,
                       int limit,
-                      bool stream);
+                      bool stream,
+                      bool inkling_prefill);
   void run_tool_flow(SOCKET client,
                      const json::Value& req,
                      const SamplerParams& sampler,
                      const json::Value& base,
                      int limit,
-                     bool stream);
+                     bool stream,
+                     bool inkling_prefill);
 
   ServerCallbacks cb;
   bool wsa_ok = false;
@@ -836,15 +875,17 @@ void HttpServer::Impl::handle_chat_completions(SOCKET client, const HttpRequest&
   base.set("created", static_cast<int64_t>(std::time(nullptr)));
 
   bool stream = req.get_bool("stream", false);
+  const auto inkling_header = http_req.headers.find("x-inkling-prefill");
+  const bool inkling_prefill = inkling_header != http_req.headers.end() && inkling_header->second == "1";
   int limit = resolve_max_tokens(req, cb.max_output_tokens);
 
   const json::Value* tools_v = req.get("tools");
   bool has_tools = (tools_v && tools_v->is_array() && !tools_v->empty());
 
   if (has_tools) {
-    run_tool_flow(client, req, sampler, base, limit, stream);
+    run_tool_flow(client, req, sampler, base, limit, stream, inkling_prefill);
   } else {
-    run_plain_flow(client, req, sampler, base, limit, stream);
+    run_plain_flow(client, req, sampler, base, limit, stream, inkling_prefill);
   }
 }
 
@@ -853,7 +894,8 @@ void HttpServer::Impl::run_plain_flow(SOCKET client,
                                       const SamplerParams& sampler,
                                       const json::Value& base,
                                       int limit,
-                                      bool stream) {
+                                      bool stream,
+                                      bool inkling_prefill) {
   std::string prompt;
   try {
     prompt = render_plain(req);
@@ -915,6 +957,10 @@ void HttpServer::Impl::run_plain_flow(SOCKET client,
       }
     };
 
+    if (stream) {
+      greq.on_token = GenStreamCallbacks{
+          std::move(greq.on_token), make_prefill_reporter(client, base, inkling_prefill, client_broken)};
+    }
     GenResult res = cb.generate(greq);
     if (client_broken) return;
 
@@ -967,7 +1013,8 @@ void HttpServer::Impl::run_tool_flow(SOCKET client,
                                      const SamplerParams& sampler,
                                      const json::Value& base,
                                      int limit,
-                                     bool stream) {
+                                     bool stream,
+                                     bool inkling_prefill) {
   const json::Value* tools_v = req.get("tools");
   std::vector<std::string> tool_names;
   for (const auto& t : tools_v->as_array()) {
@@ -1243,6 +1290,10 @@ void HttpServer::Impl::run_tool_flow(SOCKET client,
         }
       };
 
+      if (stream && round == 0) {
+        greq.on_token = GenStreamCallbacks{
+            std::move(greq.on_token), make_prefill_reporter(client, base, inkling_prefill, client_broken)};
+      }
       GenResult res = cb.generate(greq);
       if (client_broken) return;
 

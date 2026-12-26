@@ -15,7 +15,6 @@
 
 #include "server.h"
 #include "chat_template.h"
-#include "engine.h"
 
 #include <algorithm>
 #include <atomic>
@@ -44,8 +43,8 @@ namespace {
 constexpr size_t kMaxHeaderBytes = 64 * 1024;
 constexpr size_t kMaxBodyBytes = 16 * 1024 * 1024;
 constexpr int kMaxToolRounds = 10;
-constexpr const char* kCycleNotice = "\n\n[Muse interrumpió la generación por repetición.]";
-constexpr const char* kToolFormatError = "Error de formato de Muse. No se ejecutó la herramienta.";
+constexpr const char* kCycleNotice = "\n\n[Se interrumpió la generación por repetición.]";
+constexpr const char* kToolFormatError = "Error de formato. No se ejecutó la herramienta.";
 
 std::string ascii_lower(std::string_view sv) {
   std::string out(sv);
@@ -123,9 +122,11 @@ bool send_json_response(SOCKET sock, int code, const json::Value& body_val) {
   return send_all(sock, hdr) && send_all(sock, body);
 }
 
-bool send_error_json(SOCKET sock, int code, std::string_view msg) {
+bool send_error_json(SOCKET sock, int code, std::string_view msg, const char* error_code = nullptr) {
   json::Value err = json::Value::object();
   err.set("message", json::Value(msg));
+  err.set("type", code < 500 ? "invalid_request_error" : "server_error");
+  if (error_code) err.set("code", error_code);
   json::Value root = json::Value::object();
   root.set("error", std::move(err));
   return send_json_response(sock, code, root);
@@ -621,7 +622,14 @@ struct HttpServer::Impl {
 
   void handle_connection(SOCKET client);
   void handle_chat_completions(SOCKET client, const HttpRequest& req);
+  void record_usage(std::string model, json::Value usage) {
+    std::lock_guard lock(status_mu);
+    last_model = std::move(model);
+    last_usage = std::move(usage);
+  }
   void run_plain_flow(SOCKET client,
+                      ModelSession& session,
+                      const RegisteredModelInfo& model,
                       const json::Value& req,
                       const SamplerParams& sampler,
                       const json::Value& base,
@@ -629,6 +637,8 @@ struct HttpServer::Impl {
                       bool stream,
                       bool inkling_prefill);
   void run_tool_flow(SOCKET client,
+                     ModelSession& session,
+                     const RegisteredModelInfo& model,
                      const json::Value& req,
                      const SamplerParams& sampler,
                      const json::Value& base,
@@ -648,8 +658,8 @@ struct HttpServer::Impl {
   std::condition_variable worker_cv;
   size_t active_workers = 0;
 
-  std::mutex gen_mu;
   std::mutex status_mu;
+  std::string last_model;
   json::Value last_usage;
 };
 
@@ -666,8 +676,8 @@ bool HttpServer::serve(const std::string& host, int port, std::string* err) {
     if (err) *err = "WSAStartup failed";
     return false;
   }
-  if (!impl_->cb.encode || !impl_->cb.decode || !impl_->cb.generate) {
-    if (err) *err = "ServerCallbacks missing required encode/decode/generate callback";
+  if (impl_->cb.models.empty() || !impl_->cb.with_model || !impl_->cb.active_model) {
+    if (err) *err = "ServerCallbacks requires registered models and model access callbacks";
     return false;
   }
   if (port <= 0 || port > 65535) {
@@ -776,8 +786,8 @@ void HttpServer::Impl::handle_connection(SOCKET client) {
       {
         std::lock_guard<std::mutex> lk(self->worker_mu);
         --self->active_workers;
+        self->worker_cv.notify_all();
       }
-      self->worker_cv.notify_all();
     }
   } guard{this, client};
 
@@ -797,21 +807,27 @@ void HttpServer::Impl::handle_connection(SOCKET client) {
 
   if (req.method == "GET") {
     if (req.path == "/health") {
+      auto active = cb.active_model();
+      json::Value models = json::Value::array();
+      for (const auto& model : cb.models) models.push_back(model.id);
       json::Value body = json::Value::object();
-      body.set("status", json::Value("ok"));
+      body.set("status", "ok");
+      body.set("active_model", active.empty() ? json::Value() : json::Value(std::move(active)));
+      body.set("models", std::move(models));
       send_json_response(client, 200, body);
       return;
     }
     if (req.path == "/v1/models") {
-      json::Value model = json::Value::object();
-      model.set("id", json::Value(cb.model_id));
-      model.set("object", json::Value("model"));
-      model.set("owned_by", json::Value("local"));
-      model.set("context_length", cb.context_length);
-      model.set("max_output_tokens", cb.max_output_tokens);
-
       json::Value data = json::Value::array();
-      data.push_back(std::move(model));
+      for (const auto& entry : cb.models) {
+        json::Value model = json::Value::object();
+        model.set("id", entry.id);
+        model.set("object", "model");
+        model.set("owned_by", "local");
+        model.set("context_length", entry.context_length);
+        model.set("max_output_tokens", entry.max_output_tokens);
+        data.push_back(std::move(model));
+      }
 
       json::Value root = json::Value::object();
       root.set("object", json::Value("list"));
@@ -819,15 +835,14 @@ void HttpServer::Impl::handle_connection(SOCKET client) {
       send_json_response(client, 200, root);
       return;
     }
-    if (req.path == "/muse/status") {
-      json::Value last_copy;
+    if (req.path == "/status" || req.path == "/muse/status") {
+      json::Value root = json::Value::object();
+      root.set("status", "ok");
       {
         std::lock_guard<std::mutex> lk(status_mu);
-        last_copy = last_usage;
+        root.set("model", last_model.empty() ? json::Value() : json::Value(last_model));
+        root.set("last", last_usage);
       }
-      json::Value root = json::Value::object();
-      root.set("status", json::Value("ok"));
-      root.set("last", std::move(last_copy));
       send_json_response(client, 200, root);
       return;
     }
@@ -856,14 +871,27 @@ void HttpServer::Impl::handle_chat_completions(SOCKET client, const HttpRequest&
     return;
   }
 
-  if (req.get_str("model", "") != cb.model_id) {
-    send_error_json(client, 400, "Unknown model");
+  auto model = cb.models.begin();
+  if (const auto* requested = req.get("model")) {
+    const auto end = cb.models.end();
+    model = requested->is_string()
+        ? std::find_if(model, end, [&](const RegisteredModelInfo& entry) {
+            return entry.id == requested->as_string();
+          })
+        : end;
+    if (model == end) {
+      auto id = requested->is_string() ? requested->as_string() : json::dumps_compact(*requested);
+      send_error_json(client, 404, "Model '" + id + "' not found", "model_not_found");
+      return;
+    }
+  } else if (cb.models.size() != 1) {
+    send_error_json(client, 400, "Missing required field 'model'");
     return;
   }
 
   SamplerParams sampler;
   try {
-    sampler = SamplerParams::from_json(req, cb.sampling_defaults);
+    sampler = SamplerParams::from_json(req, model->sampling_defaults);
   } catch (const std::exception& e) {
     send_error_json(client, 400, e.what());
     return;
@@ -871,25 +899,36 @@ void HttpServer::Impl::handle_chat_completions(SOCKET client, const HttpRequest&
 
   json::Value base = json::Value::object();
   base.set("id", json::Value("chatcmpl-" + std::to_string(now_ns())));
-  base.set("model", json::Value(cb.model_id));
+  base.set("model", model->id);
   base.set("created", static_cast<int64_t>(std::time(nullptr)));
 
   bool stream = req.get_bool("stream", false);
   const auto inkling_header = http_req.headers.find("x-inkling-prefill");
   const bool inkling_prefill = inkling_header != http_req.headers.end() && inkling_header->second == "1";
-  int limit = resolve_max_tokens(req, cb.max_output_tokens);
+  int limit = resolve_max_tokens(req, model->max_output_tokens);
 
   const json::Value* tools_v = req.get("tools");
   bool has_tools = (tools_v && tools_v->is_array() && !tools_v->empty());
 
-  if (has_tools) {
-    run_tool_flow(client, req, sampler, base, limit, stream, inkling_prefill);
-  } else {
-    run_plain_flow(client, req, sampler, base, limit, stream, inkling_prefill);
+  try {
+    std::string error;
+    if (!cb.with_model(model->id, [&](ModelSession& session) {
+          if (has_tools) {
+            run_tool_flow(client, session, *model, req, sampler, base, limit, stream, inkling_prefill);
+          } else {
+            run_plain_flow(client, session, *model, req, sampler, base, limit, stream, inkling_prefill);
+          }
+        }, error)) {
+      send_error_json(client, 500, error);
+    }
+  } catch (const std::exception& e) {
+    send_error_json(client, 500, e.what());
   }
 }
 
 void HttpServer::Impl::run_plain_flow(SOCKET client,
+                                      ModelSession& session,
+                                      const RegisteredModelInfo& model,
                                       const json::Value& req,
                                       const SamplerParams& sampler,
                                       const json::Value& base,
@@ -904,14 +943,13 @@ void HttpServer::Impl::run_plain_flow(SOCKET client,
     return;
   }
 
-  std::vector<int> ids = cb.encode(prompt, true);
-  if (static_cast<int>(ids.size()) >= cb.context_length) {
+  std::vector<int> ids = session.encode(prompt, true);
+  if (ids.size() >= static_cast<size_t>(model.context_length)) {
     send_error_json(client, 400, "context full");
     return;
   }
-  int req_limit = std::min(limit, cb.context_length - static_cast<int>(ids.size()));
+  int req_limit = std::min(limit, model.context_length - static_cast<int>(ids.size()));
 
-  std::lock_guard<std::mutex> gen_lock(gen_mu);
   bool headers_sent = false;
   try {
     if (stream) {
@@ -934,7 +972,7 @@ void HttpServer::Impl::run_plain_flow(SOCKET client,
     greq.on_token = [&](int tok) -> bool {
       out_ids.push_back(tok);
       if (stream) {
-        std::string text = cb.decode(out_ids, true);
+        std::string text = session.decode(out_ids, true);
         strip_trailing_fffd(text);
         if (text.size() > sent_bytes) {
           json::Value d = json::Value::object();
@@ -951,35 +989,31 @@ void HttpServer::Impl::run_plain_flow(SOCKET client,
     greq.on_rewind = [&](size_t new_len) {
       out_ids.resize(new_len);
       if (stream) {
-        std::string t = cb.decode(out_ids, true);
+        std::string t = session.decode(out_ids, true);
         strip_trailing_fffd(t);
         sent_bytes = t.size();
       }
     };
 
     if (stream) {
-      greq.on_token = GenStreamCallbacks{
-          std::move(greq.on_token), make_prefill_reporter(client, base, inkling_prefill, client_broken)};
+      greq.on_prefill = make_prefill_reporter(client, base, inkling_prefill, client_broken);
     }
-    GenResult res = cb.generate(greq);
+    int prompt_len = static_cast<int>(greq.prompt_ids.size());
+    GenResult res = session.generate(std::move(greq));
     if (client_broken) return;
 
-    std::string text = cb.decode(res.out_ids, true);
+    std::string text = session.decode(res.out_ids, true);
     bool cyc = res.aborted_cycle;
     if (cyc) {
       strip_trailing_fffd(text);
       text.append(kCycleNotice);
     }
 
-    int prompt_len = static_cast<int>(greq.prompt_ids.size());
     int out_len = static_cast<int>(res.out_ids.size());
     json::Value usage = build_usage(
         prompt_len, out_len, res.prefill_ms, res.decode_ms,
         res.cached_tokens, res.escapes, res.spec_accepted, sampler.active());
-    {
-      std::lock_guard<std::mutex> lk(status_mu);
-      last_usage = usage;
-    }
+    record_usage(model.id, usage);
 
     bool has_stop = !res.out_ids.empty() && is_stop_token(res.out_ids.back());
     const char* reason = (has_stop || cyc) ? "stop" : "length";
@@ -1009,6 +1043,8 @@ void HttpServer::Impl::run_plain_flow(SOCKET client,
 }
 
 void HttpServer::Impl::run_tool_flow(SOCKET client,
+                                     ModelSession& session,
+                                     const RegisteredModelInfo& model,
                                      const json::Value& req,
                                      const SamplerParams& sampler,
                                      const json::Value& base,
@@ -1088,24 +1124,20 @@ void HttpServer::Impl::run_tool_flow(SOCKET client,
     return;
   }
 
-  std::vector<int> ids = cb.encode(prompt, true);
+  std::vector<int> ids = session.encode(prompt, true);
 
-  if (static_cast<int>(ids.size()) >= cb.context_length) {
+  if (ids.size() >= static_cast<size_t>(model.context_length)) {
     send_error_json(client, 400, "context full");
     return;
   }
-  int remaining = std::min(limit, cb.context_length - static_cast<int>(ids.size()));
-  if (remaining < 1) {
-    send_error_json(client, 400, "Muse context full");
-    return;
-  }
+  int remaining = std::min(limit, model.context_length - static_cast<int>(ids.size()));
 
   // Precompute prefix token routes corresponding to " to=<recipient><|message|>" minus leading " to".
   std::vector<RouteEntry> active_routes;
   std::unordered_set<std::string> seen_outputs;
   for (const auto& name : outputs) {
     if (!seen_outputs.insert(name).second) continue;
-    std::vector<int> tok_seq = cb.encode(" to=" + name + "<|message|>", false);
+    std::vector<int> tok_seq = session.encode(" to=" + name + "<|message|>", false);
     if (tok_seq.size() > 1) {
       tok_seq.erase(tok_seq.begin());
     }
@@ -1162,7 +1194,6 @@ void HttpServer::Impl::run_tool_flow(SOCKET client,
     return allowed_buf.empty() ? nullptr : &allowed_buf;
   };
 
-  std::lock_guard<std::mutex> gen_lock(gen_mu);
   bool headers_sent = false;
   try {
     if (stream) {
@@ -1202,7 +1233,7 @@ void HttpServer::Impl::run_tool_flow(SOCKET client,
     SamplerParams round_sampler = sampler;
     std::unordered_set<std::string> recent_bodies;
 
-    const std::vector<int> cont_ids = cb.encode("<|start|>assistant to", false);
+    const std::vector<int> cont_ids = session.encode("<|start|>assistant to", false);
 
     for (int round = 0; round < kMaxToolRounds && remaining > 0; ++round) {
       if (self_budget <= 0 || round + 1 == kMaxToolRounds) {
@@ -1221,7 +1252,7 @@ void HttpServer::Impl::run_tool_flow(SOCKET client,
       greq.external = (round == 0);
       greq.on_token = [&](int tok) -> bool {
         buf.push_back(tok);
-        std::string text = cb.decode(buf, false);
+        std::string text = session.decode(buf, false);
         auto [route, body] = split_recipient(text);
 
         if (route == "self" && !is_stop_token(tok) && static_cast<int>(buf.size()) >= self_budget) {
@@ -1276,7 +1307,7 @@ void HttpServer::Impl::run_tool_flow(SOCKET client,
       greq.on_rewind = [&](size_t new_len) {
         buf.resize(new_len);
         if (stream) {
-          std::string t = cb.decode(buf, false);
+          std::string t = session.decode(buf, false);
           auto [rt, bd] = split_recipient(t);
           strip_trailing_fffd(bd);
           if (rt == streamed_route && (rt == "self" || rt == "commentary" || rt == "user")) {
@@ -1291,10 +1322,9 @@ void HttpServer::Impl::run_tool_flow(SOCKET client,
       };
 
       if (stream && round == 0) {
-        greq.on_token = GenStreamCallbacks{
-            std::move(greq.on_token), make_prefill_reporter(client, base, inkling_prefill, client_broken)};
+        greq.on_prefill = make_prefill_reporter(client, base, inkling_prefill, client_broken);
       }
-      GenResult res = cb.generate(greq);
+      GenResult res = session.generate(std::move(greq));
       if (client_broken) return;
 
       if (!any_gen) {
@@ -1308,7 +1338,7 @@ void HttpServer::Impl::run_tool_flow(SOCKET client,
       retries += res.escapes;
       last_out = res.out_ids;
 
-      auto [rec, body] = split_recipient(cb.decode(res.out_ids, false));
+      auto [rec, body] = split_recipient(session.decode(res.out_ids, false));
       recipient = std::move(rec);
       std::printf("[HTTP] round=%d rec=%s tok=%zu cached=%d escapes=%d pre=%.0fms dec=%.0fms%s\n",
                   round, recipient.c_str(), res.out_ids.size(), res.cached_tokens,
@@ -1329,9 +1359,9 @@ void HttpServer::Impl::run_tool_flow(SOCKET client,
         if (recipient == "self" || recipient == "commentary") {
           drop_planning_routes();
           remaining = std::min(remaining - static_cast<int>(res.out_ids.size()),
-                               cb.context_length - static_cast<int>(ids.size()));
+                               model.context_length - static_cast<int>(ids.size()));
           if (remaining > 0 && round + 1 < kMaxToolRounds) {
-            std::vector<int> fb_ids = cb.encode(
+            std::vector<int> fb_ids = session.encode(
                 "<|start|>system<|message|>Stop repeating and proceed directly with a valid tool call or concise answer.<|eot|><|start|>assistant to",
                 false);
             ids.insert(ids.end(), fb_ids.begin(), fb_ids.end());
@@ -1349,11 +1379,11 @@ void HttpServer::Impl::run_tool_flow(SOCKET client,
           break;
         }
         remaining = std::min(remaining - static_cast<int>(res.out_ids.size()),
-                             cb.context_length - static_cast<int>(ids.size()));
+                             model.context_length - static_cast<int>(ids.size()));
         if (tool_cyc_retries == 0 && remaining > 0 && round + 1 < kMaxToolRounds) {
           ++tool_cyc_retries;
           ++retries;
-          std::vector<int> fb_ids = cb.encode(
+          std::vector<int> fb_ids = session.encode(
               "<|start|>system<|message|>Your previous tool call repeated endlessly and was aborted. Write clean, non-repetitive content or try a simpler approach.<|eot|><|start|>assistant to",
               false);
           ids.insert(ids.end(), fb_ids.begin(), fb_ids.end());
@@ -1418,7 +1448,7 @@ void HttpServer::Impl::run_tool_flow(SOCKET client,
         ids.insert(ids.end(), res.out_ids.begin(), res.out_ids.end());
         ids.insert(ids.end(), cont_ids.begin(), cont_ids.end());
         remaining = std::min(remaining - static_cast<int>(res.out_ids.size()),
-                             cb.context_length - static_cast<int>(ids.size()));
+                             model.context_length - static_cast<int>(ids.size()));
         if (remaining <= 0) {
           break;
         }
@@ -1438,11 +1468,11 @@ void HttpServer::Impl::run_tool_flow(SOCKET client,
           const char* feedback = (dup_retries == 1)
               ? "<|start|>system<|message|>That exact tool call with identical arguments was already executed in the previous turn. Do not repeat it; choose a different command or arguments, or answer the user directly.<|eot|><|start|>assistant to"
               : "<|start|>system<|message|>Stop repeating that tool call. Respond directly to the user with what you know so far.<|eot|><|start|>assistant to";
-          std::vector<int> fb_ids = cb.encode(feedback, false);
+          std::vector<int> fb_ids = session.encode(feedback, false);
           ids.insert(ids.end(), res.out_ids.begin(), res.out_ids.end());
           ids.insert(ids.end(), fb_ids.begin(), fb_ids.end());
           remaining = std::min(remaining - static_cast<int>(res.out_ids.size()),
-                               cb.context_length - static_cast<int>(ids.size()));
+                               model.context_length - static_cast<int>(ids.size()));
           if (remaining > 0 && round + 1 < kMaxToolRounds) {
             continue;
           }
@@ -1455,12 +1485,12 @@ void HttpServer::Impl::run_tool_flow(SOCKET client,
       } catch (const std::exception&) {
         if (++format_retries <= 2 && round + 1 < kMaxToolRounds) {
           ++retries;
-          std::vector<int> fb_ids = cb.encode(
+          std::vector<int> fb_ids = session.encode(
               "<|start|>system<|message|>Invalid tool call format. Use the declared tool name and <atem:function_calls> format.<|eot|><|start|>assistant to",
               false);
           ids.insert(ids.end(), fb_ids.begin(), fb_ids.end());
           remaining = std::min(remaining - static_cast<int>(res.out_ids.size()),
-                               cb.context_length - static_cast<int>(ids.size()));
+                               model.context_length - static_cast<int>(ids.size()));
           if (remaining > 0) continue;
         }
         final_text = kToolFormatError;
@@ -1474,10 +1504,7 @@ void HttpServer::Impl::run_tool_flow(SOCKET client,
         ? build_usage(prompt_len0, total_out, first_prefill_ms, tot_decode_ms,
                       first_cached, retries, total_spec_accepted, sampler.active())
         : json::Value::object();
-    if (any_gen) {
-      std::lock_guard<std::mutex> lk(status_mu);
-      last_usage = usage;
-    }
+    if (any_gen) record_usage(model.id, usage);
 
     if (has_call) {
       const char* reason = "tool_calls";

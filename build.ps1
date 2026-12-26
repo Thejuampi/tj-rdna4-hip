@@ -33,7 +33,7 @@ if (-not $KernelsOnly) {
     "src\main.cpp"
   ) | ForEach-Object { Join-Path $root $_ }
 
-  $optSources = @("src\tokenizer.cpp", "src\chat_template.cpp", "src\sampler.cpp", "src\quality_gate.cpp", "src\npz_reader.cpp", "src\draft.cpp", "src\server.cpp")
+  $optSources = @("src\tokenizer.cpp", "src\chat_template.cpp", "src\sampler.cpp", "src\quality_gate.cpp", "src\npz_reader.cpp", "src\draft.cpp", "src\server.cpp", "src\model_registry.cpp")
   $defines = @()
   if (-not $CoreOnly) {
     foreach ($rel in $optSources) {

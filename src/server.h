@@ -6,6 +6,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace rdna4 {
@@ -26,6 +27,8 @@ struct GenRequest {
   std::function<void(size_t new_len)> on_rewind;
   bool allow_cycle_escape = true;
   bool external = true;
+  // Return false to stop generation during prefill.
+  std::function<bool(int loaded, int total, int cached, int computed, double elapsed_ms)> on_prefill;
 };
 
 /// Result and timing statistics returned by the inference backend.
@@ -40,15 +43,29 @@ struct GenResult {
   bool aborted_cycle = false;
 };
 
-/// Callbacks and model metadata decoupling HttpServer from GPU/Engine details.
-struct ServerCallbacks {
-  std::string model_id = "muse-glimmer-1.5-30b";
-  int context_length = 294912;
+struct RegisteredModelInfo {
+  std::string id;
+  int context_length = 0;
   int max_output_tokens = 32768;
   SamplerParams sampling_defaults;
-  std::function<std::vector<int>(const std::string& text, bool add_bos)> encode;
-  std::function<std::string(const std::vector<int>& ids, bool skip_special)> decode;
-  std::function<GenResult(const GenRequest& req)> generate;
+};
+
+/// The tokenizer and inference functions of one loaded model.
+class ModelSession {
+public:
+  virtual ~ModelSession() = default;
+  virtual std::vector<int> encode(const std::string& text, bool add_bos) const = 0;
+  virtual std::string decode(const std::vector<int>& ids, bool skip_special) const = 0;
+  virtual GenResult generate(GenRequest req) = 0;
+};
+
+struct ServerCallbacks {
+  std::vector<RegisteredModelInfo> models;
+  // Keep the selected session available throughout the synchronous callback.
+  std::function<bool(std::string_view id, const std::function<void(ModelSession&)>& use,
+                     std::string& error)> with_model;
+  // Empty while no model is loaded. This can be called during generation or a switch.
+  std::function<std::string()> active_model;
 };
 
 /// Native Windows Winsock2 HTTP/1.1 + SSE OpenAI-compatible server.

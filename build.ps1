@@ -1,0 +1,66 @@
+param(
+  [switch]$KernelsOnly,
+  [switch]$HostOnly,
+  [switch]$CoreOnly,
+  [string]$OutDir = "build"
+)
+$ErrorActionPreference = 'Stop'
+$root = $PSScriptRoot
+$rocm = "C:\Users\Juan\AppData\Local\Programs\Python\Python315\Lib\site-packages\_rocm_sdk_core"
+$hipcc = Join-Path $rocm "bin\hipcc.exe"
+$clangxx = Join-Path $rocm "lib\llvm\bin\clang++.exe"
+$buildDir = Join-Path $root $OutDir
+New-Item -ItemType Directory -Force $buildDir | Out-Null
+
+# 1. Compile device kernels -> rdna4_kernels.hsaco (gfx1201)
+if (-not $HostOnly) {
+  $hipSrc = Join-Path $root "src\kernels\rdna4_kernels.hip"
+  $hsaco = Join-Path $buildDir "rdna4_kernels.hsaco"
+  $t0 = [Diagnostics.Stopwatch]::StartNew()
+  & $hipcc --genco --offload-arch=gfx1201 -O3 -std=c++20 $hipSrc -o $hsaco
+  if ($LASTEXITCODE -ne 0 -or -not (Test-Path $hsaco)) { throw "Kernel build failed: $hipSrc" }
+  Write-Host ("built {0} ({1} bytes) in {2:N1}s" -f $hsaco, (Get-Item $hsaco).Length, $t0.Elapsed.TotalSeconds)
+}
+
+# 2. Compile host C++20 engine with clang++.exe (pure host pass, ~3s builds!)
+if (-not $KernelsOnly) {
+  $sources = @(
+    "src\common.cpp",
+    "src\safetensors.cpp",
+    "src\gguf_reader.cpp",
+    "src\weights.cpp",
+    "src\engine.cpp",
+    "src\main.cpp"
+  ) | ForEach-Object { Join-Path $root $_ }
+
+  $optSources = @("src\tokenizer.cpp", "src\chat_template.cpp", "src\sampler.cpp", "src\quality_gate.cpp", "src\npz_reader.cpp", "src\draft.cpp", "src\server.cpp")
+  $defines = @()
+  if (-not $CoreOnly) {
+    foreach ($rel in $optSources) {
+      $full = Join-Path $root $rel
+      if (Test-Path $full) {
+        $sources += $full
+        $name = [IO.Path]::GetFileNameWithoutExtension($rel).ToUpperInvariant()
+        $defines += "-DRDNA4_HAS_$name=1"
+      }
+    }
+  }
+
+  $exe = Join-Path $buildDir "tj-rdna4-hip.exe"
+  $t0 = [Diagnostics.Stopwatch]::StartNew()
+  $hArgs = @(
+    "--target=x86_64-pc-windows-msvc",
+    "-O2", "-std=c++20", "-DNDEBUG",
+    "-D__HIP_PLATFORM_AMD__=1",
+    "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX",
+    "-I", (Join-Path $root "src"),
+    "-I", (Join-Path $rocm "include")
+  ) + $defines + $sources + @(
+    "-o", $exe,
+    (Join-Path $rocm "lib\amdhip64.lib"),
+    "-lws2_32", "-ldxgi", "-ld3d11", "-lpsapi"
+  )
+  & $clangxx @hArgs
+  if ($LASTEXITCODE -ne 0 -or -not (Test-Path $exe)) { throw "Host build failed" }
+  Write-Host ("built {0} ({1} bytes) in {2:N1}s" -f $exe, (Get-Item $exe).Length, $t0.Elapsed.TotalSeconds)
+}

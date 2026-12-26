@@ -1,0 +1,121 @@
+#pragma once
+
+#include "engine.h"
+#include <array>
+#include <string>
+#include <vector>
+
+namespace rdna4 {
+
+struct DraftLinear {
+  enum Format { NpzQ4, Q4_K, BF16 } format = NpzQ4;
+  uint8_t* data = nullptr;
+  float* scales = nullptr; // NPZ only. Q4_K carries its own scales and minima.
+  int rows = 0;
+  int K = 0;
+};
+
+struct DraftLayer {
+  float* attn_norm = nullptr;
+  float* ffn_norm = nullptr;
+  float* attn_q_norm = nullptr;
+  float* attn_k_norm = nullptr;
+  float* attn_conv_base = nullptr;
+  float* ffn_conv_base = nullptr;
+  DraftLinear attn_conv_proj, ffn_conv_proj;
+  DraftLinear q, k, v, o;
+  DraftLinear gate, up, down;
+};
+
+class DFlashDraft {
+public:
+  DFlashDraft() = default;
+  ~DFlashDraft();
+  DFlashDraft(const DFlashDraft&) = delete;
+  DFlashDraft& operator=(const DFlashDraft&) = delete;
+
+  bool load(Engine& eng, const std::string& path, std::string* err = nullptr);
+  void free_all();
+
+  // Encode teacher captured features [0..T) at positions [p0..p0+T) into draft KV rings.
+  void inject(Engine& eng, int p0, int T);
+
+  // Propose 15 candidate tokens for positions [pos+1..pos+15] (row0 = anchor).
+  // Uses a single HIP Graph for the entire 5-block draft + teacher lm_head + argmax!
+  void propose(Engine& eng, int anchor_tok, int pos, int out15[15]);
+
+  void save_kv_to_host(std::vector<std::vector<uint16_t>>& dk, std::vector<std::vector<uint16_t>>& dv) const;
+  void restore_kv_from_host(const std::vector<std::vector<uint16_t>>& dk, const std::vector<std::vector<uint16_t>>& dv);
+
+  float* d_feats() const { return d_feats_; }
+  bool ready() const { return ready_; }
+
+private:
+  bool load_npz(const std::string& path, std::string* err);
+  bool load_gguf(Engine& eng, const std::string& path, std::string* err);
+  void upload_mask(const void* row);
+  void ensure_graphs(Engine& eng);
+  void destroy_graphs();
+  void run_inject_body(Engine& eng, int T);
+  void run_propose_body(Engine& eng);
+  void run_npz_gemm(Engine& eng, const DraftLinear& w, float* out, int T);
+  void run_gguf_linear(Engine& eng, const DraftLinear& w, float* xin, float* out, int T, bool prepared);
+  void run_lin(Engine& eng, const DraftLinear& w, float* xin, float* out, int T, bool prepared = false);
+  void run_rms(Engine& eng, float* x, float* w, float* y, int T);
+
+  bool ready_ = false;
+  int maxt_ = DEFAULT_MAXT;
+  std::vector<void*> gpu_allocs_;
+
+  DraftLinear fc_;
+  float* enc_norm_ = nullptr;
+  float* output_norm_ = nullptr;
+  float* mask_rows_ = nullptr; // [16, H]
+  std::array<DraftLayer, 5> layers_;
+  std::array<_Float16*, 5> kvK_{}; // [2064, 1024]
+  std::array<_Float16*, 5> kvV_{}; // [2064, 1024]
+  float* invf_ = nullptr;
+
+  // Scratch buffers
+  float* d_feats_ = nullptr; // [MAXT, 33280]
+  _Float16* d_half_ = nullptr; // GGUF only, [MAXT, 5*H] including the wider encoder input
+  std::array<int8_t*, 4> d_qa_{};   // K in {4096, 6656, 19968, 33280}
+  std::array<float*, 4> d_asc_{};
+  float* d_dx_ = nullptr;
+  float* d_du_ = nullptr;
+  float* d_du2_ = nullptr;
+  float* d_dd_ = nullptr;
+  float* d_dq_ = nullptr;
+  float* d_dkn_ = nullptr;
+  float* d_dk_ = nullptr;
+  float* d_dv_ = nullptr;
+  float* d_da_ = nullptr;
+  float* d_dout_ = nullptr;
+  float* d_dco_ = nullptr;
+  float* d_dm1_ = nullptr;
+  float* d_dm2_ = nullptr;
+  float* d_dact_ = nullptr;
+  float* d_dz_ = nullptr;
+  float* d_denc_ = nullptr;
+  float* d_dencn_ = nullptr;
+  float* d_dkraw_ = nullptr;
+  float* d_dknI_ = nullptr;
+  float* d_dvraw_ = nullptr;
+  float* d_part_ = nullptr; // reusable FP32 split-K partials
+  int* d_pos_ = nullptr;
+  int* h_pos_[2] = {nullptr, nullptr};
+  hipEvent_t ev_h2d_[2] = {nullptr, nullptr};
+  int h2d_slot_ = 0;
+  struct ProposalStaging {
+    int pos;
+    int picks[15];
+    float anchor[H];
+  };
+  ProposalStaging* h_proposal_ = nullptr;
+  hipGraphExec_t graph_propose_ = nullptr;
+  hipGraphExec_t graph_inj1_ = nullptr;
+  hipGraphExec_t graph_inj16_ = nullptr;
+  hipGraphExec_t graph_inj256_ = nullptr;
+};
+
+} // namespace rdna4

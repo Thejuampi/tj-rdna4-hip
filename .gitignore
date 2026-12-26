@@ -1,0 +1,15 @@
+build/
+*.exe
+*.hsaco
+*.o
+*.obj
+*.pdb
+*.lib
+*.dll
+*.gguf
+*.npz
+*.safetensors
+*.bin
+*.log
+__pycache__/
+.vscode/

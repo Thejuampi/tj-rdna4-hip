@@ -8,13 +8,14 @@ Model: `ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF` (`IQ3_XXS`, 9.24 GiB GPU)
 
 | Workload | Speed | Notes |
 |---|---:|---|
-| **Prefill (short ctx)** | **2,213 tok/s** | `115.7 ms` / 256 tok |
-| **Prefill (16K ctx)** | **1,925 tok/s** | `133.0 ms` / 256 tok (`1,851 tok/s` full 16K needle prompt) |
-| **Prefill (80K ctx)** | **1,557 tok/s** | 82,299-token needle prompt (`12.84 GiB` VRAM, 0 spill) |
-| **Code / edit (DFlash-2)** | **237–384 tok/s** | `28.8 ms` verify16 (`30.4 ms` @ 16K), lossless exact match |
-| **Tool calling (DFlash-2)** | **186–322 tok/s** | Thinking → commentary → tool call |
-| **Raw decode (no draft)** | **40.9 tok/s** | `24.4 ms/tok` (~90% of 640 GB/s practical ceiling) |
-| **VRAM footprint (16K KV)** | **12.30 GiB** | `0.09 GiB` non-local (0 PCIe spill), up to 256K+ context |
+| **Prefill (short ctx)** | **2,211 tok/s** | `115.8 ms` / 256 tok |
+| **Prefill (16K ctx)** | **1,925 tok/s** | `133.0 ms` / 256 tok (`1,830 tok/s` full 16K needle prompt) |
+| **80K ctx (needle)** | **70.0 tok/s dec** | `1,483 tok/s` prefill (`12.85 GiB` VRAM w/ DFlash, 0 spill) |
+| **142K ctx (needle)** | **40.6 tok/s dec** | `1,250 tok/s` prefill (`12.50 GiB` VRAM, 0 spill; `37.0 ms` verify16) |
+| **Code / edit (DFlash-2)** | **234–381 tok/s** | `29.1 ms` verify16, lossless exact match |
+| **Tool calling (DFlash-2)** | **185–319 tok/s** | Thinking → commentary → tool call |
+| **Raw decode (no draft)** | **40.2 → 37.5 tok/s** | `24.8 ms` @ 0 → `26.7 ms` @ 142K (~90% of 640 GB/s ceiling) |
+| **VRAM footprint (16K KV)** | **12.13 GiB** | Q8 paged full KV (`1.65 MiB/page`), `0.09 GiB` non-local, up to 295K ctx |
 
 Quality: **13/13 GGML quant types** pass exact parity vs `ggml-base.dll` (`~0.0002` FP16 WMMA, `0.000001` FP32 GEMV) and **5/5** end-to-end quality gates (math, coding, tool calling, 16K/80K needle retrieval).
 

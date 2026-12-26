@@ -3,7 +3,7 @@
 //   - Ternary weights: P2PERM (bit-striped 2-bit) + packed uint32_t gs (g16 | s8<<16) + float r[rows]
 //     -> hardware v_perm_b32 unpack, ZERO LUT LDS, 100% BIT-EXACT to FP32 scales!
 //   - KV cache: K row-major, V NATIVELY TRANSPOSED (full: [page][kv][d][0..255], slide: [kv][d][0..2303])
-//     -> ZERO global transpose kernel, ZERO vt scratch, single half8 K & Vt loads, __syncwarp only!
+//     -> ZERO global transpose kernel, ZERO vt scratch, vector K & Vt loads, __syncwarp only!
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 #include <cstdint>
@@ -334,6 +334,68 @@ extern "C" __global__ void qk_norm_rope_kv_write(float* __restrict__ q,
       vtp[(((int64_t)ppage * 2 + kv) * HD + d) * PAGE_TOKENS + off] = (_Float16)v_val;
     }
   }
+}
+
+// Full layers have no RoPE. Keep the same 128-lane RMS summation tree
+// for both projection paths and quantize K and V independently per head.
+__device__ __forceinline__ float block_max_128(float x) {
+  __shared__ float waves[4];
+  int d = threadIdx.x;
+  #pragma unroll
+  for (int off = 16; off; off >>= 1)
+    x = fmaxf(x, __shfl_xor_sync(0xffffffffull, x, off));
+  if (!(d & 31)) waves[d >> 5] = x;
+  __syncthreads();
+  float result = fmaxf(fmaxf(waves[0], waves[1]), fmaxf(waves[2], waves[3]));
+  __syncthreads(); // All waves must finish reading before the next reduction.
+  return result;
+}
+
+__device__ __forceinline__ int8_t quantize_kv_q8(float val, _Float16* scale) {
+  float amax = block_max_128(fabsf(val));
+  float sc = amax > 0.f ? amax / 127.f : 1.f;
+  float inv = amax > 0.f ? 127.f / amax : 0.f;
+  if (!threadIdx.x) *scale = (_Float16)sc;
+  return (int8_t)max(-127, min(127, (int)rintf(val * inv)));
+}
+
+__device__ __forceinline__ void write_full_q8(
+    float* q, float val, float v, int8_t* kpool, int8_t* vtp, _Float16* ks, _Float16* vs,
+    const int* ptable, const int* pos0p, float q_scale, int tok, int head) {
+  __shared__ float sh[HD];
+  int d = threadIdx.x;
+  sh[d] = val * val;
+  __syncthreads();
+  for (int stride = HD / 2; stride; stride >>= 1) {
+    if (d < stride) sh[d] += sh[d + stride];
+    __syncthreads();
+  }
+  float scale = head < HEADS ? q_scale : 1.f;
+  float normed = val * (scale / sqrtf(sh[0] * (1.f / HD) + 1e-5f));
+  if (head < HEADS) {
+    q[tok * Q_DIM + head * HD + d] = normed;
+    return;
+  }
+  int pos = *pos0p + tok, kv = head - HEADS, off = pos & PAGE_MASK;
+  int64_t page = ptable[pos >> PAGE_SHIFT];
+  int64_t key = (page * PAGE_TOKENS + off) * KVH + kv;
+  int64_t group = page * KVH + kv;
+  kpool[key * HD + d] = quantize_kv_q8(normed, ks + key);
+  vtp[(group * HD + d) * PAGE_TOKENS + off] =
+      quantize_kv_q8(v, vs + group * PAGE_TOKENS + off);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+qk_norm_rope_kv_write_q8(float* __restrict__ q, const float* __restrict__ k,
+                         const float* __restrict__ v, int8_t* __restrict__ kpool,
+                         int8_t* __restrict__ vtp, _Float16* __restrict__ ks,
+                         _Float16* __restrict__ vs, const int* __restrict__ ptable,
+                         const int* __restrict__ pos0p, float q_scale) {
+  int tok = blockIdx.x / 34, head = blockIdx.x % 34, d = threadIdx.x;
+  int idx = tok * KV_DIM + (head - HEADS) * HD + d;
+  float val = head < HEADS ? q[tok * Q_DIM + head * HD + d] : k[idx];
+  write_full_q8(q, val, head < HEADS ? 0.f : v[idx], kpool, vtp, ks, vs,
+                ptable, pos0p, q_scale, tok, head);
 }
 
 // =========================================================================
@@ -1411,6 +1473,8 @@ attention_vt_sk(const float* __restrict__ Q,
   }
 }
 
+#include "longctx_attn.hip"
+
 // Multi-query tiled prefill attention (16 queries x 32 keys per wave).
 extern "C" __global__ void __launch_bounds__(256, 2)
 attention_vt_pre16(const float* __restrict__ Q,
@@ -1725,6 +1789,157 @@ r3_attn_slide256(const float* __restrict__ Q, const _Float16* __restrict__ Kb,
                  const _Float16* __restrict__ Vtp, const int* __restrict__ ptable,
                  float* __restrict__ out, const int* __restrict__ pos0p, int T, int wphys) {
   r3_attn256<true>(Q, Kb, Vtp, ptable, out, pos0p);
+}
+
+// Full Q8 attention uses the same transposed WMMA as r3_attn256. One
+// wave handles a token and its 16 heads, so no probability transpose is needed.
+__device__ __forceinline__ half8 load_q8x8(const int8_t* p) {
+  return lc::load8<true>(p);
+}
+
+__device__ __forceinline__ half8 key_scales_q8(const _Float16* p, int kv) {
+  // Eight consecutive keys, interleaved by KV head.
+  half8 a = *(const half8*)p, b = *(const half8*)(p + 8);
+  return kv ? __builtin_shufflevector(a, b, 1,3,5,7,9,11,13,15)
+            : __builtin_shufflevector(a, b, 0,2,4,6,8,10,12,14);
+}
+
+template<bool Split>
+__device__ __forceinline__ void full_attention_q8(
+    const float* __restrict__ Q, const int8_t* __restrict__ Kb, const int8_t* __restrict__ Vtp,
+    const _Float16* __restrict__ Ks, const _Float16* __restrict__ Vs, const int* __restrict__ ptable,
+    float* __restrict__ out, float* __restrict__ pm, float* __restrict__ pl,
+    int tok, int kv, int lo, int hi, int split, int T) {
+  const int c = threadIdx.x & 15, h = (threadIdx.x >> 4) & 1;
+  const int head = kv * 16 + c;
+  const int row = tok * Q_DIM + head * HD + h * 8;
+  half8 Qf[8];
+  float8 O[8] = {};
+  #pragma unroll
+  for (int u = 0; u < 8; ++u)
+    Qf[u] = __builtin_convertvector(*(const float8*)(Q + row + 16*u), half8);
+
+  float m = -1e30f, l = 0.f;
+  const int first = lo & ~31;
+  int page = 0;
+  for (int kb = first; kb <= hi && lo <= hi; kb += 32) {
+    int off = kb & PAGE_MASK;
+    if (kb == first || !off) page = ptable[kb >> PAGE_SHIFT];
+    int64_t key = ((int64_t)page * PAGE_TOKENS + off) * KVH;
+    int64_t group = (int64_t)page * KVH + kv;
+    const int8_t* Ktile = Kb + (key + kv) * HD + c * KV_DIM + 8*h;
+    float8 S0 = {}, S1 = {};
+    #pragma unroll
+    for (int u = 0; u < 8; ++u) {
+      half8 K0 = load_q8x8(Ktile + 16*u);
+      half8 K1 = load_q8x8(Ktile + 16*KV_DIM + 16*u);
+      S0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(K0, Qf[u], S0);
+      S1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(K1, Qf[u], S1);
+      // Keep at most four K pairs live across the int8 conversions.
+      if (u == 3) asm volatile("" : : "v"(S0), "v"(S1) : "memory");
+      if (u & 1) __builtin_amdgcn_sched_barrier(0);
+    }
+
+    // With K * Q^T each accumulator element owns a different key.
+    const _Float16* kscale = Ks + key + 8*h*KVH;
+    S0 *= __builtin_convertvector(key_scales_q8(kscale, kv), float8) * ATTN_SCALE;
+    S1 *= __builtin_convertvector(key_scales_q8(kscale + 16*KVH, kv), float8) * ATTN_SCALE;
+    const bool full = kb >= lo && kb + 31 <= hi;
+    if (!full) {
+      #pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        int k = kb + 8*h + i;
+        if (k < lo || k > hi) S0[i] = -1e30f;
+        if (k + 16 < lo || k + 16 > hi) S1[i] = -1e30f;
+      }
+    }
+
+    const float v = r3_attn_reduce<true>(S0, S1);
+    const float nm = fmaxf(m, v);
+    const float sf = m > -1e29f ? exp2f((m - nm) * LOG2E) : 0.f;
+    m = nm;
+    l *= sf;
+    #pragma unroll
+    for (int d = 0; d < 8; ++d) O[d] *= sf;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      S0[i] = v > -1e29f ? exp2f((S0[i] - nm) * LOG2E) : 0.f;
+      S1[i] = v > -1e29f ? exp2f((S1[i] - nm) * LOG2E) : 0.f;
+      // Bound the temporaries used by the precise exp2f implementation.
+      if (i & 1) __builtin_amdgcn_sched_barrier(0);
+    }
+    l += r3_attn_reduce<false>(S0, S1);
+    const half8 P0 = __builtin_convertvector(S0, half8);
+    const half8 P1 = __builtin_convertvector(S1, half8);
+
+    // Dequantize V before WMMA. Folding these scales into P loses
+    // small probabilities when converting to FP16.
+    const _Float16* vscale = Vs + group * PAGE_TOKENS + off + 8*h;
+    half8 vs0 = *(const half8*)vscale, vs1 = *(const half8*)(vscale + 16);
+    if (!full) {
+      #pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        int k = kb + 8*h + i;
+        if (k < lo || k > hi) vs0[i] = 0;
+        if (k + 16 < lo || k + 16 > hi) vs1[i] = 0;
+      }
+    }
+    const int8_t* Vlane = Vtp + (group * HD + c) * PAGE_TOKENS + off + 8*h;
+    #pragma unroll
+    for (int d = 0; d < 8; ++d) {
+      const int8_t* Vrow = Vlane + 16*d * PAGE_TOKENS;
+      half8 V0 = load_q8x8(Vrow) * vs0;
+      half8 V1 = load_q8x8(Vrow + 16) * vs1;
+      O[d] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(V0, P0, O[d]);
+      O[d] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(V1, P1, O[d]);
+      if (d & 1) __builtin_amdgcn_sched_barrier(0);
+    }
+  }
+
+  if constexpr (Split) {
+    out += (int64_t)split * T * Q_DIM;
+    if (!h) {
+      int i = (split * T + tok) * HEADS + head;
+      pm[i] = m;
+      pl[i] = l;
+    }
+  }
+  float invl = l > 0.f ? 1.f / l : 0.f;
+  #pragma unroll
+  for (int d = 0; d < 8; ++d)
+    *(float8*)(out + row + 16*d) = Split ? O[d] : O[d] * invl;
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2)
+attention_vt_sk_q8(const float* Q, const int8_t* Kb, const int8_t* Vtp,
+                   const _Float16* Ks, const _Float16* Vs, const int* ptable,
+                   float* pacc, float* pm, float* pl, const int* pos0p, int T, int S) {
+  int wave = blockIdx.x * 8 + __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+  int split = wave % S, tk = wave / S, tok = tk >> 1;
+  if (tok >= T) return;
+  int p = *pos0p + tok, chunk = (p + S) / S;
+  int lo = split * chunk, hi = min(p, lo + chunk - 1);
+  full_attention_q8<true>(Q, Kb, Vtp, Ks, Vs, ptable, pacc, pm, pl,
+                          tok, tk & 1, lo, hi, split, T);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2)
+attention_vt_pre16_q8(const float* Q, const int8_t* Kb, const int8_t* Vtp,
+                      const _Float16* Ks, const _Float16* Vs, const int* ptable,
+                      float* out, const int* pos0p, int T) {
+  int tok = 8 * (blockIdx.x >> 1) + __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+  if (tok >= T) return;
+  full_attention_q8<false>(Q, Kb, Vtp, Ks, Vs, ptable, out, nullptr, nullptr,
+                           tok, blockIdx.x & 1, 0, *pos0p + tok, 0, T);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2)
+r3_attn_full256_q8(const float* Q, const int8_t* Kb, const int8_t* Vtp,
+                   const _Float16* Ks, const _Float16* Vs, const int* ptable,
+                   float* out, const int* pos0p, int T) {
+  int tok = 8 * (blockIdx.x >> 1) + __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+  full_attention_q8<false>(Q, Kb, Vtp, Ks, Vs, ptable, out, nullptr, nullptr,
+                           tok, blockIdx.x & 1, 0, *pos0p + tok, 0, T);
 }
 
 extern "C" __global__ void attention_merge_gqa(const float* __restrict__ pacc,

@@ -57,6 +57,7 @@ void Engine::shutdown() {
 
 void Engine::alloc_workspace() {
   const int M = cfg_.max_t;
+  const bool gguf = weights_.is_gguf;
   const int S_ATTN = 32;
   const int S_GEMM = 8;
 
@@ -71,27 +72,30 @@ void Engine::alloc_workspace() {
   size_t o_x        = reserve((size_t)M * H * 4);
   size_t o_h        = reserve((size_t)M * H * 4);
   size_t o_obuf     = reserve((size_t)M * H * 4);
-  size_t o_downbuf  = reserve((size_t)M * H * 4);
-  size_t o_xnorm    = reserve((size_t)M * H * 4);
+  // Post-attention consumes obuf before the FFN writes downbuf.
+  size_t o_downbuf  = gguf ? o_obuf : reserve((size_t)M * H * 4);
+  size_t o_xnorm    = reserve((size_t)(gguf ? 16 : M) * H * 4);
   size_t o_qbuf     = reserve((size_t)M * Q_DIM * 4);
   size_t o_gatebuf  = reserve((size_t)M * Q_DIM * 4);
   size_t o_attnbuf  = reserve((size_t)M * Q_DIM * 4);
-  size_t o_gatedbuf = reserve((size_t)M * Q_DIM * 4);
+  size_t o_gatedbuf = reserve((size_t)(gguf ? 1 : M) * Q_DIM * 4);
   size_t o_kbuf     = reserve((size_t)M * KV_DIM * 4);
   size_t o_vbuf     = reserve((size_t)M * KV_DIM * 4);
   size_t o_m1       = reserve((size_t)M * INTER * 4);
   size_t o_m2       = reserve((size_t)M * INTER * 4);
-  size_t o_act      = reserve((size_t)M * INTER * 4);
-  size_t o_z        = reserve((size_t)M * INTER * 4);
+  size_t o_act      = reserve((size_t)(gguf ? 1 : M) * INTER * 4);
+  size_t o_z        = gguf ? 0 : reserve((size_t)M * INTER * 4);
   size_t o_zh       = reserve((size_t)M * INTER * 2);
-  size_t o_qa       = reserve((size_t)M * INTER * 1);
-  size_t o_asc      = reserve((size_t)(INTER / 128) * M * 4);
+  size_t o_qa       = gguf ? 0 : reserve((size_t)M * INTER * 1);
+  size_t o_asc      = gguf ? 0 : reserve((size_t)(INTER / 128) * M * 4);
   size_t part_floats = std::max<size_t>((size_t)S_GEMM * 16 * INTER, (size_t)16 * M * KV_DIM);
   size_t o_part     = reserve(part_floats * 4);
   size_t o_aacc     = reserve((size_t)S_ATTN * 16 * Q_DIM * 4);
   size_t o_am       = reserve((size_t)S_ATTN * 16 * HEADS * 4);
   size_t o_al       = reserve((size_t)S_ATTN * 16 * HEADS * 4);
-  size_t o_logits   = reserve((size_t)16 * VOCAB * 4);
+  // The target and draft heads run outside the layer loop, after m1 dies.
+  size_t o_logits   = gguf && (size_t)M * INTER >= 16ull * VOCAB
+                        ? o_m1 : reserve((size_t)16 * VOCAB * 4);
   size_t o_pos      = reserve(16);
   size_t o_pid      = reserve(16 * 4);
   size_t o_pval     = reserve(16 * 4);
@@ -115,10 +119,10 @@ void Engine::alloc_workspace() {
   d_m1_           = reinterpret_cast<float*>(ptr(o_m1));
   d_m2_           = reinterpret_cast<float*>(ptr(o_m2));
   d_act_          = reinterpret_cast<float*>(ptr(o_act));
-  d_z_            = reinterpret_cast<float*>(ptr(o_z));
+  d_z_            = gguf ? nullptr : reinterpret_cast<float*>(ptr(o_z));
   d_zh_           = reinterpret_cast< _Float16* >(ptr(o_zh));
-  d_qa_           = reinterpret_cast<int8_t*>(ptr(o_qa));
-  d_asc_          = reinterpret_cast<float*>(ptr(o_asc));
+  d_qa_           = gguf ? nullptr : reinterpret_cast<int8_t*>(ptr(o_qa));
+  d_asc_          = gguf ? nullptr : reinterpret_cast<float*>(ptr(o_asc));
   d_part_         = reinterpret_cast<float*>(ptr(o_part));
   d_attn_acc_     = reinterpret_cast<float*>(ptr(o_aacc));
   d_attn_m_       = reinterpret_cast<float*>(ptr(o_am));
@@ -649,35 +653,58 @@ void Engine::run_forward_body(int T, bool /*for_graph*/) {
     }
 
     bool full = is_full_layer(li);
-    int wphys = full ? 0 : WINP;
-    int do_rope = full ? 0 : (weights_.is_gguf ? 2 : 1);
-    _Float16* kb = full ? kv_.full_k[full_layer_idx(li)] : kv_.slide_k[slide_layer_idx(li)];
-    _Float16* vb = full ? kv_.full_v[full_layer_idx(li)] : kv_.slide_v[slide_layer_idx(li)];
-    int* ptable = full ? kv_.d_ptable[full_layer_idx(li)] : nullptr;
-
-    if (paired_kv) {
-      // Last reader of d_h_ on this stream, before the next layer reuses it.
-      void* aqr[] = {&d_qbuf_, &d_h_, &kb, &vb, &ptable, &weights_.invf, &d_pos_, &wphys, &qs};
-      launch_timed(4, "r3_qk_write256", T * 34, 1, 1, 128, aqr);
-    } else {
-      void* aqr[] = {&d_qbuf_, &d_kbuf_, &d_vbuf_, &kb, &vb, &ptable, &weights_.invf, &d_pos_, &wphys, &do_rope, &qs};
-      launch_timed(4, "qk_norm_rope_kv_write", T * 34, 1, 1, 128, aqr);
-    }
-
-    int abucket = full ? 6 : 5;
-    if (T > 16) {
-      void* aa[] = {&d_qbuf_, &kb, &vb, &ptable, &d_attnbuf_, &d_pos_, &T, &wphys};
-      if (weights_.is_gguf && T == 256 && (wphys == 0 || wphys == 2304)) {
-        const char* kernel = wphys == 0 ? "r3_attn_full256" : "r3_attn_slide256";
-        launch_timed(abucket, kernel, 64, 1, 1, 256, aa);
+    int S = (T == 1 && full) ? 128 : 32;
+    if (full) {
+      int fi = full_layer_idx(li);
+      auto* kb = kv_.full_k[fi];
+      auto* vb = kv_.full_v[fi];
+      auto* ks = kv_.full_ks[fi];
+      auto* vs = kv_.full_vs[fi];
+      int* ptable = kv_.d_ptable[fi];
+      if (paired_kv) {
+        void* aqr[] = {&d_qbuf_, &d_h_, &kb, &vb, &ks, &vs, &ptable, &d_pos_, &qs};
+        launch_timed(4, "r3_qk_write256_q8", T * 34, 1, 1, 128, aqr);
       } else {
-        int gx = ((T + 15) >> 4) * 4;
-        launch_timed(abucket, "attention_vt_pre16", gx, 1, 1, 256, aa);
+        void* aqr[] = {&d_qbuf_, &d_kbuf_, &d_vbuf_, &kb, &vb, &ks, &vs, &ptable, &d_pos_, &qs};
+        launch_timed(4, "qk_norm_rope_kv_write_q8", T * 34, 1, 1, 128, aqr);
+      }
+      if (T > 16) {
+        void* aa[] = {&d_qbuf_, &kb, &vb, &ks, &vs, &ptable, &d_attnbuf_, &d_pos_, &T};
+        if (weights_.is_gguf && T == 256)
+          launch_timed(6, "r3_attn_full256_q8", 64, 1, 1, 256, aa);
+        else
+          launch_timed(6, "attention_vt_pre16_q8", ((T + 15) >> 4) * 4, 1, 1, 256, aa);
+      } else if (weights_.is_gguf && T == 16) {
+        void* aa[] = {&d_qbuf_, &kb, &vb, &ks, &vs, &ptable, &d_attn_acc_, &d_attn_m_, &d_attn_l_, &d_pos_};
+        launch_timed(6, "lc_attn_ver16_q8", 2 * S * 2, 1, 1, 256, aa);
+      } else {
+        void* aa[] = {&d_qbuf_, &kb, &vb, &ks, &vs, &ptable, &d_attn_acc_, &d_attn_m_, &d_attn_l_, &d_pos_, &T, &S};
+        launch_timed(6, "attention_vt_sk_q8", (T * 2 * S + 7) / 8, 1, 1, 256, aa);
       }
     } else {
-      int S = (T == 1 && full) ? 128 : 32;
-      void* aa[] = {&d_qbuf_, &kb, &vb, &ptable, &d_attn_acc_, &d_attn_m_, &d_attn_l_, &d_pos_, &T, &wphys, &S};
-      launch_timed(abucket, "attention_vt_sk", (T * 2 * S + 7) / 8, 1, 1, 256, aa);
+      int wphys = WINP, do_rope = weights_.is_gguf ? 2 : 1;
+      auto* kb = kv_.slide_k[slide_layer_idx(li)];
+      auto* vb = kv_.slide_v[slide_layer_idx(li)];
+      int* ptable = nullptr;
+      if (paired_kv) {
+        void* aqr[] = {&d_qbuf_, &d_h_, &kb, &vb, &ptable, &weights_.invf, &d_pos_, &wphys, &qs};
+        launch_timed(4, "r3_qk_write256", T * 34, 1, 1, 128, aqr);
+      } else {
+        void* aqr[] = {&d_qbuf_, &d_kbuf_, &d_vbuf_, &kb, &vb, &ptable, &weights_.invf, &d_pos_, &wphys, &do_rope, &qs};
+        launch_timed(4, "qk_norm_rope_kv_write", T * 34, 1, 1, 128, aqr);
+      }
+      if (T > 16) {
+        void* aa[] = {&d_qbuf_, &kb, &vb, &ptable, &d_attnbuf_, &d_pos_, &T, &wphys};
+        if (weights_.is_gguf && T == 256 && wphys == 2304)
+          launch_timed(5, "r3_attn_slide256", 64, 1, 1, 256, aa);
+        else
+          launch_timed(5, "attention_vt_pre16", ((T + 15) >> 4) * 4, 1, 1, 256, aa);
+      } else {
+        void* aa[] = {&d_qbuf_, &kb, &vb, &ptable, &d_attn_acc_, &d_attn_m_, &d_attn_l_, &d_pos_, &T, &wphys, &S};
+        launch_timed(5, "attention_vt_sk", (T * 2 * S + 7) / 8, 1, 1, 256, aa);
+      }
+    }
+    if (T <= 16) {
       void* am[] = {&d_attn_acc_, &d_attn_m_, &d_attn_l_, &d_attnbuf_, &T, &S};
       launch_timed(7, "attention_merge_gqa", T * HEADS, 1, 1, 128, am);
     }
@@ -787,9 +814,11 @@ void Engine::run_lm_head_t16(float* d_in_normed) {
 void Engine::run_head_t1(int T) {
   int hdim = H, mode1 = 1, vocab = VOCAB;
   float eps = RMS_EPS;
-  void* an[] = {&d_x_, &weights_.final_norm, &d_xnorm_, &hdim, &eps, &mode1};
-  launch_timed(0, "rms_norm", T, 1, 1, 256, an);
-  float* last = d_xnorm_ + (int64_t)(T - 1) * H;
+  // Prefill may pass T > 16. Only its last row feeds this head.
+  float* input = d_x_ + (int64_t)(T - 1) * H;
+  float* last = d_xnorm_;
+  void* an[] = {&input, &weights_.final_norm, &last, &hdim, &eps, &mode1};
+  launch_timed(0, "rms_norm", 1, 1, 1, 256, an);
   if (weights_.is_gguf) {
     run_gguf_linear(weights_.g_head, last, d_logits_batch_, 1, false, 9);
   } else {
@@ -1065,8 +1094,8 @@ void Engine::check_vram_pressure(int needed_tokens) {
   MemStats ms = query_mem_stats();
   if (!ms.dxgi_ok) return;
   int64_t headroom = static_cast<int64_t>(ms.vram_local_budget) - static_cast<int64_t>(ms.vram_local_usage);
-  bool spilling = ms.vram_nonlocal_usage > (384ull << 20);
-  bool tight = headroom < static_cast<int64_t>(extra_bytes + (640ull << 20));
+  bool spilling = ms.vram_nonlocal_usage > (256ull << 20);
+  bool tight = headroom < static_cast<int64_t>(extra_bytes + (384ull << 20));
   if (!spilling && !tight) return;
   CK_HIP(hipStreamSynchronize(stream_));
   set_draft_feats(nullptr);
@@ -1144,8 +1173,11 @@ GenResult Engine::generate(const GenRequest& req) {
   res.cached_tokens = cached;
 
   // Never let KV growth push weights/KV into WDDM shared memory (PCIe): shed the draft first.
-  check_vram_pressure(P + std::min(max_new, 1024));
+  const int pre_need = P + std::min(max_new, 1024);
+  check_vram_pressure(pre_need);
   draft_on = (draft_ && draft_->ready());
+  // Pre-grow full KV in one jump to avoid stepped HIP allocator fragmentation & mid-prefill recaptures.
+  if (kv_.ensure_tokens(pre_need) && cfg_.use_graphs) ensure_graphs();
 
   // Aligned checkpoint boundary for external requests (multi-turn Pi tool loops!)
   const int C = ((P - 1) / PAGE_TOKENS) * PAGE_TOKENS;

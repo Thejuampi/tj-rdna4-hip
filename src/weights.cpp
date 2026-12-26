@@ -588,27 +588,40 @@ int KVPool::grow_target_pages(int needed_tokens) const {
   return std::min(new_pages, max_pages);
 }
 
+// Replace one plane at a time to limit transient VRAM. Shrink discards
+// the old prefix after reset, while growth preserves all resident pages.
+static void resize_full_kv(KVPool& pool, int pages, bool preserve) {
+  auto resize = [&]<class T>(T*& ptr, size_t width) {
+    size_t old = preserve ? pool.cap_pages * PAGE_TOKENS * width : 0;
+    size_t count = pages * PAGE_TOKENS * width;
+    if (!preserve && ptr) { (void)hipFree(ptr); ptr = nullptr; }
+    T* next = nullptr;
+    CK_HIP(hipMalloc(reinterpret_cast<void**>(&next), count * sizeof(T)));
+    if (old) {
+      CK_HIP(hipMemcpy(next, ptr, old * sizeof(T), hipMemcpyDeviceToDevice));
+      (void)hipFree(ptr);
+    }
+    CK_HIP(hipMemset(next + old, 0, (count - old) * sizeof(T)));
+    ptr = next;
+  };
+  for (int i = 0; i < FULL_LAYERS; ++i) {
+    resize(pool.full_k[i], KV_DIM);
+    resize(pool.full_v[i], KV_DIM);
+    resize(pool.full_ks[i], KVH);
+    resize(pool.full_vs[i], KVH);
+  }
+  CK_HIP(hipDeviceSynchronize());
+  pool.cap_pages = pages;
+  ++pool.generation;
+}
+
 bool KVPool::shrink_to(int target_tokens) {
   int target_pages = std::max(64, (target_tokens + PAGE_TOKENS - 1) / PAGE_TOKENS);
   target_pages = std::min(target_pages, max_pages);
   if (cap_pages <= std::max(128, target_pages * 2)) return false;
   int old_pages = cap_pages;
-  size_t page_bytes = static_cast<size_t>(PAGE_TOKENS) * KV_DIM * sizeof(_Float16);
-  size_t new_bytes = static_cast<size_t>(target_pages) * page_bytes;
   CK_HIP(hipDeviceSynchronize());
-  for (int i = 0; i < FULL_LAYERS; i++) {
-    if (full_k[i]) { (void)hipFree(full_k[i]); full_k[i] = nullptr; }
-    if (full_v[i]) { (void)hipFree(full_v[i]); full_v[i] = nullptr; }
-  }
-  for (int i = 0; i < FULL_LAYERS; i++) {
-    CK_HIP(hipMalloc(reinterpret_cast<void**>(&full_k[i]), new_bytes));
-    CK_HIP(hipMalloc(reinterpret_cast<void**>(&full_v[i]), new_bytes));
-    CK_HIP(hipMemset(full_k[i], 0, new_bytes));
-    CK_HIP(hipMemset(full_v[i], 0, new_bytes));
-  }
-  CK_HIP(hipDeviceSynchronize());
-  cap_pages = target_pages;
-  generation++;
+  resize_full_kv(*this, target_pages, false);
   std::printf("[KVPOOL] shrunk full KV %d -> %d pages (%d tok)\n", old_pages, cap_pages, cap_pages * PAGE_TOKENS);
   std::fflush(stdout);
   return true;
@@ -622,35 +635,15 @@ bool KVPool::ensure_tokens(int needed_tokens) {
     std::exit(1);
   }
   int new_pages = grow_target_pages(needed_tokens);
-  size_t page_bytes = static_cast<size_t>(PAGE_TOKENS) * KV_DIM * sizeof(_Float16);
-  size_t old_bytes = static_cast<size_t>(cap_pages) * page_bytes;
-  size_t new_bytes = static_cast<size_t>(new_pages) * page_bytes;
-
   double t0 = now_ms();
-  for (int i = 0; i < FULL_LAYERS; i++) {
-    _Float16* nk = nullptr;
-    _Float16* nv = nullptr;
-    CK_HIP(hipMalloc(reinterpret_cast<void**>(&nk), new_bytes));
-    CK_HIP(hipMalloc(reinterpret_cast<void**>(&nv), new_bytes));
-    if (old_bytes > 0) {
-      CK_HIP(hipMemcpy(nk, full_k[i], old_bytes, hipMemcpyDeviceToDevice));
-      CK_HIP(hipMemcpy(nv, full_v[i], old_bytes, hipMemcpyDeviceToDevice));
-      (void)hipFree(full_k[i]);
-      (void)hipFree(full_v[i]);
-    }
-    if (new_bytes > old_bytes) {
-      CK_HIP(hipMemset(reinterpret_cast<uint8_t*>(nk) + old_bytes, 0, new_bytes - old_bytes));
-      CK_HIP(hipMemset(reinterpret_cast<uint8_t*>(nv) + old_bytes, 0, new_bytes - old_bytes));
-    }
-    full_k[i] = nk;
-    full_v[i] = nv;
+  resize_full_kv(*this, new_pages, true);
+  {
+    hipMemPool_t pool = nullptr;
+    if (hipDeviceGetDefaultMemPool(&pool, 0) == hipSuccess && pool) (void)hipMemPoolTrimTo(pool, 0);
   }
-  CK_HIP(hipDeviceSynchronize());
-  cap_pages = new_pages;
-  generation++;
   std::printf("[KVPOOL] grew native-Vt full KV to %d pages (%d tok, %.1f MiB full + %.1f MiB slide) in %.1f ms\n",
               cap_pages, cap_pages * PAGE_TOKENS,
-              (2.0 * FULL_LAYERS * new_bytes) / (1024.0 * 1024.0),
+              (cap_pages * bytes_per_page_all()) / (1024.0 * 1024.0),
               (2.0 * SLIDE_LAYERS * WINP * KV_DIM * 2.0) / (1024.0 * 1024.0),
               now_ms() - t0);
   std::fflush(stdout);
@@ -677,6 +670,8 @@ void KVPool::free_all() {
   for (int i = 0; i < FULL_LAYERS; i++) {
     if (full_k[i]) { (void)hipFree(full_k[i]); full_k[i] = nullptr; }
     if (full_v[i]) { (void)hipFree(full_v[i]); full_v[i] = nullptr; }
+    if (full_ks[i]) { (void)hipFree(full_ks[i]); full_ks[i] = nullptr; }
+    if (full_vs[i]) { (void)hipFree(full_vs[i]); full_vs[i] = nullptr; }
     if (d_ptable[i]) { (void)hipFree(d_ptable[i]); d_ptable[i] = nullptr; }
   }
   cap_pages = 0;

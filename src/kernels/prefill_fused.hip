@@ -213,3 +213,29 @@ r3_qk_write256(float* __restrict__ q, const float* __restrict__ partials,
     vtp[((int64_t)page * KV_DIM + col) * PAGE_TOKENS + off] = (_Float16)v;
   }
 }
+
+extern "C" __global__ void __launch_bounds__(128)
+r3_qk_write256_q8(float* __restrict__ q, const float* __restrict__ partials,
+                  int8_t* __restrict__ kpool, int8_t* __restrict__ vtp,
+                  _Float16* __restrict__ ks, _Float16* __restrict__ vs,
+                  const int* __restrict__ ptable, const int* __restrict__ pos0p, float q_scale) {
+  int t = blockIdx.x / 34, head = blockIdx.x % 34, d = threadIdx.x;
+  int col = (head - HEADS) * HD + d;
+  float val, v = 0.f;
+  if (head < HEADS) {
+    val = q[t * Q_DIM + head * HD + d];
+  } else {
+    const float* kp = partials + t * KV_DIM + col;
+    const float* vp = kp + r3::splits * r3::plane;
+    // Preserve sum_partials' split-zero initialization and ordered FP32 adds.
+    val = kp[0];
+    v = vp[0];
+    #pragma unroll
+    for (int s = 1; s < r3::splits; ++s) {
+      val += kp[s * r3::plane];
+      v += vp[s * r3::plane];
+    }
+  }
+
+  write_full_q8(q, val, v, kpool, vtp, ks, vs, ptable, pos0p, q_scale, t, head);
+}

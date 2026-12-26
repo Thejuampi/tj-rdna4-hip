@@ -97,8 +97,10 @@ struct ModelWeights {
 //     slide_k: [SLIDE_LAYERS][WINP=2304][KV_DIM=256] fp16
 //     slide_v: [SLIDE_LAYERS][KVH=2][HD=128][WINP=2304] fp16  <-- native Vt!
 // - 13 full layers (paged, PAGE_TOKENS=256):
-//     full_k:  [cap_pages][PAGE_TOKENS=256][KV_DIM=256] fp16
-//     full_v:  [cap_pages][KVH=2][HD=128][PAGE_TOKENS=256] fp16 <-- native Vt!
+//     full_k:  [cap_pages][PAGE_TOKENS=256][KV_DIM=256] int8
+//     full_v:  [cap_pages][KVH=2][HD=128][PAGE_TOKENS=256] int8 <-- native Vt!
+//     full_ks: [cap_pages][PAGE_TOKENS][KVH] fp16
+//     full_vs: [cap_pages][KVH][PAGE_TOKENS] fp16
 struct KVPool {
   _Float16* slide_k_slab = nullptr;
   _Float16* slide_v_slab = nullptr;
@@ -108,8 +110,10 @@ struct KVPool {
   int max_ctx = DEFAULT_MAX_CTX;
   int max_pages = 0;
   int cap_pages = 0;
-  std::array<_Float16*, FULL_LAYERS> full_k{};
-  std::array<_Float16*, FULL_LAYERS> full_v{};
+  std::array<int8_t*, FULL_LAYERS> full_k{};
+  std::array<int8_t*, FULL_LAYERS> full_v{};
+  std::array<_Float16*, FULL_LAYERS> full_ks{};
+  std::array<_Float16*, FULL_LAYERS> full_vs{};
   std::array<int*, FULL_LAYERS> d_ptable{};
   std::array<std::vector<int>, FULL_LAYERS> h_ptable;
 
@@ -119,7 +123,9 @@ struct KVPool {
   bool ensure_tokens(int needed_tokens); // returns true if pool grew (pointers changed)
   int grow_target_pages(int needed_tokens) const; // pages after the next stepped growth (== cap_pages if none)
   bool shrink_to(int target_tokens);     // returns true if pool shrank (pointers changed)
-  static constexpr size_t bytes_per_page_all() { return 2ull * FULL_LAYERS * PAGE_TOKENS * KV_DIM * sizeof(_Float16); }
+  static constexpr size_t bytes_per_page_all() {
+    return 2ull * FULL_LAYERS * PAGE_TOKENS * (KV_DIM * sizeof(int8_t) + KVH * sizeof(_Float16));
+  }
   void save_sliding_to_host(std::vector<uint16_t>& dst_k, std::vector<uint16_t>& dst_v) const;
   void restore_sliding_from_host(const std::vector<uint16_t>& src_k, const std::vector<uint16_t>& src_v);
   void free_all();

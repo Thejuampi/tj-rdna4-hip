@@ -1565,6 +1565,168 @@ attention_vt_pre16(const float* __restrict__ Q,
   }
 }
 
+// One wave owns a token and the 16 query heads of one KV group. Multiplying
+// K * Q^T and V^T * P^T keeps both probabilities and output in head columns.
+template<bool Max>
+__device__ __forceinline__ float r3_attn_reduce(float8 a, float8 b) {
+  auto combine = [](float x, float y) { return Max ? fmaxf(x, y) : x + y; };
+  // Match pre16's (key, key+16) pairs, then its XOR 1, 2, 4, 8 tree.
+  float8 v;
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) v[i] = combine(a[i], b[i]);
+  #pragma unroll
+  for (int n = 4; n; n >>= 1) {
+    #pragma unroll
+    for (int i = 0; i < n; ++i) v[i] = combine(v[2*i], v[2*i + 1]);
+  }
+  // Identity selectors in the opposite 16-lane row give lane ^ 16.
+  const uint32_t x = __builtin_bit_cast(uint32_t, v[0]);
+  const uint32_t peer = __builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false);
+  return combine(v[0], __builtin_bit_cast(float, peer));
+}
+
+template<bool Sliding>
+__device__ __forceinline__ void r3_attn256(const float* __restrict__ Q,
+                                           const _Float16* __restrict__ Kb,
+                                           const _Float16* __restrict__ Vtp,
+                                           const int* __restrict__ ptable,
+                                           float* __restrict__ out,
+                                           const int* __restrict__ pos0p) {
+  constexpr int ring = 2304;
+  constexpr int stride = Sliding ? ring : PAGE_TOKENS;
+  static_assert(HD == 128 && KVH == 2 && HEADS == 32 && WIN_LOGICAL == 2048);
+  static_assert(PAGE_TOKENS == 256 && ring % 32 == 0);
+  const int kv = blockIdx.x & 1;
+  const int tok = 8 * (blockIdx.x >> 1) + __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+  const int lane = threadIdx.x & 31, c = lane & 15, h = lane >> 4;
+  const int head = 16 * kv + c;
+  const int hi = *pos0p + tok;
+  const int lo = Sliding ? max(0, hi - (WIN_LOGICAL - 1)) : 0;
+  const int row = tok * Q_DIM + head * HD + h * 8;
+  half8 Qf[8];
+  float8 O[8] = {};
+  #pragma unroll
+  for (int u = 0; u < 8; ++u)
+    Qf[u] = __builtin_convertvector(*(const float8*)(Q + row + 16*u), half8);
+
+  float m = -1e30f, l = 0.f;
+  const int first = lo & ~31;
+  int slot = Sliding ? first % ring : 0;
+  int page = 0;
+  // A 2048-key window covers 64 aligned tiles or 65 when misaligned.
+  for (int kb = first; kb <= hi; kb += 32) {
+    const _Float16 *Ktile, *Vtile;
+    if constexpr (Sliding) {
+      Ktile = Kb + slot * KV_DIM + kv * HD;
+      Vtile = Vtp + kv * HD * stride + slot;
+      slot += 32;
+      if (slot == ring) slot = 0;
+    } else {
+      const int offset = kb & PAGE_MASK;
+      if (offset == 0) page = ptable[kb >> PAGE_SHIFT];
+      Ktile = Kb + (((int64_t)page << PAGE_SHIFT) + offset) * KV_DIM + kv * HD;
+      Vtile = Vtp + ((int64_t)page * KVH + kv) * HD * stride + offset;
+    }
+
+    const bool full = kb >= lo && kb + 31 <= hi;
+    const int k0 = full ? c : min(max(kb + c, lo), hi) - kb;
+    const int k1 = full ? c + 16 : min(max(kb + c + 16, lo), hi) - kb;
+    float8 S0 = {}, S1 = {};
+    // Issue four K16 steps at a time without keeping the entire K tile live.
+    #pragma unroll
+    for (int u = 0; u < 8; ++u) {
+      const int col = 16*u + 8*h;
+      half8 K0 = *(const half8*)(Ktile + k0 * KV_DIM + col);
+      half8 K1 = *(const half8*)(Ktile + k1 * KV_DIM + col);
+      S0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(K0, Qf[u], S0);
+      S1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(K1, Qf[u], S1);
+      if ((u & 3) == 3) __builtin_amdgcn_sched_barrier(0);
+    }
+
+    S0 *= ATTN_SCALE;
+    S1 *= ATTN_SCALE;
+    using mask8 = short __attribute__((ext_vector_type(8)));
+    mask8 valid0 = {}, valid1 = {};
+    if (!full) {
+      #pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int key = kb + 8*h + i;
+        valid0[i] = -(key >= lo && key <= hi);
+        valid1[i] = -(key + 16 >= lo && key + 16 <= hi);
+        if (!valid0[i]) S0[i] = -1e30f;
+        if (!valid1[i]) S1[i] = -1e30f;
+      }
+    }
+
+    const float v = r3_attn_reduce<true>(S0, S1);
+    const float nm = fmaxf(m, v);
+    const float sf = m > -1e29f ? exp2f((m - nm) * LOG2E) : 0.f;
+    m = nm;
+    l *= sf;
+    #pragma unroll
+    for (int d = 0; d < 8; ++d) O[d] *= sf;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      S0[i] = v > -1e29f ? exp2f((S0[i] - nm) * LOG2E) : 0.f;
+      S1[i] = v > -1e29f ? exp2f((S1[i] - nm) * LOG2E) : 0.f;
+      // Bound the temporaries used by the precise exp2f implementation.
+      if (i & 1) __builtin_amdgcn_sched_barrier(0);
+    }
+    l += r3_attn_reduce<false>(S0, S1);
+    const half8 P0 = __builtin_convertvector(S0, half8);
+    const half8 P1 = __builtin_convertvector(S1, half8);
+
+    const _Float16* Vlane = Vtile + c * stride + 8*h;
+    #pragma unroll
+    for (int d = 0; d < 8; d += 2) {
+      half8 V0[2], V1[2];
+      #pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        const _Float16* Vrow = Vlane + 16*(d + j) * stride;
+        V0[j] = *(const half8*)Vrow;
+        V1[j] = *(const half8*)(Vrow + 16);
+      }
+      if (!full) {
+        // A masked zero probability must never multiply a stale NaN in Vt.
+        const vu4 mask0 = __builtin_bit_cast(vu4, valid0);
+        const vu4 mask1 = __builtin_bit_cast(vu4, valid1);
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+          V0[j] = __builtin_bit_cast(half8, __builtin_bit_cast(vu4, V0[j]) & mask0);
+          V1[j] = __builtin_bit_cast(half8, __builtin_bit_cast(vu4, V1[j]) & mask1);
+        }
+      }
+      #pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        O[d+j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(V0[j], P0, O[d+j]);
+        O[d+j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(V1[j], P1, O[d+j]);
+      }
+      // Compiler-only fence. Consume this pair before the next masked loads
+      // so LLVM cannot hoist all 16 V fragments across the boundary checks.
+      asm volatile("" : : "v"(O[d]), "v"(O[d+1]) : "memory");
+    }
+  }
+
+  const float invl = l > 0.f ? 1.0f / l : 0.f;
+  #pragma unroll
+  for (int d = 0; d < 8; ++d)
+    *(float8*)(out + row + 16*d) = O[d] * invl;
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2)
+r3_attn_full256(const float* __restrict__ Q, const _Float16* __restrict__ Kb,
+                const _Float16* __restrict__ Vtp, const int* __restrict__ ptable,
+                float* __restrict__ out, const int* __restrict__ pos0p, int T, int wphys) {
+  r3_attn256<false>(Q, Kb, Vtp, ptable, out, pos0p);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2)
+r3_attn_slide256(const float* __restrict__ Q, const _Float16* __restrict__ Kb,
+                 const _Float16* __restrict__ Vtp, const int* __restrict__ ptable,
+                 float* __restrict__ out, const int* __restrict__ pos0p, int T, int wphys) {
+  r3_attn256<true>(Q, Kb, Vtp, ptable, out, pos0p);
+}
+
 extern "C" __global__ void attention_merge_gqa(const float* __restrict__ pacc,
                                                const float* __restrict__ pm,
                                                const float* __restrict__ pl,
@@ -1898,3 +2060,4 @@ gemm_q4_i8_r128_f16(const int8_t* __restrict__ qa,
 }
 
 #include "ggml_kernels.hip"
+#include "prefill_fused.hip"

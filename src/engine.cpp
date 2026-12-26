@@ -548,17 +548,59 @@ void Engine::run_forward_body(int T, bool /*for_graph*/) {
      4,-1,-1
   };
 
+  // A fused FFN boundary produces the next layer's input. Decide for the
+  // entire chain before replacing any FP32 d_h_ producer.
+  auto direct = [&](const GgufWeight& w, int rows, int k) {
+    return w.rows == rows && w.K == k && gguf_pre64(w, T, cfg_.max_t).direct;
+  };
+  auto split_q8 = [&](const GgufWeight& w) {
+    return w.type == GGML_TYPE_Q8_0 && w.rows == 256 && w.K == 6656 &&
+           gguf_pre64(w, T, cfg_.max_t).nsk == 13;
+  };
+  const bool packed_chain = weights_.is_gguf && T == 256 && cfg_.max_t == 256 &&
+      LAYERS == 52 && H == 6656 && Q_DIM == 4096 && KV_DIM == 256 && INTER == 19968 &&
+      std::all_of(weights_.layers.begin(), weights_.layers.end(), [&](const LayerWeights& L) {
+        return direct(L.g_q, Q_DIM, H) && direct(L.g_gate, Q_DIM, H) && direct(L.g_o, H, Q_DIM) &&
+               direct(L.g_mlp_gate, INTER, H) && direct(L.g_mlp_up, INTER, H) &&
+               direct(L.g_mlp_down, H, INTER) && split_q8(L.g_k) && split_q8(L.g_v);
+      });
+  // Set false for the norm-only A/B. Only the original K/V need plain FP16.
+  constexpr bool pair_q8_kv = true;
+  const bool paired_kv = packed_chain && pair_q8_kv;
+  _Float16* attn_plain = packed_chain && !paired_kv ? d_zh_ : nullptr;
+  _Float16* attn_packed = attn_plain ? d_zh_ + T * H : d_zh_;
+  float* linear_input = packed_chain ? nullptr : d_h_;
+  auto add_norm_pack = [&](float* src, const float* post, const float* pre,
+                           _Float16* packed, _Float16* plain) {
+    void* args[] = {&d_x_, &src, &post, &pre, &packed, &plain};
+    launch_timed(0, "r3_add_norm_pack256", T, 1, 1, 256, args);
+  };
+  if (packed_chain) {
+    void* args[] = {&d_x_, &weights_.layers[0].input_ln, &attn_packed, &attn_plain};
+    launch_timed(0, "r3_norm_pack256", T, 1, 1, 256, args);
+  }
+
   for (int li = 0; li < LAYERS; li++) {
     const LayerWeights& L = weights_.layers[li];
-    void* an1[] = {&d_x_, const_cast<float**>(&L.input_ln), &d_h_, &hdim, &eps, &mode0};
-    launch_timed(0, "rms_norm", T, 1, 1, 256, an1);
+    if (!packed_chain) {
+      void* an1[] = {&d_x_, const_cast<float**>(&L.input_ln), &d_h_, &hdim, &eps, &mode0};
+      launch_timed(0, "rms_norm", T, 1, 1, 256, an1);
+    }
 
     if (weights_.is_gguf) {
-      const auto* packed = prepare_gguf_input(d_h_, T, H, {&L.g_q, &L.g_k, &L.g_v, &L.g_gate});
-      run_gguf_linear(L.g_q,    d_h_, d_qbuf_,    T, T > 1, 2, packed);
-      run_gguf_linear(L.g_k,    d_h_, d_kbuf_,    T, T > 1, 3, packed);
-      run_gguf_linear(L.g_v,    d_h_, d_vbuf_,    T, T > 1, 3, packed);
-      run_gguf_linear(L.g_gate, d_h_, d_gatebuf_, T, T > 1, 2, packed);
+      const auto* packed = packed_chain ? attn_packed :
+          prepare_gguf_input(d_h_, T, H, {&L.g_q, &L.g_k, &L.g_v, &L.g_gate});
+      run_gguf_linear(L.g_q, linear_input, d_qbuf_, T, T > 1, 2, packed);
+      if (paired_kv) {
+        // d_h_ is now free for exactly 2 * 13 * 256 * 256 FP32 partials.
+        void* akv[] = {&attn_packed, const_cast<uint8_t**>(&L.g_k.data),
+                       const_cast<uint8_t**>(&L.g_v.data), &d_h_};
+        launch_timed(3, "r3_q8_kv256", 8, 13, 1, 256, akv);
+      } else {
+        run_gguf_linear(L.g_k, linear_input, d_kbuf_, T, T > 1, 3, packed);
+        run_gguf_linear(L.g_v, linear_input, d_vbuf_, T, T > 1, 3, packed);
+      }
+      run_gguf_linear(L.g_gate, linear_input, d_gatebuf_, T, T > 1, 2, packed);
     } else if (T == 1) {
       _Float16* zh0 = d_zh_;
       _Float16* zh1 = d_zh_ + H;
@@ -602,15 +644,25 @@ void Engine::run_forward_body(int T, bool /*for_graph*/) {
     _Float16* vb = full ? kv_.full_v[full_layer_idx(li)] : kv_.slide_v[slide_layer_idx(li)];
     int* ptable = full ? kv_.d_ptable[full_layer_idx(li)] : nullptr;
 
-    // Fused qk_norm + optional RoPE + K write + native-Vt write (1 launch vs 4!)
-    void* aqr[] = {&d_qbuf_, &d_kbuf_, &d_vbuf_, &kb, &vb, &ptable, &weights_.invf, &d_pos_, &wphys, &do_rope, &qs};
-    launch_timed(4, "qk_norm_rope_kv_write", T * 34, 1, 1, 128, aqr);
+    if (paired_kv) {
+      // Last reader of d_h_ on this stream, before the next layer reuses it.
+      void* aqr[] = {&d_qbuf_, &d_h_, &kb, &vb, &ptable, &weights_.invf, &d_pos_, &wphys, &qs};
+      launch_timed(4, "r3_qk_write256", T * 34, 1, 1, 128, aqr);
+    } else {
+      void* aqr[] = {&d_qbuf_, &d_kbuf_, &d_vbuf_, &kb, &vb, &ptable, &weights_.invf, &d_pos_, &wphys, &do_rope, &qs};
+      launch_timed(4, "qk_norm_rope_kv_write", T * 34, 1, 1, 128, aqr);
+    }
 
     int abucket = full ? 6 : 5;
     if (T > 16) {
-      int gx = ((T + 15) >> 4) * 4;
       void* aa[] = {&d_qbuf_, &kb, &vb, &ptable, &d_attnbuf_, &d_pos_, &T, &wphys};
-      launch_timed(abucket, "attention_vt_pre16", gx, 1, 1, 256, aa);
+      if (weights_.is_gguf && T == 256 && (wphys == 0 || wphys == 2304)) {
+        const char* kernel = wphys == 0 ? "r3_attn_full256" : "r3_attn_slide256";
+        launch_timed(abucket, kernel, 64, 1, 1, 256, aa);
+      } else {
+        int gx = ((T + 15) >> 4) * 4;
+        launch_timed(abucket, "attention_vt_pre16", gx, 1, 1, 256, aa);
+      }
     } else {
       int S = (T == 1 && full) ? 128 : 32;
       void* aa[] = {&d_qbuf_, &kb, &vb, &ptable, &d_attn_acc_, &d_attn_m_, &d_attn_l_, &d_pos_, &T, &wphys, &S};
@@ -635,15 +687,19 @@ void Engine::run_forward_body(int T, bool /*for_graph*/) {
     } else {
       run_o_proj(L.o_proj, d_attnbuf_, d_gatebuf_, d_obuf_, T);
     }
-    void* apa[] = {&d_x_, &d_obuf_, const_cast<float**>(&L.post_attn_ln), &hdim, &peps};
-    launch_timed(0, "rms_norm_add", T, 1, 1, 256, apa);
-
-    void* an2[] = {&d_x_, const_cast<float**>(&L.pre_ffn_ln), &d_h_, &hdim, &eps, &mode0};
-    launch_timed(0, "rms_norm", T, 1, 1, 256, an2);
+    if (packed_chain) {
+      add_norm_pack(d_obuf_, L.post_attn_ln, L.pre_ffn_ln, d_zh_, nullptr);
+    } else {
+      void* apa[] = {&d_x_, &d_obuf_, const_cast<float**>(&L.post_attn_ln), &hdim, &peps};
+      launch_timed(0, "rms_norm_add", T, 1, 1, 256, apa);
+      void* an2[] = {&d_x_, const_cast<float**>(&L.pre_ffn_ln), &d_h_, &hdim, &eps, &mode0};
+      launch_timed(0, "rms_norm", T, 1, 1, 256, an2);
+    }
     if (weights_.is_gguf) {
-      const auto* packed = prepare_gguf_input(d_h_, T, H, {&L.g_mlp_gate, &L.g_mlp_up});
-      run_gguf_linear(L.g_mlp_gate, d_h_, d_m1_, T, T > 1, 2, packed);
-      run_gguf_linear(L.g_mlp_up,   d_h_, d_m2_, T, T > 1, 2, packed);
+      const auto* packed = packed_chain ? d_zh_ :
+          prepare_gguf_input(d_h_, T, H, {&L.g_mlp_gate, &L.g_mlp_up});
+      run_gguf_linear(L.g_mlp_gate, linear_input, d_m1_, T, T > 1, 2, packed);
+      run_gguf_linear(L.g_mlp_up,   linear_input, d_m2_, T, T > 1, 2, packed);
       int nm = T * INTER;
       if (T == 1) {
         void* asil[] = {&d_m1_, &d_m2_, &d_act_, &nm};
@@ -680,8 +736,13 @@ void Engine::run_forward_body(int T, bool /*for_graph*/) {
       run_linear(L.mlp_up, d_h_, d_m2_, T);
       run_linear_silu_down(L.mlp_down, d_m1_, d_m2_, d_downbuf_, T);
     }
-    void* apf[] = {&d_x_, &d_downbuf_, const_cast<float**>(&L.post_ffn_ln), &hdim, &peps};
-    launch_timed(0, "rms_norm_add", T, 1, 1, 256, apf);
+    if (packed_chain && li + 1 < LAYERS) {
+      add_norm_pack(d_downbuf_, L.post_ffn_ln, weights_.layers[li + 1].input_ln,
+                    attn_packed, attn_plain);
+    } else {
+      void* apf[] = {&d_x_, &d_downbuf_, const_cast<float**>(&L.post_ffn_ln), &hdim, &peps};
+      launch_timed(0, "rms_norm_add", T, 1, 1, 256, apf);
+    }
 
     if (d_draft_feats_ && CAP_SLOTS[li] >= 0) {
       int slot = CAP_SLOTS[li];
@@ -1079,7 +1140,10 @@ GenResult Engine::generate(const GenRequest& req) {
     int end = (need_ckpt && pos_ < C) ? C : P;
     int seg = std::min(cfg_.max_t, end - pos_);
     forward_tokens(prompt.data() + pos_, seg, pos_);
-    if (draft_on) draft_->inject(*this, pos_, seg);
+    // The next snapshot or proposal needs the full ring, including 16 rewind slots.
+    constexpr int draft_ring = 2064;
+    if (draft_on && pos_ + seg > end - draft_ring)
+      draft_->inject(*this, pos_, seg);
     resident_ids_.insert(resident_ids_.end(), prompt.begin() + pos_, prompt.begin() + pos_ + seg);
     pos_ += seg;
     last_T = seg;

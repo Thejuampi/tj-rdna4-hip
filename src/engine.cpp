@@ -1089,22 +1089,25 @@ void Engine::check_vram_pressure(int needed_tokens) {
   if (!draft_ || !draft_->ready()) return;
   int new_pages = kv_.grow_target_pages(needed_tokens);
   bool will_grow = new_pages > kv_.cap_pages;
-  if (!will_grow && needed_tokens < 65536) return;
   size_t extra_bytes = will_grow ? static_cast<size_t>(new_pages - kv_.cap_pages) * KVPool::bytes_per_page_all() : 0;
   MemStats ms = query_mem_stats();
   if (!ms.dxgi_ok) return;
   int64_t headroom = static_cast<int64_t>(ms.vram_local_budget) - static_cast<int64_t>(ms.vram_local_usage);
-  bool spilling = ms.vram_nonlocal_usage > (256ull << 20);
-  bool tight = headroom < static_cast<int64_t>(extra_bytes + (384ull << 20));
+  bool spilling = ms.vram_nonlocal_usage > (160ull << 20);
+  bool tight = headroom < static_cast<int64_t>(extra_bytes + (640ull << 20));
   if (!spilling && !tight) return;
   CK_HIP(hipStreamSynchronize(stream_));
   set_draft_feats(nullptr);
   draft_.reset();
   ckpt_.draft_k.clear();
   ckpt_.draft_v.clear();
+  {
+    hipMemPool_t pool = nullptr;
+    if (hipDeviceGetDefaultMemPool(&pool, 0) == hipSuccess && pool) (void)hipMemPoolTrimTo(pool, 0);
+  }
   if (cfg_.use_graphs) ensure_graphs();
-  std::printf("[VRAM-GUARD] shed DFlashDraft to avoid WDDM PCIe spill (ctx=%d, headroom=%.2f GiB, need=%.2f GiB); prompt-lookup stays active\n",
-              needed_tokens, headroom / 1073741824.0, extra_bytes / 1073741824.0);
+  std::printf("[VRAM-GUARD] shed DFlashDraft to avoid WDDM PCIe spill (ctx=%d, headroom=%.2f GiB, nonlocal=%.2f GiB, need=%.2f GiB); prompt-lookup stays active\n",
+              needed_tokens, headroom / 1073741824.0, ms.vram_nonlocal_usage / 1073741824.0, extra_bytes / 1073741824.0);
   print_mem_stats("after-shed-draft");
 }
 
@@ -1175,9 +1178,10 @@ GenResult Engine::generate(const GenRequest& req) {
   // Never let KV growth push weights/KV into WDDM shared memory (PCIe): shed the draft first.
   const int pre_need = P + std::min(max_new, 1024);
   check_vram_pressure(pre_need);
-  draft_on = (draft_ && draft_->ready());
   // Pre-grow full KV in one jump to avoid stepped HIP allocator fragmentation & mid-prefill recaptures.
   if (kv_.ensure_tokens(pre_need) && cfg_.use_graphs) ensure_graphs();
+  check_vram_pressure(pre_need);
+  draft_on = (draft_ && draft_->ready());
 
   // Aligned checkpoint boundary for external requests (multi-turn Pi tool loops!)
   const int C = ((P - 1) / PAGE_TOKENS) * PAGE_TOKENS;
@@ -1249,8 +1253,34 @@ GenResult Engine::generate(const GenRequest& req) {
   constexpr int kMaxEscapes = 8;
   int cooldown = 0;
   int zero_streak = 0;
+  int slow_steps = 0;
   int cand[15];
   int picks[16];
+
+  auto check_wddm_thrash = [&](double step_ms, double limit_ms) {
+    if (!draft_on || !draft_) return;
+    if (step_ms > limit_ms) {
+      if (++slow_steps >= 2) {
+        CK_HIP(hipStreamSynchronize(stream_));
+        set_draft_feats(nullptr);
+        draft_.reset();
+        ckpt_.draft_k.clear();
+        ckpt_.draft_v.clear();
+        {
+          hipMemPool_t pool = nullptr;
+          if (hipDeviceGetDefaultMemPool(&pool, 0) == hipSuccess && pool) (void)hipMemPoolTrimTo(pool, 0);
+        }
+        if (cfg_.use_graphs) ensure_graphs();
+        draft_on = false;
+        slow_steps = 0;
+        std::printf("[VRAM-GUARD] WDDM paging detected (step=%.1f ms > %.0f ms @ pos=%d); shed DFlashDraft to recover decode speed\n",
+                    step_ms, limit_ms, pos_);
+        print_mem_stats("after-thrash-shed");
+      }
+    } else {
+      slow_steps = 0;
+    }
+  };
 
   while (cont) {
     // Invariant here: resident_ids_.size() == P + res.out_ids.size() - 1 == pos_
@@ -1335,7 +1365,9 @@ GenResult Engine::generate(const GenRequest& req) {
         int ids16[16];
         ids16[0] = anchor;
         std::memcpy(ids16 + 1, cand, 15 * sizeof(int));
+        double t_st = now_ms();
         verify16(ids16, pos_, picks);
+        check_wddm_thrash(now_ms() - t_st, 68.0);
         int acc = 0;
         while (acc < 15 && picks[acc] == cand[acc]) acc++;
 
@@ -1366,6 +1398,7 @@ GenResult Engine::generate(const GenRequest& req) {
 
     // Exact plain decode1 path (sampled, escaping, constrained, cooldown, or --no-spec)
     int next_tok;
+    double t_st = now_ms();
     if (!sampler_active && !escaping && !allowed) {
       next_tok = decode1(anchor, pos_);
     } else {
@@ -1381,6 +1414,7 @@ GenResult Engine::generate(const GenRequest& req) {
       }
       resident_ids_.pop_back();
     }
+    check_wddm_thrash(now_ms() - t_st, 52.0);
     if (draft_on && !draft_disabled) draft_->inject(*this, pos_, 1);
     resident_ids_.push_back(anchor);
     pos_ += 1;

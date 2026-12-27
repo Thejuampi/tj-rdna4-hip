@@ -54,12 +54,17 @@ private:
   std::vector<double> work_;
 };
 
-// Detects sustained exact cycles in token output (periods 1..384).
-// Returns period p >= 1 if a cycle is detected, or 0 otherwise.
+inline constexpr int kMaxCyclePeriod = 1024;
+
+// Return the shortest sustained exact period (1..1024), or 0.
 int detect_cycle(const std::vector<int>& ids);
 
-// Detects near-exact / template-variation repetition loops (e.g. varying identifiers
-// on repeated lines or oscillating reasoning) over the trailing 256 tokens.
-bool detect_ngram_loop(const std::vector<int>& ids);
+// Return the distance to a disjoint copy of the final 256 tokens within the
+// last 1024 tokens, or 0.
+int detect_ngram_loop(const std::vector<int>& ids);
+
+// Given a positive distance from either detector, keep the original and drop
+// the entire matching suffix, including any speculative overshoot.
+size_t cycle_rewind_target(const std::vector<int>& ids, int distance);
 
 } // namespace rdna4

@@ -28,6 +28,7 @@ struct EngineConfig {
   std::string model_dir = R"(G:\models\Muse-Glimmer-1.5-30B)";
   std::string hsaco_path = "rdna4_kernels.hsaco";
   std::string draft_path;
+  std::string weight_delta_path;
   int max_ctx = DEFAULT_MAX_CTX;
   int max_t = DEFAULT_MAXT;
   int initial_kv_tokens = 16384;
@@ -140,6 +141,12 @@ private:
   void alloc_workspace();
   void free_workspace();
   void run_forward_body(int T, bool for_graph);
+  template<bool Patched> void run_forward_impl(int T);
+  struct DeviceDelta;
+  std::unique_ptr<DeviceDelta> delta_;
+  bool load_weight_delta(std::string* err);
+  void apply_weight_delta(int layer, int branch, int T, float* y, const float* x,
+                          const _Float16* packed);
   void run_head_t1(int T);
   void run_head_t16();
 

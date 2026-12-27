@@ -10,7 +10,8 @@
     },
     {
       "id": "glimmer obliterated 1.5",
-      "model": "G:\\models\\Muse-Glimmer-1.5-30B-GGUF\\Muse-Glimmer-1.5-30B-JA-EN-Abliterated-GSQ-RCO-IQ3_XXS.gguf",
+      "model": "G:\\models\\Muse-Glimmer-1.5-30B-GGUF\\Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf",
+      "weight_delta": "patches/glimmer-1.5-svd-unit-v1.patch",
       "draft": "G:\\models\\Muse-Glimmer-1.5-30B-GGUF\\dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf",
       "max_ctx": 294912,
       "max_output_tokens": 32768

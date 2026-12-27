@@ -5,9 +5,7 @@
 #include <limits>
 #include <numeric>
 #include <stdexcept>
-#include <string_view>
 #include <unordered_map>
-#include <unordered_set>
 
 namespace rdna4 {
 
@@ -226,41 +224,55 @@ int Sampler::pick(const float* scores,
   return cands[cut - 1];
 }
 
+namespace {
+
+// Search only candidate ends with the same last token. Check the 16-token
+// anchor before comparing a whole period (gram == 0) or a fixed-length gram.
+int matching_suffix(const std::vector<int>& ids, int min_p, int max_p, int gram) {
+  if (max_p < min_p) return 0;
+  const int* end = ids.data() + ids.size();
+  const int* stop = end - min_p;
+  int nearest = 0;
+  for (const int* it = end - 1 - max_p; it < stop; ++it) {
+    it = std::find(it, stop, end[-1]);
+    if (it == stop) break;
+    if (!std::equal(end - 16, end, it - 15)) continue;
+    const int p = static_cast<int>(end - 1 - it);
+    const int len = gram ? gram : p;
+    if (std::equal(end - len, end - 16, end - p - len)) nearest = p;
+  }
+  return nearest;
+}
+
+} // namespace
+
 int detect_cycle(const std::vector<int>& ids) {
   const int n = static_cast<int>(ids.size());
   if (n < 36) return 0;
-  const int max_p = std::min(384, n / 2);
+  const int max_p = std::min(80, n / 2);
   for (int p = 1; p <= max_p; ++p) {
     if (ids[n - 1] != ids[n - 1 - p]) continue;
-    const int reps = (p <= 12) ? 4 : ((p <= 80) ? 3 : 2);
+    const int reps = (p <= 12) ? 4 : 3;
     const int span = std::max(36, p * reps);
-    if (n < span) continue;
-    bool match = true;
-    for (int i = n - span; i < n - p; ++i) {
-      if (ids[i] != ids[i + p]) {
-        match = false;
-        break;
-      }
-    }
-    if (match) return p;
+    if (n >= span && std::equal(ids.data() + n - span, ids.data() + n - p,
+                                ids.data() + n - span + p)) return p;
   }
-  return 0;
+  return matching_suffix(ids, 81, std::min(kMaxCyclePeriod, n / 2), 0);
 }
 
-bool detect_ngram_loop(const std::vector<int>& ids) {
-  constexpr size_t kWin = 256;
-  constexpr size_t kGram = 6;
-  constexpr size_t kPositions = kWin - kGram + 1;
-  const size_t n = ids.size();
-  if (n < kWin || (n & 31) != 0) return false;
-  std::unordered_set<std::string_view> seen;
-  seen.reserve(kPositions);
-  const int* start = ids.data() + (n - kWin);
-  for (size_t i = 0; i < kPositions; ++i) {
-    seen.emplace(reinterpret_cast<const char*>(start + i), kGram * sizeof(int));
-  }
-  const size_t dupes = kPositions - seen.size();
-  return dupes * 100 >= 42 * kPositions;
+int detect_ngram_loop(const std::vector<int>& ids) {
+  // Two disjoint runs. Even a 300-token paragraph crosses this threshold
+  // before its last speculative batch, independent of the batch alignment.
+  constexpr int kGram = 256;
+  const int window = std::min(kMaxCyclePeriod, static_cast<int>(ids.size()));
+  return matching_suffix(ids, kGram, window - kGram, kGram);
+}
+
+size_t cycle_rewind_target(const std::vector<int>& ids, int distance) {
+  const size_t p = static_cast<size_t>(distance);
+  size_t keep = ids.size();
+  while (keep > p && ids[keep - 1] == ids[keep - 1 - p]) --keep;
+  return keep;
 }
 
 } // namespace rdna4

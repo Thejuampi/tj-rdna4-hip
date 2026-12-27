@@ -57,6 +57,7 @@ ModelEntryConfig read_model(const json::Value& model, const std::filesystem::pat
   entry.tokenizer_path = read_path("tokenizer", defaults.tokenizer_path);
   entry.draft_path = read_path("draft", defaults.draft_path);
   entry.hsaco_path = read_path("hsaco", defaults.hsaco_path);
+  entry.weight_delta_path = read_path("weight_delta", defaults.weight_delta_path);
   entry.context_length = integer_field(model, "max_ctx", defaults.context_length);
   entry.max_output_tokens = integer_field(model, "max_output_tokens", defaults.max_output_tokens);
   entry.use_spec = bool_field(model, "use_spec", defaults.use_spec);

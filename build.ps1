@@ -20,6 +20,13 @@ if (-not $HostOnly) {
   & $hipcc --genco --offload-arch=gfx1201 -O3 -std=c++20 $hipSrc -o $hsaco
   if ($LASTEXITCODE -ne 0 -or -not (Test-Path $hsaco)) { throw "Kernel build failed: $hipSrc" }
   Write-Host ("built {0} ({1} bytes) in {2:N1}s" -f $hsaco, (Get-Item $hsaco).Length, $t0.Elapsed.TotalSeconds)
+
+  # Keep the original module's constant displacements and all 199 kernels intact.
+  $deltaSrc = Join-Path $root "src\kernels\weight_delta.hip"
+  $deltaModule = Join-Path $buildDir "weight_delta.hsaco"
+  & $hipcc --genco --offload-arch=gfx1201 -O3 -std=c++20 $deltaSrc -o $deltaModule
+  if ($LASTEXITCODE -ne 0 -or -not (Test-Path $deltaModule)) { throw "Kernel build failed: $deltaSrc" }
+  Write-Host ("built {0} ({1} bytes)" -f $deltaModule, (Get-Item $deltaModule).Length)
 }
 
 # 2. Compile host C++20 engine with clang++.exe (pure host pass, ~3s builds!)
@@ -29,6 +36,7 @@ if (-not $KernelsOnly) {
     "src\safetensors.cpp",
     "src\gguf_reader.cpp",
     "src\weights.cpp",
+    "src\weight_delta.cpp",
     "src\engine.cpp",
     "src\main.cpp"
   ) | ForEach-Object { Join-Path $root $_ }

@@ -16,6 +16,7 @@ struct ModelEntryConfig {
   std::string tokenizer_path;
   std::string draft_path;
   std::string hsaco_path;
+  std::string weight_delta_path;
   int context_length;
   int max_output_tokens = 32768;
   bool use_spec = true;

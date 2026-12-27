@@ -11,8 +11,8 @@
 
 namespace rdna4 {
 
-// The generator can replace at most this many trailing tokens during cycle recovery.
-inline constexpr size_t kCycleRewindLimit = 200;
+// One complete copy plus up to 15 further tokens committed by verify16.
+inline constexpr size_t kCycleRewindLimit = kMaxCyclePeriod + 15;
 
 /// Parameters passed to the inference backend for a single generation round.
 struct GenRequest {

@@ -73,6 +73,7 @@ public:
     auto config = defaults;
     config.model_dir = model.model_path;
     config.draft_path = model.draft_path;
+    config.weight_delta_path = model.weight_delta_path;
     if (!model.hsaco_path.empty()) config.hsaco_path = model.hsaco_path;
     config.max_ctx = model.context_length;
     config.use_graphs = model.use_graphs;
@@ -195,6 +196,13 @@ int main(int argc, char** argv) {
     else if (a == "--tokenizer") tokenizer_path = next();
     else if (a == "--hsaco") cfg.hsaco_path = next();
     else if (a == "--draft") cfg.draft_path = next();
+    else if (a == "--weight-delta") {
+      cfg.weight_delta_path = next();
+      if (cfg.weight_delta_path.empty()) {
+        std::fprintf(stderr, "--weight-delta requires a non-empty path\n");
+        return 1;
+      }
+    }
     else if (a == "--no-spec") cfg.use_spec = false;
     else if (a == "--max-ctx") cfg.max_ctx = std::atoi(next());
     else if (a == "--init-kv") cfg.initial_kv_tokens = std::atoi(next());
@@ -231,6 +239,7 @@ int main(int argc, char** argv) {
                   "  --serve               (start OpenAI-compatible HTTP server)\n"
                   "  --lazy-load           (with --serve, load on first request)\n"
                   "  --hsaco PATH          (default rdna4_kernels.hsaco next to exe)\n"
+                  "  --weight-delta FILE   (optional Glimmer GGUF projection or residual sidecar)\n"
                   "  --max-ctx N           (default %d)\n"
                   "  --init-kv N           (default 16384)\n"
                   "  --fp32-scales         (store ternary/q4 scales in FP32 instead of FP16)\n"
@@ -417,6 +426,7 @@ int main(int argc, char** argv) {
     rdna4::ModelEntryConfig defaults;
     defaults.tokenizer_path = std::move(tokenizer_path);
     defaults.draft_path = cfg.draft_path;
+    defaults.weight_delta_path = cfg.weight_delta_path;
     defaults.context_length = cfg.max_ctx;
     defaults.use_spec = cfg.use_spec;
     defaults.use_graphs = cfg.use_graphs;

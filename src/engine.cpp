@@ -1,9 +1,12 @@
 #include "engine.h"
 #include "draft.h"
 #include "sampler.h"
+#include "weight_delta.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <stdexcept>
 
 namespace rdna4 {
 namespace {
@@ -16,6 +19,45 @@ struct PrefillEvent {
 };
 
 } // namespace
+
+struct Engine::DeviceDelta {
+  DeltaSlots slots{};
+  bool residual = false;
+  uint8_t* data = nullptr;
+  hipModule_t module = nullptr;
+  ~DeviceDelta() {
+    if (data) (void)hipFree(data);
+    if (module) (void)hipModuleUnload(module);
+  }
+};
+
+bool Engine::load_weight_delta(std::string* err) {
+  try {
+    if (!weights_.is_gguf) throw std::runtime_error("weight deltas require the Base GGUF");
+    auto host = read_weight_delta(cfg_.weight_delta_path, cfg_.model_dir);
+    auto dev = std::make_unique<DeviceDelta>();
+    dev->slots = host.slots;
+    dev->residual = host.residual;
+    auto check = [](hipError_t e, const char* op) {
+      if (e != hipSuccess) throw std::runtime_error(std::string(op) + ": " + hipGetErrorString(e));
+    };
+    const auto module = std::filesystem::path(cfg_.hsaco_path).parent_path() / "weight_delta.hsaco";
+    check(hipModuleLoad(&dev->module, module.string().c_str()), "loading weight_delta.hsaco");
+    hipFunction_t fn = nullptr;
+    check(hipModuleGetFunction(&fn, dev->module, "weight_delta"), "resolving weight_delta");
+    check(hipMalloc(reinterpret_cast<void**>(&dev->data), host.payload.size()), "allocating factors");
+    check(hipMemcpy(dev->data, host.payload.data(), host.payload.size(), hipMemcpyHostToDevice),
+          "uploading factors");
+    fn_cache_.emplace("weight_delta", fn);
+    delta_ = std::move(dev);
+    std::printf("[WEIGHT-DELTA] %s (%s, %zu bytes)\n", cfg_.weight_delta_path.c_str(),
+                delta_->residual ? "residual" : "projection", host.payload.size());
+    return true;
+  } catch (const std::exception& e) {
+    if (err) *err = "weight delta " + cfg_.weight_delta_path + ": " + e.what();
+    return false;
+  }
+}
 
 Engine::Engine() = default;
 Engine::~Engine() { shutdown(); }
@@ -36,6 +78,7 @@ bool Engine::init(const EngineConfig& cfg, std::string* err) {
   if (!weights_.load(cfg_.model_dir, mod_, cfg_.fp32_q4_scales, err)) {
     return false;
   }
+  if (!cfg_.weight_delta_path.empty() && !load_weight_delta(err)) return false;
 
   alloc_workspace();
   kv_.init(cfg_.max_ctx, cfg_.initial_kv_tokens);
@@ -54,8 +97,13 @@ bool Engine::init(const EngineConfig& cfg, std::string* err) {
 }
 
 void Engine::shutdown() {
-  draft_.reset();
+  if (delta_ && stream_) (void)hipStreamSynchronize(stream_);
   destroy_graphs();
+  d_draft_feats_ = nullptr;
+  draft_.reset();
+  delta_.reset();
+  graphs_warmed_ = false;
+  clear_prefix_ckpt();
   kv_.free_all();
   free_workspace();
   weights_.free_all();
@@ -548,7 +596,27 @@ void Engine::run_gguf_linear(const GgufWeight& w, float* xin, float* out, int T,
   }
 }
 
+void Engine::apply_weight_delta(int layer, int branch, int T, float* y, const float* x,
+                                const _Float16* packed) {
+  const auto& slot = delta_->slots[layer][branch];
+  if (!slot.rank) return;
+  int rank = slot.rank, k = branch ? INTER : Q_DIM;
+  int layout = !delta_->residual ? 0 : T == 1 ? 1 : packed ? 3 : 2;
+  const void* input = T == 1 ? static_cast<const void*>(x) :
+                               static_cast<const void*>(packed ? packed : d_zh_);
+  const auto* gains = reinterpret_cast<const float*>(delta_->data + slot.offset);
+  void* args[] = {&y, &input, &gains, &rank, &k, &layout};
+  launch_timed(12, "weight_delta", T, 1, 1, 256, args);
+}
+
 void Engine::run_forward_body(int T, bool /*for_graph*/) {
+  // One choice outside the layer loop. The unpatched graph has no delta nodes.
+  if (delta_) run_forward_impl<true>(T);
+  else run_forward_impl<false>(T);
+}
+
+template<bool Patched>
+void Engine::run_forward_impl(int T) {
   int hdim = H, mode2 = 2, mode0 = 0;
   float eps = RMS_EPS, peps = POST_NORM_EPS, qs = Q_SCALE;
   void* ae[] = {&d_eraw_, &weights_.final_norm, &d_x_, &hdim, &eps, &mode2};
@@ -607,6 +675,13 @@ void Engine::run_forward_body(int T, bool /*for_graph*/) {
 
   for (int li = 0; li < LAYERS; li++) {
     const LayerWeights& L = weights_.layers[li];
+    // Pass exactly the gated activation consumed by the GGUF projection, including
+    // fused packed256 slots. Apply after any split-K reduction and before post-RMS.
+    auto project = [&](int branch, const GgufWeight& w, float* x, float* y,
+                       const _Float16* packed = nullptr) {
+      run_gguf_linear(w, x, y, T, T > 1, 2, packed);
+      if constexpr (Patched) apply_weight_delta(li, branch, T, y, x, packed);
+    };
     if (!packed_chain) {
       void* an1[] = {&d_x_, const_cast<float**>(&L.input_ln), &d_h_, &hdim, &eps, &mode0};
       launch_timed(0, "rms_norm", T, 1, 1, 256, an1);
@@ -724,17 +799,17 @@ void Engine::run_forward_body(int T, bool /*for_graph*/) {
       if (T == 1) {
         void* asig[] = {&d_attnbuf_, &d_gatebuf_, &d_gatedbuf_, &nq};
         launch_timed(1, "sigmoid_mul", (nq + 255) / 256, 1, 1, 256, asig);
-        run_gguf_linear(L.g_o, d_gatedbuf_, d_obuf_, 1, false, 2);
+        project(0, L.g_o, d_gatedbuf_, d_obuf_);
       } else if (packed_chain) {
         // Q/K/V and attention leave attn_packed intact until the gate consumes it here.
         auto* gated = gated_gemm("sig", L.g_gate, attn_packed, d_attnbuf_, d_gatebuf_);
-        run_gguf_linear(L.g_o, nullptr, d_obuf_, T, true, 2, gated);
+        project(0, L.g_o, nullptr, d_obuf_, gated);
       } else {
         bool pack = L.g_o.K == Q_DIM && gguf_pre64(L.g_o, T, cfg_.max_t).direct;
         void* asig[] = {&d_attnbuf_, &d_gatebuf_, &d_zh_, &nq};
         launch_timed(1, pack ? "sig_mul_f16_packed256" : "sig_mul_f16",
                      pack ? nq / (256 * 8) : (nq + 255) / 256, 1, 1, 256, asig);
-        run_gguf_linear(L.g_o, nullptr, d_obuf_, T, true, 2, pack ? d_zh_ : nullptr);
+        project(0, L.g_o, nullptr, d_obuf_, pack ? d_zh_ : nullptr);
       }
     } else {
       run_o_proj(L.o_proj, d_attnbuf_, d_gatebuf_, d_obuf_, T);
@@ -757,16 +832,16 @@ void Engine::run_forward_body(int T, bool /*for_graph*/) {
       if (T == 1) {
         void* asil[] = {&d_m1_, &d_m2_, &d_act_, &nm};
         launch_timed(1, "silu_mul", (nm + 255) / 256, 1, 1, 256, asil);
-        run_gguf_linear(L.g_mlp_down, d_act_, d_downbuf_, 1, false, 2);
+        project(1, L.g_mlp_down, d_act_, d_downbuf_);
       } else if (fuse) {
         auto* act = gated_gemm("silu", L.g_mlp_up, packed, d_m1_, d_m2_);
-        run_gguf_linear(L.g_mlp_down, nullptr, d_downbuf_, T, true, 2, act);
+        project(1, L.g_mlp_down, nullptr, d_downbuf_, act);
       } else {
         bool pack = L.g_mlp_down.K == INTER && gguf_pre64(L.g_mlp_down, T, cfg_.max_t).direct;
         void* asil[] = {&d_m1_, &d_m2_, &d_zh_, &nm};
         launch_timed(1, pack ? "silu_mul_f16_packed256" : "silu_mul_f16",
                      pack ? nm / (256 * 8) : (nm + 255) / 256, 1, 1, 256, asil);
-        run_gguf_linear(L.g_mlp_down, nullptr, d_downbuf_, T, true, 2, pack ? d_zh_ : nullptr);
+        project(1, L.g_mlp_down, nullptr, d_downbuf_, pack ? d_zh_ : nullptr);
       }
     } else if (T == 1) {
       _Float16* zh0 = d_zh_;
@@ -1339,40 +1414,46 @@ GenResult Engine::generate(const GenRequest& req) {
 
   while (cont) {
     // Invariant here: resident_ids_.size() == P + res.out_ids.size() - 1 == pos_
-    int cyc_p = detect_cycle(res.out_ids);
-    bool ngram_loop = (cyc_p == 0) && detect_ngram_loop(res.out_ids);
-    if (cyc_p > 0 || ngram_loop) {
-      if (!req.allow_cycle_escape || res.escapes >= kMaxEscapes) {
+    const int cyc_p = detect_cycle(res.out_ids);
+    const int distance = cyc_p ? cyc_p : detect_ngram_loop(res.out_ids);
+    if (distance) {
+      const size_t keep = cycle_rewind_target(res.out_ids, distance);
+      if (!req.allow_cycle_escape || res.escapes >= kMaxEscapes ||
+          res.out_ids.size() - keep > kCycleRewindLimit) {
         res.aborted_cycle = true;
         break;
       }
-      const size_t n = res.out_ids.size();
-      size_t keep = 1;
-      if (cyc_p > 0) {
-        int bi = static_cast<int>(n) - 1 - cyc_p;
-        while (bi >= 0 && res.out_ids[static_cast<size_t>(bi)] == res.out_ids[static_cast<size_t>(bi + cyc_p)]) {
-          --bi;
-        }
-        size_t rep_start = static_cast<size_t>(bi + 1);
-        keep = rep_start + static_cast<size_t>(cyc_p);
-      } else {
-        keep = (n > 192) ? (n - 192) : 1;
-      }
-      if (keep < 1) keep = 1;
-      if (keep >= n) keep = n - 1;
-      if (n - keep > kCycleRewindLimit) keep = n - kCycleRewindLimit;
 
-      int avoid_tok = res.out_ids[keep];
-      int anchor = res.out_ids[keep - 1];
-      int new_pos = P + static_cast<int>(keep) - 1;
-      int rewound = pos_ - new_pos;
+      const int avoid_tok = res.out_ids[keep];
+      const int anchor = res.out_ids[keep - 1];
+      const int new_pos = P + static_cast<int>(keep) - 1;
+      const int rewound = pos_ - new_pos;
 
       res.out_ids.resize(keep);
       pos_ = new_pos;
       resident_ids_.resize(static_cast<size_t>(pos_));
-      if (pos_ < ngram_indexed_) { ngram4_.clear(); ngram_indexed_ = 0; }
+      if (pos_ < ngram_indexed_ + 3) { ngram4_.clear(); ngram_indexed_ = 0; }
       if (rewound > 16) draft_disabled = true;
       if (req.on_rewind) req.on_rewind(keep);
+
+      // verify16 may have written another 15 rows beyond the committed prefix.
+      // If the sliding ring wrapped, resizing the token history cannot restore it.
+      if (rewound + 15 > WINP - WIN && new_pos + rewound + 15 > WINP) {
+        int from = 0;
+        if (ckpt_.aligned_pos > 0 && ckpt_.aligned_pos <= new_pos &&
+            ckpt_.prefix_ids.size() == static_cast<size_t>(ckpt_.aligned_pos) &&
+            std::equal(ckpt_.prefix_ids.begin(), ckpt_.prefix_ids.end(), resident_ids_.begin())) {
+          kv_.restore_sliding_from_host(ckpt_.slide_k, ckpt_.slide_v);
+          from = ckpt_.aligned_pos;
+        } else {
+          clear_prefix_ckpt();
+        }
+        while (from < new_pos) {
+          const int seg = std::min(cfg_.max_t, new_pos - from);
+          forward_tokens(resident_ids_.data() + from, seg, from);
+          from += seg;
+        }
+      }
 
       ++res.escapes;
       SamplerParams ep = req.sampler;
@@ -1387,7 +1468,7 @@ GenResult Engine::generate(const GenRequest& req) {
       escape_steps = 64;
 
       std::printf("[ESCAPE] pos=%d rewound=%d %s=%d avoid=%d escapes=%d\n",
-                  pos_, rewound, cyc_p > 0 ? "period" : "ngram", cyc_p > 0 ? cyc_p : 256, avoid_tok, res.escapes);
+                  pos_, rewound, cyc_p ? "period" : "ngram_lag", distance, avoid_tok, res.escapes);
       std::fflush(stdout);
 
       logits_buf.resize(VOCAB);
@@ -1478,6 +1559,8 @@ GenResult Engine::generate(const GenRequest& req) {
   }
 
   res.decode_ms = now_ms() - t_dec0;
+  // No draft rows were injected after a deep rewind. Do not reuse them on the next request.
+  if (draft_on && draft_disabled) reset();
   return res;
 }
 

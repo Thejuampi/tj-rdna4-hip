@@ -239,3 +239,73 @@ r3_qk_write256_q8(float* __restrict__ q, const float* __restrict__ partials,
 
   write_full_q8(q, val, v, kpool, vtp, ks, vs, ptable, pos0p, q_scale, t, head);
 }
+
+// GGUF decode1 / verify16. Each producer writes [split][token][row].
+namespace r6 {
+using f4 = float __attribute__((ext_vector_type(4)));
+constexpr int ffn_dim = 19968;
+
+template<int stride>
+__device__ __forceinline__ f4 sum4(const f4* p) {
+  return ((p[0] + p[stride]) + p[2 * stride]) + p[3 * stride];
+}
+
+template<int stride>
+__device__ __forceinline__ float sum26(const float* p) {
+  auto load4 = [&](int s) {
+    const float* x = p + s * stride;
+    return f4{x[0], x[stride], x[2 * stride], x[3 * stride]};
+  };
+  // Prefetch the next four splits while folding the previous four in order.
+  float acc = p[0] + p[stride];
+  f4 v = load4(2);
+  #pragma unroll
+  for (int s = 6; s < 26; s += 4) {
+    f4 next = load4(s);
+    __builtin_amdgcn_sched_barrier(0);
+    acc = (((acc + v.x) + v.y) + v.z) + v.w;
+    v = next;
+  }
+  return (((acc + v.x) + v.y) + v.z) + v.w;
+}
+
+template<int n>
+__device__ __forceinline__ float sum_silu(const float* p) {
+  // Contiguous planes: gate 0, gate 1, up 0, up 1. One thread per element.
+  float g = p[0] + p[n];
+  float u = p[2 * n] + p[3 * n];
+  return (g / (1.0f + expf(-g))) * u;
+}
+} // namespace r6
+
+// Grid y selects K/Q or V/gate, z selects token. Give long K/V reductions
+// one lane per scalar and short Q/gate reductions one lane per float4.
+extern "C" __global__ void __launch_bounds__(64)
+ggml_sum_qkvg(const r6::f4* __restrict__ pq, const float* __restrict__ pk,
+              const float* __restrict__ pv, const r6::f4* __restrict__ pg,
+              r6::f4* __restrict__ q, float* __restrict__ k,
+              float* __restrict__ v, r6::f4* __restrict__ gate) {
+  static_assert(KV_DIM % 64 == 0 && Q_DIM % (64 * 4) == 0);
+  int col = blockIdx.x * 64 + threadIdx.x;
+  if (blockIdx.x < KV_DIM / 64) {
+    int i = blockIdx.z * KV_DIM + col;
+    const float* p = (blockIdx.y ? pv : pk) + i;
+    (blockIdx.y ? v : k)[i] = gridDim.z == 1 ? r6::sum26<KV_DIM>(p) : r6::sum26<16 * KV_DIM>(p);
+  } else {
+    int i = blockIdx.z * (Q_DIM / 4) + col - KV_DIM;
+    const r6::f4* p = (blockIdx.y ? pg : pq) + i;
+    (blockIdx.y ? gate : q)[i] = gridDim.z == 1 ? r6::sum4<Q_DIM / 4>(p) : r6::sum4<16 * Q_DIM / 4>(p);
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+ggml_sum_silu_f32(const float* __restrict__ part, float* __restrict__ out) {
+  int i = blockIdx.x * 256 + threadIdx.x;
+  out[i] = r6::sum_silu<r6::ffn_dim>(part + i);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+ggml_sum_silu_f16(const float* __restrict__ part, _Float16* __restrict__ out) {
+  int i = blockIdx.x * 256 + threadIdx.x;
+  out[i] = (_Float16)r6::sum_silu<16 * r6::ffn_dim>(part + i);
+}

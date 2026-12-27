@@ -140,8 +140,8 @@ private:
   void launch_timed(int bucket, const char* name, int gx, int gy, int gz, int bx, void** args);
   void alloc_workspace();
   void free_workspace();
-  void run_forward_body(int T, bool for_graph);
-  template<bool Patched> void run_forward_impl(int T);
+  void run_forward_body(int T, bool with_head);
+  template<bool Patched> void run_forward_impl(int T, bool with_head);
   struct DeviceDelta;
   std::unique_ptr<DeviceDelta> delta_;
   bool load_weight_delta(std::string* err);
@@ -156,6 +156,8 @@ private:
   void run_linear_silu_down(const TernaryWeight& w, float* m1, float* m2, float* out, int T);
   const _Float16* prepare_gguf_input(const float* xin, int T, int K,
                                      std::initializer_list<const GgufWeight*> consumers);
+  // T <= 16. Write [split][token][row] and leave reduction to the caller.
+  void launch_gguf_splitk(const GgufWeight& w, float* xin, float* dst, int T, int nsk, int bucket);
   void run_gguf_linear(const GgufWeight& w, float* xin, float* out, int T, bool x_already_f16 = false,
                        int bucket = 2, const _Float16* packed256 = nullptr);
 

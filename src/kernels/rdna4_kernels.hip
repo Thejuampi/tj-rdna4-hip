@@ -1343,6 +1343,17 @@ __device__ __forceinline__ float softmax_row_sum(float v) {
   return v;
 }
 
+// A split owns 16 heads. Zero length marks unused pacc from an earlier replay.
+__device__ __forceinline__ void store_empty_attn_split(
+    float* pm, float* pl, int split, int T, int tok, int kv) {
+  const int lane = threadIdx.x & 31;
+  if (lane < 16) {
+    const int idx = (split * T + tok) * HEADS + kv * 16 + lane;
+    pm[idx] = -1e30f;
+    pl[idx] = 0.f;
+  }
+}
+
 extern "C" __global__ void __launch_bounds__(256, 2)
 attention_vt_sk(const float* __restrict__ Q,
                 const _Float16* __restrict__ Kb,
@@ -1355,7 +1366,7 @@ attention_vt_sk(const float* __restrict__ Q,
                 int T, int wphys, int S) {
   __shared__ _Float16 Psh[8 * 16 * 32];
   int tid = threadIdx.x;
-  int warp = (int)blockIdx.x * 8 + (tid >> 5);
+  int warp = (int)blockIdx.x * 8 + __builtin_amdgcn_readfirstlane(tid >> 5);
   int lane = tid & 31, c = lane & 15, h = lane >> 4;
   int split = warp % S, tk = warp / S, kv = tk & 1, tok = tk >> 1;
   if (tok >= T) return;
@@ -1364,6 +1375,10 @@ attention_vt_sk(const float* __restrict__ Q,
   int hi = p;
   int vis = hi - lo + 1, chunk = (vis + S - 1) / S;
   int clo = lo + split * chunk, chi = min(hi, clo + chunk - 1);
+  if (chi < clo && S != 1) {
+    store_empty_attn_split(pm, pl, split, T, tok, kv);
+    return;
+  }
 
   float8 accO[8];
   #pragma unroll
@@ -1629,6 +1644,13 @@ attention_vt_pre16(const float* __restrict__ Q,
   }
 }
 
+// Identity selectors in the opposite 16-lane row give lane ^ 16.
+__device__ __forceinline__ float attn_xor16(float value) {
+  const uint32_t x = __builtin_bit_cast(uint32_t, value);
+  const uint32_t peer = __builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false);
+  return __builtin_bit_cast(float, peer);
+}
+
 // One wave owns a token and the 16 query heads of one KV group. Multiplying
 // K * Q^T and V^T * P^T keeps both probabilities and output in head columns.
 template<bool Max>
@@ -1643,10 +1665,7 @@ __device__ __forceinline__ float r3_attn_reduce(float8 a, float8 b) {
     #pragma unroll
     for (int i = 0; i < n; ++i) v[i] = combine(v[2*i], v[2*i + 1]);
   }
-  // Identity selectors in the opposite 16-lane row give lane ^ 16.
-  const uint32_t x = __builtin_bit_cast(uint32_t, v[0]);
-  const uint32_t peer = __builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false);
-  return combine(v[0], __builtin_bit_cast(float, peer));
+  return combine(v[0], attn_xor16(v[0]));
 }
 
 template<bool Sliding>
@@ -1901,18 +1920,34 @@ __device__ __forceinline__ void full_attention_q8(
       const float nm = fmaxf(m, v);
       const float sf = m > -1e29f ? exp2f((m - nm) * LOG2E) : 0.f;
       m = nm;
-      l *= sf;
       if (kb + 32 < prefix) kpack = load_k(kb + 32);  // Overlap K with softmax and PV.
-      #pragma unroll
-      for (int i = 0; i < 8; ++i) O[i] *= sf;
-      #pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        S0[i] = v > -1e29f ? exp2f((S0[i] - nm) * LOG2E) : 0.f;
-        S1[i] = v > -1e29f ? exp2f((S1[i] - nm) * LOG2E) : 0.f;
-        // Bound the temporaries used by the precise exp2f implementation.
-        if (i & 1) __builtin_amdgcn_sched_barrier(0);
+      if (!__all(sf == 1.f)) [[unlikely]] {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) O[i] *= sf;
       }
-      l += r3_attn_reduce<false>(S0, S1);
+
+      // Only complete tiles enter this loop. IEEE minimum/maximum propagate
+      // NaNs, so a single invalid argument sends the whole wave to exp2f.
+      const float8 x0 = (S0 - nm) * LOG2E, x1 = (S1 - nm) * LOG2E;
+      const float xmin = __builtin_reduce_minimum(__builtin_elementwise_minimum(x0, x1));
+      const float xmax = __builtin_reduce_maximum(__builtin_elementwise_maximum(x0, x1));
+      const int valid = v > -1e29f;
+      if (__all(valid & (xmin >= -125.f) & (xmax <= 0.f))) [[likely]] {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          S0[i] = __builtin_amdgcn_exp2f(x0[i]);
+          S1[i] = __builtin_amdgcn_exp2f(x1[i]);
+        }
+      } else {
+        // Keep the original expressions, including exp2f's underflow adjustment.
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          S0[i] = v > -1e29f ? exp2f((S0[i] - nm) * LOG2E) : 0.f;
+          S1[i] = v > -1e29f ? exp2f((S1[i] - nm) * LOG2E) : 0.f;
+          if (i & 1) __builtin_amdgcn_sched_barrier(0);
+        }
+      }
+      l = fmaf(l, sf, r3_attn_reduce<false>(S0, S1));
       const half8 P0 = __builtin_convertvector(S0, half8);
       const half8 P1 = __builtin_convertvector(S1, half8);
       q8_tile_barrier();  // Publish V and retire reads of the current K.
@@ -2026,6 +2061,10 @@ attention_vt_sk_q8(const float* Q, const int8_t* Kb, const int8_t* Vtp,
   if (tok >= T) return;
   int p = *pos0p + tok, chunk = (p + S) / S;
   int lo = split * chunk, hi = min(p, lo + chunk - 1);
+  if (lo > hi) {
+    store_empty_attn_split(pm, pl, split, T, tok, tk & 1);
+    return;
+  }
   full_attention_q8<true>(Q, Kb, Vtp, Ks, Vs, ptable, pacc, pm, pl,
                           tok, tk & 1, lo, hi, split, T);
 }
@@ -2058,38 +2097,54 @@ extern "C" __global__ void attention_merge_gqa(const float* __restrict__ pacc,
                                                const float* __restrict__ pl,
                                                float* __restrict__ out,
                                                int T, int S) {
-  __shared__ float sh_w[256];
-  __shared__ float sh_den;
-  int tok = blockIdx.x >> 5, head = blockIdx.x & 31, d = threadIdx.x;
-  int64_t stride = (int64_t)T * HEADS;
-  int64_t base0 = (int64_t)tok * HEADS + head;
-  // The 128-thread block handles S = 32 or 128. Reuse each maximum's
-  // slot for its weight once the sequential maximum pass has finished.
+  __shared__ float sh_w[128], sh_l[128], wave_max[4];
+  __shared__ int wave_end[4];
+  const int d = threadIdx.x;
+  const int64_t stride = (int64_t)T * HEADS, base = blockIdx.x;
+  const int64_t o_base = base * HD + d, o_stride = stride * HD;
+
+  // The 128 threads cover every split. Each wave reports its first empty
+  // slot, including lanes beyond S, and the maximum of its 32 scores.
+  float m = -1e30f, l = 0.f;
   if (d < S) {
-    sh_w[d] = pm[d * stride + base0];
-    sh_w[128 + d] = pl[d * stride + base0];
+    m = pm[d * stride + base];
+    l = pl[d * stride + base];
+    sh_l[d] = l;
   }
-  __syncthreads();
-  if (d == 0) {
-    float gm = -1e30f;
-    #pragma unroll 2
-    for (int s = 0; s < S; s++) gm = fmaxf(gm, sh_w[s]);
-    float den = 0.f;
-    #pragma unroll 2
-    for (int s = 0; s < S; s++) {
-      float w = (sh_w[s] > -1e29f) ? exp2f((sh_w[s] - gm) * LOG2E) : 0.f;
-      sh_w[s] = w;
-      den += w * sh_w[128 + s];
-    }
-    sh_den = (den > 0.f) ? (1.0f / den) : 0.f;
+  const unsigned empty = (unsigned)__ballot(l == 0.f);
+  float wm = softmax_row_max(fmaxf(-1e30f, m));
+  wm = fmaxf(wm, attn_xor16(wm));
+  if (!(d & 31)) {
+    wave_end[d >> 5] = empty ? d + __ffs(empty) - 1 : 128;
+    wave_max[d >> 5] = wm;
   }
-  __syncthreads();
-  float acc = 0.f;
-  int64_t o_stride = (int64_t)T * Q_DIM;
-  int64_t o_base = (int64_t)tok * Q_DIM + head * HD + d;
-  #pragma unroll 2
-  for (int s = 0; s < S; s++) acc += sh_w[s] * pacc[s * o_stride + o_base];
-  out[o_base] = acc * sh_den;
+  lc::lds_barrier();
+  const int active = __builtin_amdgcn_readfirstlane(
+      min(min(wave_end[0], wave_end[1]), min(wave_end[2], wave_end[3])));
+  const float gm = fmaxf(fmaxf(wave_max[0], wave_max[1]), fmaxf(wave_max[2], wave_max[3]));
+  if (active == 1 && gm > -1e29f && isfinite(gm)) {
+    // The sole weight is exactly one. Keep the +0 and reciprocal rounding.
+    const float den = sh_l[0];
+    out[o_base] = (0.f + pacc[o_base]) * (den > 0.f ? 1.f / den : 0.f);
+    return;
+  }
+
+  if (d < active)
+    sh_w[d] = m > -1e29f ? exp2f((m - gm) * LOG2E) : 0.f;
+  lc::lds_barrier();
+
+  // Broadcast the same LDS pair to each wave. Accumulate both chains in
+  // split order, overlapping the denominator FMAs with the pacc loads.
+  float den = 0.f, acc = 0.f;
+  #pragma unroll 4
+  for (int s = 0; s < active; ++s) {
+    const float w = sh_w[s];
+    den += w * sh_l[s];
+    acc += w * pacc[s * o_stride + o_base];
+  }
+  // The first omitted +0 term also converts a rounded -0 to +0.
+  if (active < S) acc += 0.f;
+  out[o_base] = acc * (den > 0.f ? 1.f / den : 0.f);
 }
 
 extern "C" __global__ void draft_argmax(const float* __restrict__ scores,

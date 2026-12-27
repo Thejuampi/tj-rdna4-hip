@@ -64,6 +64,12 @@ __device__ __forceinline__ void split_k(
   const int first = split * ((pos + group + S) / S);
   const int visible = pos + group + (Verify ? 8 : 1);
   const int stop = min(visible, (split + 1) * ((visible + S - 1) / S));
+  // Test the unrounded union before staging K/V. In verify, first and stop
+  // are common to all eight waves, even across a per-token chunk change.
+  if (first >= stop) {
+    store_empty_attn_split(pm, pl, split, T, tok, kv);
+    return;
+  }
 
   const int row = tok * Q_DIM + head * HD + h * 8;
   half8 Qf[8];
@@ -214,9 +220,13 @@ __device__ __forceinline__ void split_k(
     if constexpr (Verify && !IsQ8) __syncthreads();
   }
 
-  #pragma unroll
-  for (int d = 0; d < 8; ++d)
-    *(float8*)(pacc + split * T * Q_DIM + row + 16*d) = O[d];
+  // A wave with no keys still staged tiles for its peers. Its initial m,l
+  // mark the split empty, and the merge will never read its previous O.
+  if (lo < end) {
+    #pragma unroll
+    for (int d = 0; d < 8; ++d)
+      *(float8*)(pacc + split * T * Q_DIM + row + 16*d) = O[d];
+  }
   if (!h) {
     const int idx = (split * T + tok) * HEADS + head;
     pm[idx] = m;

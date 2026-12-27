@@ -18,6 +18,18 @@ struct PrefillEvent {
   }
 };
 
+// Identical split boundaries for decode GEMV and the small-batch WMMA path.
+constexpr int gguf_splits(int rows, int K) {
+  int gx = (rows + 127) / 128;
+  return (gx <= 4) ? std::min(K >> 8, 26) : (gx <= 64) ? 4 : (gx <= 160) ? 2 : 1;
+}
+
+constexpr int Q_SPLITS = gguf_splits(Q_DIM, H);
+constexpr int KV_SPLITS = gguf_splits(KV_DIM, H);
+constexpr int FFN_SPLITS = gguf_splits(INTER, H);
+static_assert(Q_SPLITS == 4 && KV_SPLITS == 26 && FFN_SPLITS == 2);
+static_assert(INTER == 19968 && INTER % 256 == 0);
+
 } // namespace
 
 struct Engine::DeviceDelta {
@@ -146,6 +158,9 @@ void Engine::alloc_workspace() {
   size_t o_zh       = reserve((size_t)M * INTER * 2);
   size_t o_qa       = gguf ? 0 : reserve((size_t)M * INTER * 1);
   size_t o_asc      = gguf ? 0 : reserve((size_t)(INTER / 128) * M * 4);
+  // The two groups reuse the same arena, with at most 16 tokens in either.
+  static_assert(2 * (Q_SPLITS * Q_DIM + KV_SPLITS * KV_DIM) <= S_GEMM * INTER);
+  static_assert(2 * FFN_SPLITS * INTER <= S_GEMM * INTER);
   size_t part_floats = std::max<size_t>((size_t)S_GEMM * 16 * INTER, (size_t)16 * M * KV_DIM);
   size_t o_part     = reserve(part_floats * 4);
   size_t o_aacc     = reserve((size_t)S_ATTN * 16 * Q_DIM * 4);
@@ -288,8 +303,8 @@ void Engine::ensure_graphs() {
     CK_HIP(hipMemsetAsync(d_eraw_, 0, (size_t)cfg_.max_t * H * 4, saved));
     CK_HIP(hipMemcpyAsync(d_pos_, &dummy_pos, sizeof(int), hipMemcpyHostToDevice, saved));
     CK_HIP(hipStreamSynchronize(saved));
-    run_forward_body(1, false); run_head_t1(1);
-    run_forward_body(16, false); run_head_t16();
+    run_forward_body(1, true); run_head_t1(1);
+    run_forward_body(16, true); run_head_t16();
     run_forward_body(cfg_.max_t, false);
     CK_HIP(hipStreamSynchronize(saved));
     graphs_warmed_ = true;
@@ -313,7 +328,7 @@ void Engine::ensure_graphs() {
 
   graph_dec1_   = capture([&]() { run_forward_body(1, true); run_head_t1(1); });
   graph_ver16_  = capture([&]() { run_forward_body(16, true); run_head_t16(); });
-  graph_pre256_ = capture([&]() { run_forward_body(cfg_.max_t, true); });
+  graph_pre256_ = capture([&]() { run_forward_body(cfg_.max_t, false); });
   graph_kv_gen_ = kv_.generation;
   std::printf("[GRAPHS] captured decode(1) + verify(16, FP16-WMMA) + prefill(%d)\n", cfg_.max_t);
   std::fflush(stdout);
@@ -542,37 +557,29 @@ const _Float16* Engine::prepare_gguf_input(const float* xin, int T, int K,
   return nullptr;
 }
 
+void Engine::launch_gguf_splitk(const GgufWeight& w, float* xin, float* dst, int T, int nsk, int bucket) {
+  int K = w.K, rows = w.rows, gx = (rows + 127) / 128;
+  const char* suf = ggml_kernel_suffix(w.type);
+  char kname[64];
+  if (T == 1) {
+    std::snprintf(kname, sizeof(kname), "ggml_gemv_sk_%s", suf);
+    void* ag[] = {&xin, const_cast<uint8_t**>(&w.data), &dst, &rows, &K, &nsk};
+    launch_timed(bucket, kname, gx, nsk, 1, 256, ag);
+  } else {
+    std::snprintf(kname, sizeof(kname), "ggml_gemm_v16_sk_%s", suf);
+    void* ag[] = {&d_zh_, const_cast<uint8_t**>(&w.data), &dst, &T, &rows, &K, &nsk};
+    launch_timed(bucket, kname, gx, 1, nsk, 256, ag);
+  }
+}
+
 void Engine::run_gguf_linear(const GgufWeight& w, float* xin, float* out, int T, bool x_already_f16,
                              int bucket, const _Float16* packed256) {
   int K = w.K, rows = w.rows;
-  const char* suf = ggml_kernel_suffix(w.type);
-  char kname[64];
-
-  if (T == 1) {
-    int gx = (rows + 127) / 128;
-    int nsb = K >> 8;
-    int nsk = (gx <= 4) ? std::min(nsb, 26) : (gx <= 64) ? 4 : (gx <= 160) ? 2 : 1;
-    std::snprintf(kname, sizeof(kname), "ggml_gemv_sk_%s", suf);
-    float* dst = (nsk > 1) ? d_part_ : out;
-    void* ag[] = {&xin, const_cast<uint8_t**>(&w.data), &dst, &rows, &K, &nsk};
-    launch_timed(bucket, kname, gx, nsk, 1, 256, ag);
-    if (nsk > 1) {
-      void* as[] = {&d_part_, &out, &rows, &nsk};
-      launch_timed(8, "sum_partials", (rows / 4 + 255) / 256, 1, 1, 256, as);
-    }
-    return;
-  }
-
-  if (!x_already_f16) packed256 = prepare_gguf_input(xin, T, K, {&w});
+  if (T > 1 && !x_already_f16) packed256 = prepare_gguf_input(xin, T, K, {&w});
 
   if (T <= 16) {
-    int gx = (rows + 127) / 128;
-    int nsb = K >> 8;
-    int nsk = (gx <= 4) ? std::min(nsb, 26) : (gx <= 64) ? 4 : (gx <= 160) ? 2 : 1;
-    std::snprintf(kname, sizeof(kname), "ggml_gemm_v16_sk_%s", suf);
-    float* dst = (nsk > 1) ? d_part_ : out;
-    void* ag[] = {&d_zh_, const_cast<uint8_t**>(&w.data), &dst, &T, &rows, &K, &nsk};
-    launch_timed(bucket, kname, gx, 1, nsk, 256, ag);
+    int nsk = gguf_splits(rows, K);
+    launch_gguf_splitk(w, xin, nsk > 1 ? d_part_ : out, T, nsk, bucket);
     if (nsk > 1) {
       int total_out = T * rows;
       void* as[] = {&d_part_, &out, &total_out, &nsk};
@@ -581,6 +588,8 @@ void Engine::run_gguf_linear(const GgufWeight& w, float* xin, float* out, int T,
     return;
   }
 
+  const char* suf = ggml_kernel_suffix(w.type);
+  char kname[64];
   // Prefill T > 16: cooperative 64x256 WMMA (1x weight read & 1x dequant across all 256 tokens!)
   auto [gx, gy, nsk, direct] = gguf_pre64(w, T, cfg_.max_t);
   bool use_packed = direct && packed256;
@@ -609,14 +618,14 @@ void Engine::apply_weight_delta(int layer, int branch, int T, float* y, const fl
   launch_timed(12, "weight_delta", T, 1, 1, 256, args);
 }
 
-void Engine::run_forward_body(int T, bool /*for_graph*/) {
+void Engine::run_forward_body(int T, bool with_head) {
   // One choice outside the layer loop. The unpatched graph has no delta nodes.
-  if (delta_) run_forward_impl<true>(T);
-  else run_forward_impl<false>(T);
+  if (delta_) run_forward_impl<true>(T, with_head);
+  else run_forward_impl<false>(T, with_head);
 }
 
 template<bool Patched>
-void Engine::run_forward_impl(int T) {
+void Engine::run_forward_impl(int T, bool with_head) {
   int hdim = H, mode2 = 2, mode0 = 0;
   float eps = RMS_EPS, peps = POST_NORM_EPS, qs = Q_SCALE;
   void* ae[] = {&d_eraw_, &weights_.final_norm, &d_x_, &hdim, &eps, &mode2};
@@ -645,6 +654,14 @@ void Engine::run_forward_impl(int T) {
         return direct(L.g_q, Q_DIM, H) && direct(L.g_gate, Q_DIM, H) && direct(L.g_o, H, Q_DIM) &&
                direct(L.g_mlp_gate, INTER, H) && direct(L.g_mlp_up, INTER, H) &&
                direct(L.g_mlp_down, H, INTER) && split_q8(L.g_k) && split_q8(L.g_v);
+      });
+  // Prefill tails can also have 1 or 16 tokens. Keep them and GLMDLT01 on
+  // the original projection sequence. Only group the fixed split-K shapes.
+  const bool grouped = !Patched && with_head && weights_.is_gguf && (T == 1 || T == 16) &&
+      std::all_of(weights_.layers.begin(), weights_.layers.end(), [](const LayerWeights& L) {
+        auto shape = [](const GgufWeight& w, int rows) { return w.rows == rows && w.K == H; };
+        return shape(L.g_q, Q_DIM) && shape(L.g_k, KV_DIM) && shape(L.g_v, KV_DIM) &&
+               shape(L.g_gate, Q_DIM) && shape(L.g_mlp_gate, INTER) && shape(L.g_mlp_up, INTER);
       });
   // Set false for the norm-only A/B. Only the original K/V need plain FP16.
   constexpr bool pair_q8_kv = true;
@@ -687,7 +704,19 @@ void Engine::run_forward_impl(int T) {
       launch_timed(0, "rms_norm", T, 1, 1, 256, an1);
     }
 
-    if (weights_.is_gguf) {
+    if (grouped) {
+      prepare_gguf_input(d_h_, T, H, {&L.g_q, &L.g_k, &L.g_v, &L.g_gate});
+      float* q = d_part_;
+      float* k = q + Q_SPLITS * T * Q_DIM;
+      float* v = k + KV_SPLITS * T * KV_DIM;
+      float* gate = v + KV_SPLITS * T * KV_DIM;
+      launch_gguf_splitk(L.g_q, d_h_, q, T, Q_SPLITS, 2);
+      launch_gguf_splitk(L.g_k, d_h_, k, T, KV_SPLITS, 3);
+      launch_gguf_splitk(L.g_v, d_h_, v, T, KV_SPLITS, 3);
+      launch_gguf_splitk(L.g_gate, d_h_, gate, T, Q_SPLITS, 2);
+      void* args[] = {&q, &k, &v, &gate, &d_qbuf_, &d_kbuf_, &d_vbuf_, &d_gatebuf_};
+      launch_timed(8, "ggml_sum_qkvg", (KV_DIM + Q_DIM / 4) / 64, 2, T, 64, args);
+    } else if (weights_.is_gguf) {
       const auto* packed = packed_chain ? attn_packed :
           prepare_gguf_input(d_h_, T, H, {&L.g_q, &L.g_k, &L.g_v, &L.g_gate});
       run_gguf_linear(L.g_q, linear_input, d_qbuf_, T, T > 1, 2, packed);
@@ -822,7 +851,18 @@ void Engine::run_forward_impl(int T) {
       void* an2[] = {&d_x_, const_cast<float**>(&L.pre_ffn_ln), &d_h_, &hdim, &eps, &mode0};
       launch_timed(0, "rms_norm", T, 1, 1, 256, an2);
     }
-    if (weights_.is_gguf) {
+    if (grouped) {
+      prepare_gguf_input(d_h_, T, H, {&L.g_mlp_gate, &L.g_mlp_up});
+      float* up = d_part_ + FFN_SPLITS * T * INTER;
+      launch_gguf_splitk(L.g_mlp_gate, d_h_, d_part_, T, FFN_SPLITS, 2);
+      launch_gguf_splitk(L.g_mlp_up, d_h_, up, T, FFN_SPLITS, 2);
+      // The two producers have finished reading d_zh_ before verify overwrites it.
+      void* act = T == 1 ? static_cast<void*>(d_act_) : static_cast<void*>(d_zh_);
+      void* args[] = {&d_part_, &act};
+      launch_timed(1, T == 1 ? "ggml_sum_silu_f32" : "ggml_sum_silu_f16",
+                   T * INTER / 256, 1, 1, 256, args);
+      project(1, L.g_mlp_down, T == 1 ? d_act_ : nullptr, d_downbuf_);
+    } else if (weights_.is_gguf) {
       const auto* packed = packed_chain ? d_zh_ :
           prepare_gguf_input(d_h_, T, H, {&L.g_mlp_gate, &L.g_mlp_up});
       run_gguf_linear(L.g_mlp_gate, linear_input, d_m1_, T, T > 1, 2, packed);
@@ -961,7 +1001,7 @@ int Engine::decode1(int tok, int pos0, float* h_logits_out) {
   if (cfg_.use_graphs && graph_dec1_) {
     CK_HIP(hipGraphLaunch(graph_dec1_, stream_));
   } else {
-    run_forward_body(1, false);
+    run_forward_body(1, true);
     run_head_t1(1);
   }
   if (h_logits_out) {
@@ -987,7 +1027,7 @@ void Engine::verify16(const int* ids16, int pos0, int* h_picks, float* h_logits_
   if (cfg_.use_graphs && graph_ver16_) {
     CK_HIP(hipGraphLaunch(graph_ver16_, stream_));
   } else {
-    run_forward_body(16, false);
+    run_forward_body(16, true);
     run_head_t16();
   }
   if (h_logits_out) {
@@ -1029,7 +1069,7 @@ void Engine::profile_at(int pos0) {
     CK_HIP(hipMemcpyAsync(d_eraw_, h_eraw_[0], (size_t)T * H * 4, hipMemcpyHostToDevice, stream_));
     CK_HIP(hipStreamSynchronize(stream_));
     pb.ms[11] += now_ms() - t0; pb.calls[11] = 1;
-    run_forward_body(T, false);
+    run_forward_body(T, with_head);
     if (with_head) {
       if (T == 1) run_head_t1(1);
       else if (T == 16) run_head_t16();

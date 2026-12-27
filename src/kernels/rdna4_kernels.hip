@@ -1804,12 +1804,31 @@ __device__ __forceinline__ half8 key_scales_q8(const _Float16* p, int kv) {
             : __builtin_shufflevector(a, b, 0,2,4,6,8,10,12,14);
 }
 
-template<bool Split>
+// Only the expanded fragments cross wave boundaries. Keep global reads
+// independent of the barriers protecting the LDS tile.
+__device__ __forceinline__ __attribute__((convergent)) void q8_tile_barrier() {
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+  __builtin_amdgcn_s_barrier();
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+}
+
+// Pick the low or high half of each interleaved K scale pair without a branch.
+__device__ __forceinline__ half8 q8_scale_pack(const _Float16* p, int kv) {
+  const vu4 a = *(const vu4*)p, b = *(const vu4*)(p + 8);
+  const uint32_t sel = kv ? 0x07060302u : 0x05040100u;
+  const vu4 scales = {__builtin_amdgcn_perm(a[1], a[0], sel),
+                      __builtin_amdgcn_perm(a[3], a[2], sel),
+                      __builtin_amdgcn_perm(b[1], b[0], sel),
+                      __builtin_amdgcn_perm(b[3], b[2], sel)};
+  return __builtin_bit_cast(half8, scales);
+}
+
+template<bool Split, bool Cooperative = false>
 __device__ __forceinline__ void full_attention_q8(
     const float* __restrict__ Q, const int8_t* __restrict__ Kb, const int8_t* __restrict__ Vtp,
     const _Float16* __restrict__ Ks, const _Float16* __restrict__ Vs, const int* __restrict__ ptable,
     float* __restrict__ out, float* __restrict__ pm, float* __restrict__ pl,
-    int tok, int kv, int lo, int hi, int split, int T) {
+    int tok, int kv, int lo, int hi, int split, int T, int prefix = 0) {
   const int c = threadIdx.x & 15, h = (threadIdx.x >> 4) & 1;
   const int head = kv * 16 + c;
   const int row = tok * Q_DIM + head * HD + h * 8;
@@ -1820,11 +1839,99 @@ __device__ __forceinline__ void full_attention_q8(
     Qf[u] = __builtin_convertvector(*(const float8*)(Q + row + 16*u), half8);
 
   float m = -1e30f, l = 0.f;
-  const int first = lo & ~31;
   int page = 0;
+  if constexpr (Cooperative) {
+    static_assert(!Split && HD == 128 && KVH == 2 && KV_DIM == KVH * HD && PAGE_TOKENS == 256);
+    // [K or V][WMMA step][16-key half][lane XOR step]. Each store
+    // supplies a half8 fragment to the same lane in all eight waves.
+    __shared__ half8 tile[2][8][2][32];
+    const int tid = threadIdx.x, lane = tid & 31;
+    // Eight adjacent threads load a K row. Each wave loads one half
+    // of 32 V rows so its 16 V scales can use a single scalar load.
+    const int u = tid & 7, d = (tid >> 4) & 7;
+    const int half_tile = __builtin_amdgcn_readfirstlane(tid >> 7);
+    const int krow = (c & 8) + d + (tid >> 7) * 16, vrow = 16*d + c;
+    const int slot = c ^ d;  // Also (krow & 15) ^ u.
+
+    // Loading K also advances the page for this tile's V and scales.
+    // Never prefetch beyond the complete workgroup prefix.
+    auto load_k = [&](int kb) {
+      if (!(kb & PAGE_MASK)) page = ptable[kb >> PAGE_SHIFT];
+      const int64_t token = (int64_t)page * PAGE_TOKENS + (kb & PAGE_MASK) + krow;
+      return *(const vu4*)(Kb + token * KV_DIM + kv * HD + 16*u);
+    };
+    vu4 kpack;
+    if (prefix) kpack = load_k(0);
+    for (int kb = 0; kb < prefix; kb += 32) {
+      const int off = kb & PAGE_MASK;
+      const int64_t key = ((int64_t)page * PAGE_TOKENS + off) * KVH;
+      const int64_t group = (int64_t)page * KVH + kv;
+      const vu4 vpack = *(const vu4*)(Vtp + (group * HD + vrow) * PAGE_TOKENS + off + 16*half_tile);
+      const half8* vscale = (const half8*)(Vs + group * PAGE_TOKENS + off + 16*half_tile);
+      const half8 vs[2] = {vscale[0], vscale[1]};
+
+      const _Float16* kscale = Ks + key + 8*h*KVH;
+      const half8 ks0 = q8_scale_pack(kscale, kv);
+      const half8 ks1 = q8_scale_pack(kscale + 16*KVH, kv);
+
+      #pragma unroll
+      for (int j = 0; j < 2; ++j)
+        tile[0][u][krow >> 4][slot + 16*j] = load_q8x8((const int8_t*)&kpack + 8*j);
+      q8_tile_barrier();  // Publish K and retire reads of the previous V.
+
+      float8 S0 = {}, S1 = {};
+      #pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const half8 K0 = tile[0][i][0][lane ^ i], K1 = tile[0][i][1][lane ^ i];
+        S0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(K0, Qf[i], S0);
+        S1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(K1, Qf[i], S1);
+        // Limit live LDS operands to two K pairs without a wave barrier.
+        if (i & 1) asm volatile("" : : "v"(S0), "v"(S1) : "memory");
+      }
+      // With K * Q^T each accumulator element owns a different key.
+      S0 *= __builtin_convertvector(ks0, float8) * ATTN_SCALE;
+      S1 *= __builtin_convertvector(ks1, float8) * ATTN_SCALE;
+
+      #pragma unroll
+      for (int j = 0; j < 2; ++j)
+        tile[1][d][half_tile][slot + 16*j] = load_q8x8((const int8_t*)&vpack + 8*j) * vs[j];
+
+      // Match the direct loop's reduction tree and FP16 probability rounding.
+      const float v = r3_attn_reduce<true>(S0, S1);
+      const float nm = fmaxf(m, v);
+      const float sf = m > -1e29f ? exp2f((m - nm) * LOG2E) : 0.f;
+      m = nm;
+      l *= sf;
+      if (kb + 32 < prefix) kpack = load_k(kb + 32);  // Overlap K with softmax and PV.
+      #pragma unroll
+      for (int i = 0; i < 8; ++i) O[i] *= sf;
+      #pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        S0[i] = v > -1e29f ? exp2f((S0[i] - nm) * LOG2E) : 0.f;
+        S1[i] = v > -1e29f ? exp2f((S1[i] - nm) * LOG2E) : 0.f;
+        // Bound the temporaries used by the precise exp2f implementation.
+        if (i & 1) __builtin_amdgcn_sched_barrier(0);
+      }
+      l += r3_attn_reduce<false>(S0, S1);
+      const half8 P0 = __builtin_convertvector(S0, half8);
+      const half8 P1 = __builtin_convertvector(S1, half8);
+      q8_tile_barrier();  // Publish V and retire reads of the current K.
+      #pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const half8 V0 = tile[1][i][0][lane ^ i], V1 = tile[1][i][1][lane ^ i];
+        O[i] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(V0, P0, O[i]);
+        O[i] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(V1, P1, O[i]);
+        if ((i & 3) == 3) __builtin_amdgcn_sched_barrier(0);
+      }
+    }
+  }
+
+  // The direct loop also handles short contexts and split-K. After a
+  // shared prefix, keep its last page until the next page boundary.
+  const int first = Cooperative ? prefix : (lo & ~31);
   for (int kb = first; kb <= hi && lo <= hi; kb += 32) {
     int off = kb & PAGE_MASK;
-    if (kb == first || !off) page = ptable[kb >> PAGE_SHIFT];
+    if ((!Cooperative && kb == first) || !off) page = ptable[kb >> PAGE_SHIFT];
     int64_t key = ((int64_t)page * PAGE_TOKENS + off) * KVH;
     int64_t group = (int64_t)page * KVH + kv;
     const int8_t* Ktile = Kb + (key + kv) * HD + c * KV_DIM + 8*h;
@@ -1937,9 +2044,13 @@ extern "C" __global__ void __launch_bounds__(256, 2)
 r3_attn_full256_q8(const float* Q, const int8_t* Kb, const int8_t* Vtp,
                    const _Float16* Ks, const _Float16* Vs, const int* ptable,
                    float* out, const int* pos0p, int T) {
-  int tok = 8 * (blockIdx.x >> 1) + __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
-  full_attention_q8<false>(Q, Kb, Vtp, Ks, Vs, ptable, out, nullptr, nullptr,
-                           tok, blockIdx.x & 1, 0, *pos0p + tok, 0, T);
+  const int pos = *pos0p, base = 8 * (blockIdx.x >> 1);
+  const int tok = base + __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+  // Stay on the direct path for the first page. Only complete tiles
+  // visible to the earliest query may contain workgroup barriers.
+  const int prefix = pos >= PAGE_TOKENS ? (pos + base + 1) & ~31 : 0;
+  full_attention_q8<false, true>(Q, Kb, Vtp, Ks, Vs, ptable, out, nullptr, nullptr,
+                                 tok, blockIdx.x & 1, 0, pos + tok, 0, T, prefix);
 }
 
 extern "C" __global__ void attention_merge_gqa(const float* __restrict__ pacc,

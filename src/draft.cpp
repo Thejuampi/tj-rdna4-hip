@@ -504,7 +504,7 @@ void DFlashDraft::run_propose_body(Engine& eng) {
       eng.launch_kernel("draft_store", 64, 1, 1, 256, asv);
     }
     void* aat[] = {&d_dq_, &kvK_[i], &kvV_[i], gguf ? (void*)&d_half_ : (void*)&d_da_, &d_pos_};
-    eng.launch_kernel(gguf ? "draft_att_half" : "draft_att2", 512, 1, 1, 256, aat);
+    eng.launch_kernel(gguf ? "draft_att_half" : "draft_att2", gguf ? 256 : 512, 1, 1, 256, aat);
     run_lin(eng, L.o, d_da_, d_dout_, 16, gguf);
     conv_out(L.attn_conv_base);
 

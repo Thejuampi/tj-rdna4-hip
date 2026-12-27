@@ -56,7 +56,8 @@ private:
 
 inline constexpr int kMaxCyclePeriod = 1024;
 
-// Return the shortest sustained exact period (1..1024), or 0.
+// Return a sustained exact period (1..1024) or an in-thought counting
+// period (3..16, one slot per counter), or 0. Rewind uses raw token offsets.
 int detect_cycle(const std::vector<int>& ids);
 
 // Return the distance to a disjoint copy of the final 256 tokens within the

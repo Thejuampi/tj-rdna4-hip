@@ -798,7 +798,7 @@ template <> struct IqGridLds<23> { // IQ4_XS: 16 x f32 = 64 B (1-cycle ds_load_b
 };
 
 // The block-scale type selects the arithmetic for the five byte-grid formats.
-// GEMV keeps its FP32 scale and sign XOR all the way to fmaf.
+// GEMV always scales in FP32, including the expanded integer grids.
 template <bool PackedIQ>
 __device__ __forceinline__ auto iq_bd_r16(const uint16_t* sb_u16, int c) {
   if constexpr (PackedIQ) return __builtin_bit_cast(_Float16, rd_u16_r16(sb_u16, 0, c));
@@ -852,6 +852,39 @@ __device__ __forceinline__ half2v magic_pair(uint32_t bytes, int pair) {
   uint32_t bits = __builtin_amdgcn_perm(0x64u, bytes, pair ? 0x04030402u : 0x04010400u);
   return __builtin_bit_cast(half2v, bits);
 }
+
+// Decode1 alone widens each four-byte grid word to four exact half integers.
+// The 16 masks follow the magnitudes in LDS. WMMA keeps the compact byte grids.
+template <int QT> struct GemvGridLds {
+  static constexpr bool expand = QT == 18 || QT == 21 || QT == 22;
+  static constexpr int entries = IqGridLds<QT>::WORDS;
+  static constexpr int WORDS = expand ? 2 * (entries + 16) : entries;
+
+  __device__ __forceinline__ static void load(uint32_t* dst, int tid) {
+    if constexpr (expand) {
+      static_assert(entries % 256 == 0 && sizeof(uint2) == 8);
+      auto* lut = reinterpret_cast<uint2*>(dst);
+      #pragma unroll
+      for (int j = 0; j < entries / 256; ++j) {
+        int i = tid + j * 256;
+        uint32_t bytes;
+        if constexpr (QT == 18) bytes = iq3xxs_grid[i];
+        else if constexpr (QT == 21) bytes = iq3s_grid[i];
+        else bytes = reinterpret_cast<const uint32_t*>(iq2s_grid)[i];
+        half2v bias = {1024, 1024};
+        lut[i] = {__builtin_bit_cast(uint32_t, magic_pair(bytes, 0) - bias),
+                  __builtin_bit_cast(uint32_t, magic_pair(bytes, 1) - bias)};
+      }
+      if (tid < 16) {
+        // Spread adjacent nibble bits to bit 15 of each packed half.
+        uint32_t bits = (uint32_t)tid | ((uint32_t)tid << 15);
+        lut[entries + tid] = {(bits << 15) & 0x80008000u, (bits << 13) & 0x80008000u};
+      }
+    } else {
+      IqGridLds<QT>::load(dst, tid);
+    }
+  }
+};
 
 template <int QT>
 __device__ __forceinline__ half8 quant_half8(uint32_t lo, uint32_t hi, _Float16 bd, int us = 0) {
@@ -1008,13 +1041,18 @@ __device__ __forceinline__ void lane_ib_r16(const uint16_t* g, const LaneBlock& 
     } else {
       int il = 2 * sub + h;
       uint32_t g0, g1, s;
+      vu4 mag;
       uint8_t signs;
       if constexpr (QT == 22) {
         uint32_t qs = b.indices[j] >> (8 * sub);
         uint32_t idx = (qs & 255u) | ((pair << (8 - 2 * il)) & 0x300u);
-        uint64_t val = reinterpret_cast<const uint64_t*>(grid)[idx];
-        g0 = (uint32_t)val;
-        g1 = (uint32_t)(val >> 32);
+        if constexpr (Packed) {
+          uint64_t val = reinterpret_cast<const uint64_t*>(grid)[idx];
+          g0 = (uint32_t)val;
+          g1 = (uint32_t)(val >> 32);
+        } else {
+          mag = reinterpret_cast<const vu4*>(grid)[idx];
+        }
         signs = (uint8_t)(qs >> 16);
         s = (pair >> (8 + 4 * sub)) & 15u;
       } else {
@@ -1030,21 +1068,28 @@ __device__ __forceinline__ void lane_ib_r16(const uint16_t* g, const LaneBlock& 
           signs = iq2xs_signs_alu((b.aux[j] >> (7 * il)) & 127u);
           s = b.aux[j] >> 28;
         }
-        g0 = grid[i0];
-        g1 = grid[i1];
+        if constexpr (Packed) {
+          g0 = grid[i0];
+          g1 = grid[i1];
+        } else {
+          const auto* lut = reinterpret_cast<const uint2*>(grid);
+          uint2 lo = lut[i0], hi = lut[i1];
+          mag = {lo.x, lo.y, hi.x, hi.y};
+        }
       }
       _Float16 bd = __builtin_bit_cast(_Float16, b.bd);
       if constexpr (Packed) {
         auto d = iq_scale_r16<QT>(bd, s);
         fn(u, mask_half8(valid, iq_half8_r16(d, g0, g1, signs)));
       } else {
+        const auto* masks = reinterpret_cast<const uint2*>(grid) + GemvGridLds<QT>::entries;
+        uint2 hi = masks[signs >> 4], lo = masks[signs & 15u];
+        half8 signed_mag = __builtin_bit_cast(half8, mag ^ (vu4){lo.x, lo.y, hi.x, hi.y});
         float d = iq_scale_r16<QT>((float)bd, s);
+        float8 fp = __builtin_convertvector(signed_mag, float8);
         float w[8];
         #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-          w[k] = apply_sign_bit(d * (float)((g0 >> (8 * k)) & 255u), (signs >> k) & 1u);
-          w[k + 4] = apply_sign_bit(d * (float)((g1 >> (8 * k)) & 255u), (signs >> (k + 4)) & 1u);
-        }
+        for (int k = 0; k < 8; ++k) w[k] = d * fp[k];
         fn(u, w);
       }
     }
@@ -1053,20 +1098,20 @@ __device__ __forceinline__ void lane_ib_r16(const uint16_t* g, const LaneBlock& 
 
 // Lane-major readers here always consume the full superblock. Interleave
 // the two stripes so the FP32 dot and the WMMA chain visit u=0..15 in order.
-template <int QT, bool Packed = false, typename Fn>
+template <int QT, bool Packed = false, bool ScaleFirst = false, typename Fn>
 __device__ __forceinline__ void for_each_u_r16(const uint16_t* __restrict__ sb_u16,
                                                int u_begin, int u_end, int h, int c,
                                                const uint32_t* __restrict__ grid_lds,
                                                Fn&& fn, bool valid = true) {
   if constexpr (lane_r16<QT>) {
-    // Bound the live X and grid fragments to a single ib. These are compiler
-    // scheduling hints only, with no inter-wave synchronization.
+    // Let the two Decode1 IQ gathers overlap. Keep the single-ib register
+    // lifetime for all other formats and WMMA. Neither hint synchronizes waves.
     LaneBlock even = load_lane_r16<QT>(sb_u16, h, c, 0);
     LaneBlock odd  = load_lane_r16<QT>(sb_u16, h, c, 1);
     #pragma unroll
     for (int j = 0; j < 4; ++j) {
       lane_ib_r16<QT, Packed>(sb_u16, even, j, 0, h, c, grid_lds, fn, valid);
-      __builtin_amdgcn_sched_barrier(0);
+      if constexpr (Packed || !GemvGridLds<QT>::expand) __builtin_amdgcn_sched_barrier(0);
       lane_ib_r16<QT, Packed>(sb_u16, odd,  j, 1, h, c, grid_lds, fn, valid);
       __builtin_amdgcn_sched_barrier(0);
     }
@@ -1075,11 +1120,19 @@ __device__ __forceinline__ void for_each_u_r16(const uint16_t* __restrict__ sb_u
     #pragma unroll 2
     for (int u = u_begin; u < u_end; u += 2) {
       int boff = (u >> 2) * 18;
-      _Float16 d = __builtin_bit_cast(_Float16, rd_u16_r16(sb_u16, boff, c));
+      const uint16_t* block = sb_u16;
+      if constexpr (ScaleFirst) {
+        // In the direct pipeline, reuse one R16 block base for the scale and
+        // both codes. Issue the scale first so it needs no third VMEM wait.
+        block += (boff >> 1) * 16;
+        boff = 0;
+      }
+      _Float16 d = __builtin_bit_cast(_Float16, rd_u16_r16(block, boff, c));
+      if constexpr (ScaleFirst) __builtin_amdgcn_sched_barrier(0);
       #pragma unroll
       for (int sub = 0; sub < 2; ++sub) {
         int off = boff + 2 + 4 * ((u & 3) + sub) + 2 * h;
-        uint16_t bits = rd_u16_r16(sb_u16, off, c);
+        uint16_t bits = rd_u16_r16(block, off, c);
         fn(u + sub, mask_half8(valid, quant_half8<42>(bits, 0, d)));
       }
     }
@@ -1389,11 +1442,11 @@ __device__ __forceinline__ void ggml_gemv_r16_sk_impl(const float* __restrict__ 
                                                       const uint8_t* __restrict__ w,
                                                       float* __restrict__ y,
                                                       int rows, int K, int nsk) {
-  __shared__ alignas(16) uint32_t grid_lds[IqGridLds<QT>::WORDS];
+  __shared__ alignas(16) uint32_t grid_lds[GemvGridLds<QT>::WORDS];
   constexpr int N16 = sb256_bytes<QT>() >> 1;
   int tid = threadIdx.x;
-  if constexpr (IqGridLds<QT>::WORDS > 1) {
-    IqGridLds<QT>::load(grid_lds, tid);
+  if constexpr (GemvGridLds<QT>::WORDS > 1) {
+    GemvGridLds<QT>::load(grid_lds, tid);
     __syncthreads();
   }
   int warp = tid >> 5;
@@ -1666,21 +1719,34 @@ __device__ __forceinline__ __attribute__((convergent)) void pre64_lds_barrier() 
 
 enum class Pre64Out { Plain, SiluPack, SigPack };
 
+// Formats used by the packed Q, attention gate, O and FFN-down projections.
+template <int QT>
+inline constexpr bool pre64_pipeline = QT != 8 && QT != 13 && QT != 14;
+
+// Both schedules must refer to the same workgroup storage.
+template <int QT> __device__ __forceinline__ auto& pre64_direct_ash() {
+  __shared__ alignas(16) _Float16 Ash[2][64 * 64];
+  return Ash;
+}
+template <int QT> __device__ __forceinline__ auto& pre64_direct_grid() {
+  __shared__ alignas(16) uint32_t grid_lds[IqGridLds<QT>::WORDS];
+  return grid_lds;
+}
+
 // Full 64x256 tile, no split-K. Each wave owns all 64 rows for 32 tokens.
-template <int QT, Pre64Out Mode = Pre64Out::Plain, typename Out>
+template <int QT, Pre64Out Mode = Pre64Out::Plain,
+          bool Rolling = Mode == Pre64Out::SigPack && pre64_pipeline<QT>, typename Out>
 __device__ __forceinline__ void ggml_gemm_pre64_direct_impl(const _Float16* __restrict__ xh,
                                                             const uint8_t* __restrict__ w,
                                                             Out* __restrict__ y, int rows, int K,
                                                             const float* __restrict__ other = nullptr) {
-  __shared__ alignas(16) _Float16 Ash[2][64 * 64];
-  __shared__ alignas(16) uint32_t grid_lds[IqGridLds<QT>::WORDS];
   constexpr int N16 = sb256_bytes<QT>() >> 1;
   int tid = threadIdx.x;
   int wv = __builtin_amdgcn_readfirstlane(tid >> 5), lane = tid & 31;
   int c = lane & 15, h = lane >> 4;
   int rowBlock = blockIdx.x;
   if constexpr (IqGridLds<QT>::WORDS > 1) {
-    IqGridLds<QT>::load(grid_lds, tid);
+    IqGridLds<QT>::load(pre64_direct_grid<QT>(), tid);
     pre64_lds_barrier();
   }
 
@@ -1692,62 +1758,145 @@ __device__ __forceinline__ void ggml_gemm_pre64_direct_impl(const _Float16* __re
     int u_base = j << 2;
     auto store_a = [&](int u, auto values) {
       int k8 = ((u - u_base) << 1) | h;
-      *reinterpret_cast<half8*>(&Ash[bank][r * 64 + ((k8 ^ (r & 7)) << 3)]) =
+      *reinterpret_cast<half8*>(&pre64_direct_ash<QT>()[bank][r * 64 + ((k8 ^ (r & 7)) << 3)]) =
           wmma_half8_r16(true, values);
     };
     if constexpr (lane_r16<QT>) {
-      lane_ib_r16<QT, packed_wmma_r16<QT>>(sb, stripe, j, wv >> 2, h, c, grid_lds, store_a, true);
+      lane_ib_r16<QT, packed_wmma_r16<QT>>(sb, stripe, j, wv >> 2, h, c, pre64_direct_grid<QT>(), store_a, true);
     } else {
       int ib = 2 * j + (wv >> 2);
-      for_each_u_r16<QT, packed_wmma_r16<QT>>(sb, 2 * ib, 2 * (ib + 1), h, c, grid_lds, store_a);
+      for_each_u_r16<QT, packed_wmma_r16<QT>, QT == 42 && Mode != Pre64Out::SiluPack>(
+          sb, 2 * ib, 2 * (ib + 1), h, c, pre64_direct_grid<QT>(), store_a);
     }
   };
 
   float8 acc[4][2] = {};
   // In half8 units the packed strides are 512 per K16 and 32 per token group.
   const half8* wave_b = reinterpret_cast<const half8*>(xh) + 2 * wv * 32 + lane;
-  auto consume = [&](int p, bool prefetch, auto produce_next) {
-    const half8* bp = wave_b + (int64_t)p * 4 * 16 * 32;
-    half8 B[4][2];
-    // Delay the second four B loads until K16 step 1 for the formats
-    // with the highest simultaneous register demand from A and B.
-    constexpr bool stagger = QT == 11 || QT == 21 || QT == 19 || QT == 29;
+  // Lane stripes and IQ1 need more dequantization temporaries. Keep their
+  // fourth K16 out of the initial fill. All slot indices unroll to constants.
+  constexpr int slots = (lane_r16<QT> || QT == 19 || QT == 29) ? 3 : 4;
+  constexpr int k16_stride = 16 * 32;
+  half8 B[slots][2];
+  if constexpr (Rolling) {
     #pragma unroll
-    for (int u = 0; u < (stagger ? 2 : 4); ++u) {
-      B[u][0] = bp[u * 16 * 32];
-      B[u][1] = bp[u * 16 * 32 + 32];
+    for (int u = 0; u < slots; ++u) {
+      B[u][1] = wave_b[u * k16_stride + 32];
+      B[u][0] = wave_b[u * k16_stride];
     }
-    // Publish p and retire all reads of p-1 before its bank is reused for p+1.
-    pre64_lds_barrier();
-    #pragma unroll
-    for (int u = 0; u < 4; ++u) {
-      // Scheduling boundaries limit simultaneous LDS fragments and dequant
-      // temporaries. Only pre64_lds_barrier synchronizes waves.
-      constexpr bool early = QT == 42 || QT == 12 || QT == 13 || QT == 14;
-      if constexpr (lane_r16<QT> || stagger) {
-        if (u > 0) __builtin_amdgcn_sched_barrier(0);
-        if (stagger && u == 1) {
-          #pragma unroll
-          for (int v = 2; v < 4; ++v) {
-            B[v][0] = bp[v * 16 * 32];
-            B[v][1] = bp[v * 16 * 32 + 32];
-          }
-        }
-        if (prefetch && u == (QT == 21 ? 3 : 2)) produce_next();
-      } else {
-        if (prefetch && u == (early ? 0 : 1)) produce_next();
-        if (early && !prefetch && u == 2) __builtin_amdgcn_sched_barrier(0);
-      }
-      int swz = (((u << 1) | h) ^ (c & 7)) << 3;
+  }
+  auto consume = [&](int p, bool prefetch, auto produce_next) {
+    if constexpr (Rolling) {
+      auto load_a = [&](int u, int m) {
+        int swz = (((u << 1) | h) ^ (c & 7)) << 3;
+        return *reinterpret_cast<const half8*>(&pre64_direct_ash<QT>()[p & 1][(16 * m + c) * 64 + swz]);
+      };
+      // Publish p and retire p-1 before reusing that bank. Only B crosses
+      // this barrier. Read each pair in reverse order to share its wait.
+      pre64_lds_barrier();
+      half8 a1 = load_a(0, 1);
+      if (QT == 42 && prefetch) produce_next();
+      __builtin_amdgcn_sched_barrier(0);
+      half8 a0 = load_a(0, 0);
       #pragma unroll
-      for (int m = 0; m < 4; ++m) {
-        if constexpr (QT == 10 || stagger) {
-          if (u == (stagger ? 1 : 0) && m == 2) __builtin_amdgcn_sched_barrier(0);
+      for (int u = 0; u < 4; ++u) {
+        int slot = u % slots;
+        auto step = [&](int m, half8 a) {
+          #pragma unroll
+          for (int b = 0; b < 2; ++b)
+            acc[m][b] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(B[slot][b], a, acc[m][b]);
+        };
+        half8 a3 = load_a(u, 3), a2 = load_a(u, 2);
+        if (QT == 12 && prefetch && u == 0) produce_next();
+        step(0, a0);
+        step(1, a1);
+        __builtin_amdgcn_sched_barrier(0);
+        // Keep the next two reads in flight during the last four WMMAs.
+        if (u < 3) {
+          a1 = load_a(u + 1, 1);
+          a0 = load_a(u + 1, 0);
+          __builtin_amdgcn_sched_barrier(0);
         }
-        half8 A = *reinterpret_cast<const half8*>(&Ash[p & 1][(16 * m + c) * 64 + swz]);
+        step(2, a2);
+        step(3, a3);
+        __builtin_amdgcn_sched_barrier(0);
+        // For other word-transposed formats, dequantize while this slot
+        // is free. Lane-major formats can refill first and hide more latency.
+        if (!lane_r16<QT> && QT != 42 && QT != 12 && prefetch && u == 0) {
+          produce_next();
+          __builtin_amdgcn_sched_barrier(0);
+        }
+        // Drain without reading p+1. The three-slot ring still needs K16 #3.
+        if (prefetch || u + slots < 4) {
+          const half8* next = wave_b + ((int64_t)p * 4 + u + slots) * k16_stride;
+          B[slot][1] = next[32];
+          __builtin_amdgcn_sched_barrier(0);
+          B[slot][0] = next[0];
+        }
+        __builtin_amdgcn_sched_barrier(0);
+        if (lane_r16<QT> && prefetch && u == 2) {
+          produce_next();
+          __builtin_amdgcn_sched_barrier(0);
+        }
+      }
+      // Four K16 steps advance a three-slot ring by one. Rename registers
+      // at the tile boundary so the next unrolled tile starts at slot zero.
+      if constexpr (slots == 3) {
         #pragma unroll
         for (int b = 0; b < 2; ++b) {
-          acc[m][b] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(B[u][b], A, acc[m][b]);
+          half8 tmp = B[0][b];
+          B[0][b] = B[1][b];
+          B[1][b] = B[2][b];
+          B[2][b] = tmp;
+        }
+      }
+    } else {
+      const half8* bp = wave_b + (int64_t)p * 4 * 16 * 32;
+      half8 B[4][2];
+      // Delay the second four B loads until K16 step 1 for the formats
+      // with the highest simultaneous register demand from A and B.
+      constexpr bool stagger = QT == 11 || QT == 21 || QT == 19 || QT == 29;
+      #pragma unroll
+      for (int u = 0; u < (stagger ? 2 : 4); ++u) {
+        B[u][0] = bp[u * 16 * 32];
+        B[u][1] = bp[u * 16 * 32 + 32];
+      }
+      // Publish p and retire all reads of p-1 before its bank is reused for p+1.
+      pre64_lds_barrier();
+      #pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        // Scheduling boundaries limit simultaneous LDS fragments and dequant
+        // temporaries. Only pre64_lds_barrier synchronizes waves.
+        constexpr bool early = QT == 42 || QT == 12 || QT == 13 || QT == 14 ||
+                               (Mode == Pre64Out::Plain && QT == 23);
+        if constexpr (lane_r16<QT> || stagger) {
+          if (u > 0) __builtin_amdgcn_sched_barrier(0);
+          if (stagger && u == 1) {
+            #pragma unroll
+            for (int v = 2; v < 4; ++v) {
+              B[v][0] = bp[v * 16 * 32];
+              B[v][1] = bp[v * 16 * 32 + 32];
+            }
+          }
+          if (prefetch && u == (QT == 21 ? 3 : 2)) produce_next();
+        } else {
+          if (prefetch && u == (early ? 0 : 1)) produce_next();
+          // Bound the last tile's LDS reads in the shared plain entry point.
+          constexpr bool split_drain = Mode == Pre64Out::Plain && QT == 42;
+          if (!prefetch && (early || Mode == Pre64Out::Plain) && (split_drain ? u > 0 : u == 2))
+            __builtin_amdgcn_sched_barrier(0);
+        }
+        int swz = (((u << 1) | h) ^ (c & 7)) << 3;
+        #pragma unroll
+        for (int m = 0; m < 4; ++m) {
+          if constexpr (QT == 10 || stagger) {
+            if (u == (stagger ? 1 : 0) && m == 2) __builtin_amdgcn_sched_barrier(0);
+          }
+          half8 A = *reinterpret_cast<const half8*>(&pre64_direct_ash<QT>()[p & 1][(16 * m + c) * 64 + swz]);
+          #pragma unroll
+          for (int b = 0; b < 2; ++b) {
+            acc[m][b] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(B[u][b], A, acc[m][b]);
+          }
         }
       }
     }
@@ -1797,7 +1946,7 @@ __device__ __forceinline__ void ggml_gemm_pre64_direct_impl(const _Float16* __re
     #pragma unroll
     for (int b = 0; b < 2; ++b) {
       int row = 64 * rowBlock + 16 * m + c;
-      _Float16* tile = &Ash[0][wv * 256];
+      _Float16* tile = &pre64_direct_ash<QT>()[0][wv * 256];
       #pragma unroll
       for (int i = 0; i < 8; ++i) {
         int tok = 32 * wv + 16 * b + 8 * h + i;
@@ -1825,6 +1974,24 @@ __device__ __forceinline__ void ggml_gemm_pre64_direct_impl(const _Float16* __re
       }
     }
   }
+}
+
+// Q and the attention gate produce Q_DIM rows. O and FFN-down produce
+// H_DIM rows. Keep the batched schedule for FFN gate/up and the head.
+template <int QT>
+__device__ __forceinline__ void ggml_gemm_pre64_plain(const _Float16* xh, const uint8_t* w,
+                                                     float* y, int rows, int K) {
+  if constexpr (pre64_pipeline<QT>) {
+    const bool input = rows == Q_DIM && K == H_DIM;
+    const bool output = rows == H_DIM && (K == Q_DIM || K == 3 * H_DIM);
+    // Keep a single B pointer across each lane-major K256 iteration.
+    constexpr bool broadcast = lane_r16<QT> || IqGridLds<QT>::WORDS > 1;
+    if (broadcast ? __builtin_amdgcn_readfirstlane(input || output) : (input || output)) {
+      ggml_gemm_pre64_direct_impl<QT, Pre64Out::Plain, true>(xh, w, y, rows, K);
+      return;
+    }
+  }
+  ggml_gemm_pre64_direct_impl<QT>(xh, w, y, rows, K);
 }
 
 // Keep ggml_dequant_f16_impl for diagnostics
@@ -2065,7 +2232,7 @@ extern "C" __global__ void silu_mul_f16_packed256(const float* __restrict__ m1,
   extern "C" __global__ void __launch_bounds__(256, 1) ggml_gemm_pre64_direct_##NAME( \
       const _Float16* __restrict__ xh, const uint8_t* __restrict__ w, \
       float* __restrict__ y, int T, int rows, int K, int nsk) { \
-    ggml_hip::ggml_gemm_pre64_direct_impl<QT>(xh, w, y, rows, K); \
+    ggml_hip::ggml_gemm_pre64_plain<QT>(xh, w, y, rows, K); \
   } \
   extern "C" __global__ void __launch_bounds__(256, 1) ggml_gemm_pre64_direct_silu_##NAME( \
       const _Float16* __restrict__ xh, const uint8_t* __restrict__ w, \

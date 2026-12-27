@@ -293,20 +293,21 @@ extern "C" __global__ void draft_sum_silu(const float* __restrict__ gate, const 
   y[i] = (_Float16)((g / (1.0f + expf(-g))) * u);
 }
 
-// Keep draft_att2's eight chunks and online softmax order. Issue four K/V
-// pairs together, advancing a wrapped ring index instead of dividing per key.
+// One block handles adjacent query heads at the same timestep. Both use the
+// same four-key loads, but keep draft_att2's eight ordered chunks per head.
 extern "C" __global__ void draft_att_half(const float* __restrict__ q,
                                           const _Float16* __restrict__ K,
                                           const _Float16* __restrict__ V,
                                           _Float16* __restrict__ out, const int* __restrict__ pos0p) {
-  int pos = *pos0p, h = blockIdx.x & 31, t = blockIdx.x >> 5;
+  int pos = *pos0p, h = (blockIdx.x & 15)*2, t = blockIdx.x >> 4;
   int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   int lo = max(0, pos+t-2047), hi = pos+16, chunk = (hi-lo+7) >> 3;
   int j0 = lo + warp*chunk, len = min(chunk, hi-j0);
-  const float* qp = q + blockIdx.x*128 + lane*4;
-  float qv[4] = {qp[0], qp[1], qp[2], qp[3]};
+  const float* qp = q + blockIdx.x*256 + lane*4;
+  float qv[2][4] = {{qp[0], qp[1], qp[2], qp[3]},
+                    {qp[128], qp[129], qp[130], qp[131]}};
   int koff = (h >> 2)*128 + lane*4;
-  float m = -INFINITY, z = 0.f, y[4] = {};
+  float m[2] = {-INFINITY, -INFINITY}, z[2] = {}, y[2][4] = {};
   using half4v = _Float16 __attribute__((ext_vector_type(4)));
   int slot = j0 % 2064;
   for (int j = 0; j < len; j += 4) {
@@ -322,34 +323,39 @@ extern "C" __global__ void draft_att_half(const float* __restrict__ q,
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
       if (j+i >= len) break;
-      float s = qv[0]*float(kp[i][0]) + qv[1]*float(kp[i][1]) +
-                qv[2]*float(kp[i][2]) + qv[3]*float(kp[i][3]);
-      s = wave32_sum_xor(s) * ATTN_SCALE;
-      float nm = fmaxf(m, s), a = exp2f((m-nm)*LOG2E), b = exp2f((s-nm)*LOG2E);
-      z = z*a+b;
-      m = nm;
       #pragma unroll
-      for (int d = 0; d < 4; ++d) y[d] = y[d]*a + b*float(vp[i][d]);
+      for (int r = 0; r < 2; ++r) {
+        float s = qv[r][0]*float(kp[i][0]) + qv[r][1]*float(kp[i][1]) +
+                  qv[r][2]*float(kp[i][2]) + qv[r][3]*float(kp[i][3]);
+        s = wave32_sum_xor(s) * ATTN_SCALE;
+        float nm = fmaxf(m[r], s), a = exp2f((m[r]-nm)*LOG2E), b = exp2f((s-nm)*LOG2E);
+        z[r] = z[r]*a+b;
+        m[r] = nm;
+        // Match the single-head ISA: round b*V before fusing y*a + (b*V).
+        #pragma unroll
+        for (int d = 0; d < 4; ++d) y[r][d] = fmaf(y[r][d], a, b*float(vp[i][d]));
+      }
     }
     slot += 4;
     if (slot >= 2064) slot -= 2064;
   }
-  __shared__ float sm[8], sz[8], sy[8][128];
-  if (!lane) { sm[warp] = m; sz[warp] = z; }
+  __shared__ float sm[2][8], sz[2][8], sy[2][8][128];
   #pragma unroll
-  for (int i = 0; i < 4; ++i) sy[warp][lane*4+i] = y[i];
-  __syncthreads();
-  if (threadIdx.x < 128) {
-    int d = threadIdx.x;
-    float mm = -INFINITY, zz = 0.f, yy = 0.f;
+  for (int r = 0; r < 2; ++r) {
+    if (!lane) { sm[r][warp] = m[r]; sz[r][warp] = z[r]; }
     #pragma unroll
-    for (int i = 0; i < 8; ++i) mm = fmaxf(mm, sm[i]);
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      float w = exp2f((sm[i]-mm)*LOG2E);
-      zz += sz[i]*w;
-      yy += sy[i][d]*w;
-    }
-    out[blockIdx.x*128 + d] = (_Float16)(zz > 0.f ? yy/zz : 0.f);
+    for (int i = 0; i < 4; ++i) sy[r][warp][lane*4+i] = y[r][i];
   }
+  __syncthreads();
+  int r = threadIdx.x >> 7, d = threadIdx.x & 127;
+  float mm = -INFINITY, zz = 0.f, yy = 0.f;
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) mm = fmaxf(mm, sm[r][i]);
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    float w = exp2f((sm[r][i]-mm)*LOG2E);
+    zz += sz[r][i]*w;
+    yy += sy[r][i][d]*w;
+  }
+  out[blockIdx.x*256 + threadIdx.x] = (_Float16)(zz > 0.f ? yy/zz : 0.f);
 }

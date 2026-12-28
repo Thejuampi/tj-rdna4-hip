@@ -12,6 +12,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -32,8 +33,8 @@ struct Trace {
     file.open(path, std::ios::binary | (save ? std::ios::out : std::ios::in));
   }
 
-  void step(int pos, int token, const std::vector<float>& scores) {
-    if (token < 0 || token >= VOCAB ||
+  void step(int pos, int token, std::span<const float> scores) {
+    if (scores.size() != VOCAB || token < 0 || token >= VOCAB ||
         !std::all_of(scores.begin(), scores.end(), [](float x) { return std::isfinite(x); }))
       throw std::runtime_error("Invalid result at position " + std::to_string(pos));
     ++steps;
@@ -88,20 +89,58 @@ void run(Engine& engine, const Tokenizer& tokenizer, Trace& trace,
   }
   std::printf("[TRACE] prompt=%d generated=%d last=%d stop=%d\n", n, count, token, is_stop_token(token));
 }
+
+// Short prompt tails share the split attention kernels with decode. Cross
+// both window boundaries with verify16 and compare each of its output rows.
+void trace_attention(Engine& engine, Trace& trace) {
+  constexpr int tail = 15 * 16 / 2;  // One chunk of each width from 1 through 15.
+  std::vector<int> ids(WINP + 32);
+  for (int i = 0; i < int(ids.size()); ++i) ids[i] = 256 + (7919 * i) % 100000;
+  std::vector<float> scores(VOCAB), batch(16 * VOCAB);
+  for (int start : {0, WIN - 8 - tail, WINP - 8 - tail}) {
+    engine.clear_prefix_ckpt();
+    engine.reset();
+    int pos = 0;
+    while (pos < start) {
+      int n = std::min(engine.config().max_t, start - pos);
+      engine.forward_tokens(ids.data() + pos, n, pos);
+      pos += n;
+    }
+    auto prompt_chunk = [&](int n) {
+      engine.forward_tokens(ids.data() + pos, n, pos);
+      pos += n;
+      engine.compute_logits_last(n, scores.data());
+      trace.step(pos - 1, engine.argmax_last(n), scores);
+    };
+    for (int n = 1; n <= 15; ++n) prompt_chunk(n);
+    int picks[16];
+    engine.verify16(ids.data() + pos, pos, picks, batch.data());
+    for (int i = 0; i < 16; ++i)
+      trace.step(pos + i, picks[i], {batch.data() + i * VOCAB, VOCAB});
+    std::printf("[ATTENTION] tails=1..15 verify=%d..%d tail=16\n", pos, pos + 15);
+    pos += 16;
+    prompt_chunk(16);
+  }
+}
 }  // namespace
 
 int main(int argc, char** argv) {
   try {
-    if ((argc != 5 && argc != 6) || (argc == 6 && std::strcmp(argv[5], "--no-graphs")) ||
-        (std::strcmp(argv[3], "--record") && std::strcmp(argv[3], "--compare"))) {
-      std::fprintf(stderr, "Usage: check_decode MODEL.gguf KERNELS.hsaco --record|--compare TRACE [--no-graphs]\n");
+    bool attention = false, graphs = true;
+    for (int i = 5; i < argc; ++i) {
+      if (!std::strcmp(argv[i], "--attention")) attention = true;
+      else if (!std::strcmp(argv[i], "--no-graphs")) graphs = false;
+      else throw std::runtime_error("Unrecognized option: " + std::string(argv[i]));
+    }
+    if (argc < 5 || (std::strcmp(argv[3], "--record") && std::strcmp(argv[3], "--compare"))) {
+      std::fprintf(stderr, "Usage: check_decode MODEL.gguf KERNELS.hsaco --record|--compare TRACE [--no-graphs] [--attention]\n");
       return 2;
     }
     EngineConfig config;
     config.model_dir = argv[1];
     config.hsaco_path = argv[2];
     config.use_spec = false;
-    config.use_graphs = argc == 5;
+    config.use_graphs = graphs;
     Tokenizer tokenizer;
     std::string error;
     auto path = std::filesystem::path(config.model_dir).parent_path() / "tokenizer.json";
@@ -109,16 +148,20 @@ int main(int argc, char** argv) {
     Engine engine;
     if (!engine.init(config, &error)) throw std::runtime_error(error);
     Trace trace(!std::strcmp(argv[3], "--record"), argv[4]);
-    run(engine, tokenizer, trace,
-        "Write a scene in literary prose about a lighthouse keeper restoring a map after a storm. "
-        "Keep the details concrete, vary sentence length, avoid headings and lists, and write at least 600 words.", 256);
-    run(engine, tokenizer, trace, "What is 17 times 12 minus 49? Return just the integer.", 64);
-    run(engine, tokenizer, trace, "Implement a stable merge sort in Python. Include one test.", 128);
-    run(engine, tokenizer, trace, "Describe a city at night.", 32, 257);
-    // Cross the sliding window, the physical ring and the first full KV growth.
-    run(engine, tokenizer, trace, "Write three paragraphs about a steam engine.", 40, WIN - 1);
-    run(engine, tokenizer, trace, "Explain the water cycle in detail.", 40, WINP - 1);
-    run(engine, tokenizer, trace, "Explain how to build a mechanical clock.", 40, 16369);
+    if (attention) {
+      trace_attention(engine, trace);
+    } else {
+      run(engine, tokenizer, trace,
+          "Write a scene in literary prose about a lighthouse keeper restoring a map after a storm. "
+          "Keep the details concrete, vary sentence length, avoid headings and lists, and write at least 600 words.", 256);
+      run(engine, tokenizer, trace, "What is 17 times 12 minus 49? Return just the integer.", 64);
+      run(engine, tokenizer, trace, "Implement a stable merge sort in Python. Include one test.", 128);
+      run(engine, tokenizer, trace, "Describe a city at night.", 32, 257);
+      // Cross the sliding window, the physical ring and the first full KV growth.
+      run(engine, tokenizer, trace, "Write three paragraphs about a steam engine.", 40, WIN - 1);
+      run(engine, tokenizer, trace, "Explain the water cycle in detail.", 40, WINP - 1);
+      run(engine, tokenizer, trace, "Explain how to build a mechanical clock.", 40, 16369);
+    }
     if (!trace.record && trace.file.peek() != std::char_traits<char>::eof())
       throw std::runtime_error("Trailing records in reference trace");
     trace.file.close();

@@ -1409,7 +1409,7 @@ attention_vt_sk(const float* __restrict__ Q,
       bool full_tile = (kb0 >= clo) && (kb0 + 31 <= chi);
       int off0 = full_tile ? c : (min(max(kb0 + c, clo), chi) - kb0);
       int off1 = full_tile ? (16 + c) : (min(max(kb0 + 16 + c, clo), chi) - kb0);
-      // Bound live fragments to pairs without adding thread synchronization.
+      // Schedule K and V loads across all eight WMMA steps.
       #pragma unroll
       for (int u = 0; u < 8; u++) {
         int kp = u * 16 + h * 8;
@@ -1420,7 +1420,6 @@ attention_vt_sk(const float* __restrict__ Q,
         half8 Kf1 = *(const half8*)(K_tile + off1 * KV_DIM + kp);
         accS0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(Qf, Kf0, accS0);
         accS1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(Qf, Kf1, accS1);
-        if (u & 1) __builtin_amdgcn_sched_barrier(0);
       }
       bool v0 = full_tile || (kb0 + c >= clo && kb0 + c <= chi);
       bool v1 = full_tile || (kb0 + 16 + c >= clo && kb0 + 16 + c <= chi);
@@ -1457,7 +1456,6 @@ attention_vt_sk(const float* __restrict__ Q,
         half8 V1 = *(const half8*)(Vt_row + 16);
         accO[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(Pf0, V0, accO[dt]);
         accO[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(Pf1, V1, accO[dt]);
-        if (dt & 1) __builtin_amdgcn_sched_barrier(0);
       }
       __syncwarp();
     }
@@ -1969,6 +1967,18 @@ __device__ __forceinline__ void full_attention_q8(
     if ((!Cooperative && kb == first) || !off) page = ptable[kb >> PAGE_SHIFT];
     int64_t key = ((int64_t)page * PAGE_TOKENS + off) * KVH;
     int64_t group = (int64_t)page * KVH + kv;
+    const int8_t* Vlane = Vtp + (group * HD + c) * PAGE_TOKENS + off + 8*h;
+    lc::word2 packed_v[8][2];
+    if constexpr (Split) {
+      // Start the V reads before computing scores. Keep bytes packed until PV.
+      #pragma unroll
+      for (int d = 0; d < 8; ++d) {
+        const int8_t* row_v = Vlane + 16*d * PAGE_TOKENS;
+        packed_v[d][0] = *reinterpret_cast<const lc::word2*>(row_v);
+        packed_v[d][1] = *reinterpret_cast<const lc::word2*>(row_v + 16);
+      }
+      __builtin_amdgcn_sched_barrier(0);
+    }
     const int8_t* Ktile = Kb + (key + kv) * HD + c * KV_DIM + 8*h;
     float8 S0 = {}, S1 = {};
     #pragma unroll
@@ -1977,9 +1987,11 @@ __device__ __forceinline__ void full_attention_q8(
       half8 K1 = load_q8x8(Ktile + 16*KV_DIM + 16*u);
       S0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(K0, Qf[u], S0);
       S1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(K1, Qf[u], S1);
-      // Keep at most four K pairs live across the int8 conversions.
-      if (u == 3) asm volatile("" : : "v"(S0), "v"(S1) : "memory");
-      if (u & 1) __builtin_amdgcn_sched_barrier(0);
+      // Limit live fragments in prefill. One-token splits have fewer active waves.
+      if constexpr (!Split) {
+        if (u == 3) asm volatile("" : : "v"(S0), "v"(S1) : "memory");
+        if (u & 1) __builtin_amdgcn_sched_barrier(0);
+      }
     }
 
     // With K * Q^T each accumulator element owns a different key.
@@ -2026,15 +2038,14 @@ __device__ __forceinline__ void full_attention_q8(
         if (k + 16 < lo || k + 16 > hi) vs1[i] = 0;
       }
     }
-    const int8_t* Vlane = Vtp + (group * HD + c) * PAGE_TOKENS + off + 8*h;
     #pragma unroll
     for (int d = 0; d < 8; ++d) {
       const int8_t* Vrow = Vlane + 16*d * PAGE_TOKENS;
-      half8 V0 = load_q8x8(Vrow) * vs0;
-      half8 V1 = load_q8x8(Vrow + 16) * vs1;
+      half8 V0 = (Split ? lc::unpack8(packed_v[d][0]) : load_q8x8(Vrow)) * vs0;
+      half8 V1 = (Split ? lc::unpack8(packed_v[d][1]) : load_q8x8(Vrow + 16)) * vs1;
       O[d] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(V0, P0, O[d]);
       O[d] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(V1, P1, O[d]);
-      if (d & 1) __builtin_amdgcn_sched_barrier(0);
+      if (!Split && (d & 1)) __builtin_amdgcn_sched_barrier(0);
     }
   }
 
@@ -2057,16 +2068,17 @@ attention_vt_sk_q8(const float* Q, const int8_t* Kb, const int8_t* Vtp,
                    const _Float16* Ks, const _Float16* Vs, const int* ptable,
                    float* pacc, float* pm, float* pl, const int* pos0p, int T, int S) {
   int wave = blockIdx.x * 8 + __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
-  int split = wave % S, tk = wave / S, tok = tk >> 1;
+  // Adjacent waves read both KV heads of the same key rows.
+  const int split = (wave >> 1) % S, tok = (wave >> 1) / S, kv = wave & 1;
   if (tok >= T) return;
   int p = *pos0p + tok, chunk = (p + S) / S;
   int lo = split * chunk, hi = min(p, lo + chunk - 1);
   if (lo > hi) {
-    store_empty_attn_split(pm, pl, split, T, tok, tk & 1);
+    store_empty_attn_split(pm, pl, split, T, tok, kv);
     return;
   }
   full_attention_q8<true>(Q, Kb, Vtp, Ks, Vs, ptable, pacc, pm, pl,
-                          tok, tk & 1, lo, hi, split, T);
+                          tok, kv, lo, hi, split, T);
 }
 
 extern "C" __global__ void __launch_bounds__(256, 2)

@@ -590,8 +590,12 @@ using vu2 = uint32_t __attribute__((ext_vector_type(2)));
 template <typename V, int Base>
 struct Plane {
   static_assert(Base % sizeof(V) == 0 && alignof(V) == sizeof(V));
+  // Decode streams each weight once. Keep the activation vector hot in cache.
+  template <bool Stream = false>
   __device__ static __forceinline__ V load(const uint16_t* group, int i) {
-    return reinterpret_cast<const V*>(group + Base / 2)[i];
+    const V* p = reinterpret_cast<const V*>(group + Base / 2) + i;
+    if constexpr (Stream) return __builtin_nontemporal_load(p);
+    else return *p;
   }
   __device__ static __forceinline__ void store(uint16_t* group, int i, V v) {
     reinterpret_cast<V*>(group + Base / 2)[i] = v;
@@ -714,9 +718,14 @@ __device__ __forceinline__ void repack_lane_r16(const uint8_t* __restrict__ src,
 }
 
 // Word-transposed formats retain W_r16[rb][sb][word_i][c = 0..15].
+template <bool Stream = false>
 __device__ __forceinline__ uint16_t rd_u16_r16(const uint16_t* __restrict__ sb_u16, int byte_off, int c) {
   int w = byte_off >> 1;
-  if ((byte_off & 1) == 0) return sb_u16[w * 16 + c];
+  if ((byte_off & 1) == 0) {
+    const uint16_t* p = sb_u16 + w * 16 + c;
+    if constexpr (Stream) return __builtin_nontemporal_load(p);
+    else return *p;
+  }
   uint16_t lo = sb_u16[w * 16 + c];
   uint16_t hi = sb_u16[(w + 1) * 16 + c];
   return (uint16_t)((lo >> 8) | (hi << 8));
@@ -943,50 +952,50 @@ struct LaneBlock {
   uint16_t bd;
 };
 
-template <int QT>
+template <int QT, bool Stream = false>
 __device__ __forceinline__ LaneBlock load_lane_r16(const uint16_t* g, int h, int c, int z) {
   LaneBlock b = {};
   int lane = 16 * h + c, C = 16 * z + c, Z = 32 * z + lane;
   if constexpr (QT == 11 || QT == 10) {
-    b.q0 = Codes::load(g, lane);
-    b.q1 = Codes::load(g, 32 + lane);
+    b.q0 = Codes::load<Stream>(g, lane);
+    b.q1 = Codes::load<Stream>(g, 32 + lane);
     if constexpr (QT == 11) {
-      b.mask = Q3Mask::load(g, lane);
-      b.pairs = Q3Low::load(g, c);
-      b.high = Q3High::load(g, c);
-      b.bd = Q3D::load(g, c);
+      b.mask = Q3Mask::load<Stream>(g, lane);
+      b.pairs = Q3Low::load<Stream>(g, c);
+      b.high = Q3High::load<Stream>(g, c);
+      b.bd = Q3D::load<Stream>(g, c);
     } else {
-      b.pairs = Q2Scales::load(g, C);
-      b.scales = Q2D::load(g, c);
+      b.pairs = Q2Scales::load<Stream>(g, C);
+      b.scales = Q2D::load<Stream>(g, c);
     }
   } else if constexpr (QT == 8) {
-    b.pairs = Q8Scales::load(g, C);
+    b.pairs = Q8Scales::load<Stream>(g, C);
   } else if constexpr (QT == 21 || QT == 18 || QT == 22) {
-    b.indices = Codes::load(g, Z);
+    b.indices = Codes::load<Stream>(g, Z);
     if constexpr (QT == 21) {
-      b.pairs = I3Signs::load(g, Z);
-      b.high = I3High::load(g, C);
-      b.scales = I3Scales::load(g, c);
-      b.bd = I3D::load(g, c);
+      b.pairs = I3Signs::load<Stream>(g, Z);
+      b.high = I3High::load<Stream>(g, C);
+      b.scales = I3Scales::load<Stream>(g, c);
+      b.bd = I3D::load<Stream>(g, c);
     } else if constexpr (QT == 18) {
-      b.aux = I3Aux::load(g, C);
-      b.bd = I3XxsD::load(g, c);
+      b.aux = I3Aux::load<Stream>(g, C);
+      b.bd = I3XxsD::load<Stream>(g, c);
     } else {
-      b.pairs = I2Aux::load(g, C);
-      b.bd = I2D::load(g, c);
+      b.pairs = I2Aux::load<Stream>(g, C);
+      b.bd = I2D::load<Stream>(g, c);
     }
   }
   return b;
 }
 
-template <int QT, bool Packed, typename Fn>
+template <int QT, bool Packed, bool Stream = false, typename Fn>
 __device__ __forceinline__ void lane_ib_r16(const uint16_t* g, const LaneBlock& b, int j,
                                             int z, int h, int c, const uint32_t* grid,
                                             Fn&& fn, bool valid) {
   int ib = 2 * j + z;
   uint16_t pair = (uint16_t)(b.pairs[j >> 1] >> (16 * (j & 1)));
   vu4 q;
-  if constexpr (QT == 8) q = Codes::load(g, 64 * j + 32 * z + 16 * h + c);
+  if constexpr (QT == 8) q = Codes::load<Stream>(g, 64 * j + 32 * z + 16 * h + c);
   if constexpr (QT == 11 || QT == 10) q = j < 2 ? b.q0 : b.q1;
   #pragma unroll
   for (int sub = 0; sub < 2; ++sub) {
@@ -1098,22 +1107,26 @@ __device__ __forceinline__ void lane_ib_r16(const uint16_t* g, const LaneBlock& 
 
 // Lane-major readers here always consume the full superblock. Interleave
 // the two stripes so the FP32 dot and the WMMA chain visit u=0..15 in order.
-template <int QT, bool Packed = false, bool ScaleFirst = false, typename Fn>
+template <int QT, bool Packed = false, bool ScaleFirst = false, bool Gemv = false, typename Fn>
 __device__ __forceinline__ void for_each_u_r16(const uint16_t* __restrict__ sb_u16,
                                                int u_begin, int u_end, int h, int c,
                                                const uint32_t* __restrict__ grid_lds,
                                                Fn&& fn, bool valid = true) {
   if constexpr (lane_r16<QT>) {
-    // Let the two Decode1 IQ gathers overlap. Keep the single-ib register
-    // lifetime for all other formats and WMMA. Neither hint synchronizes waves.
-    LaneBlock even = load_lane_r16<QT>(sb_u16, h, c, 0);
-    LaneBlock odd  = load_lane_r16<QT>(sb_u16, h, c, 1);
+    // The scheduler may overlap more independent loads in GEMV. Keep
+    // the original order of all 16 fragments and their FP32 dot products.
+    // IQ3_XXS and IQ2_S benefit from the default cache policy on the long
+    // FFN rows. Stream the other formats to keep more activations resident.
+    constexpr bool stream = Gemv && QT != 18 && QT != 22;
+    constexpr bool wide = Gemv && (QT == 10 || QT == 11 || QT == 21);
+    LaneBlock even = load_lane_r16<QT, stream>(sb_u16, h, c, 0);
+    LaneBlock odd  = load_lane_r16<QT, stream>(sb_u16, h, c, 1);
     #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      lane_ib_r16<QT, Packed>(sb_u16, even, j, 0, h, c, grid_lds, fn, valid);
-      if constexpr (Packed || !GemvGridLds<QT>::expand) __builtin_amdgcn_sched_barrier(0);
-      lane_ib_r16<QT, Packed>(sb_u16, odd,  j, 1, h, c, grid_lds, fn, valid);
-      __builtin_amdgcn_sched_barrier(0);
+      lane_ib_r16<QT, Packed, stream>(sb_u16, even, j, 0, h, c, grid_lds, fn, valid);
+      if constexpr (!Gemv && (Packed || !GemvGridLds<QT>::expand)) __builtin_amdgcn_sched_barrier(0);
+      lane_ib_r16<QT, Packed, stream>(sb_u16, odd,  j, 1, h, c, grid_lds, fn, valid);
+      if (!wide || (j & 1)) __builtin_amdgcn_sched_barrier(0);
     }
   } else if constexpr (QT == 42 && Packed) {
     // Two fragments per K32 producer, four per 18-byte block.
@@ -1137,13 +1150,14 @@ __device__ __forceinline__ void for_each_u_r16(const uint16_t* __restrict__ sb_u
       }
     }
   } else if constexpr (QT == 42) { // Q2_0: 4 blocks x 18 B
-    #pragma unroll 1
+    // GEMV consumes the entire block. The other callers can use a subrange.
+    #pragma clang loop unroll_count(Gemv ? 16 : 1)
     for (int u = u_begin; u < u_end; u++) {
       int ib = u >> 2;
       int boff = ib * 18;
       int off = ((u & 3) << 4) + (h << 3);
       float d = rd_f16_r16(sb_u16, boff, c);
-      uint16_t b01 = rd_u16_r16(sb_u16, boff + 2 + (off >> 2), c);
+      uint16_t b01 = rd_u16_r16<Gemv>(sb_u16, boff + 2 + (off >> 2), c);
       float w[8];
       #pragma unroll
       for (int j = 0; j < 8; j++) {
@@ -1154,7 +1168,7 @@ __device__ __forceinline__ void for_each_u_r16(const uint16_t* __restrict__ sb_u
   } else if constexpr (QT == 12) { // Q4_K: 144 B
     float dall = rd_f16_r16(sb_u16, 0, c);
     float dmin = rd_f16_r16(sb_u16, 2, c);
-    #pragma unroll 1
+    #pragma clang loop unroll_count(Gemv ? 8 : 1)
     for (int ib = u_begin >> 1; ib < (u_end >> 1); ib++) {
       int il = ib >> 1;
       int hi32 = ib & 1;
@@ -1176,14 +1190,14 @@ __device__ __forceinline__ void for_each_u_r16(const uint16_t* __restrict__ sb_u
         if (hi32 == 0) {
           #pragma unroll
           for (int j = 0; j < 4; j++) {
-            uint16_t qp = rd_u16_r16(sb_u16, qbase + 2 * j, c);
+            uint16_t qp = rd_u16_r16<Gemv>(sb_u16, qbase + 2 * j, c);
             w[2 * j + 0] = dl * (float)(qp & 0xFu) - ml;
             w[2 * j + 1] = dl * (float)((qp >> 8) & 0xFu) - ml;
           }
         } else {
           #pragma unroll
           for (int j = 0; j < 4; j++) {
-            uint16_t qp = rd_u16_r16(sb_u16, qbase + 2 * j, c);
+            uint16_t qp = rd_u16_r16<Gemv>(sb_u16, qbase + 2 * j, c);
             w[2 * j + 0] = dl * (float)((qp >> 4) & 0xFu) - ml;
             w[2 * j + 1] = dl * (float)(qp >> 12) - ml;
           }
@@ -1256,13 +1270,13 @@ __device__ __forceinline__ void for_each_u_r16(const uint16_t* __restrict__ sb_u
   } else if constexpr (QT == 16) { // IQ2_XXS: 66 B (2 KB LDS grid)
     const uint64_t* gl = reinterpret_cast<const uint64_t*>(grid_lds);
     auto bd = iq_bd_r16<Packed>(sb_u16, c);
-    #pragma unroll 2
+    #pragma clang loop unroll_count(Gemv ? 8 : 2)
     for (int ib = u_begin >> 1; ib < (u_end >> 1); ib++) {
       int q2b = 2 + 8 * ib;
-      uint16_t qw0 = rd_u16_r16(sb_u16, q2b + 0, c);
-      uint16_t qw1 = rd_u16_r16(sb_u16, q2b + 2, c);
-      uint32_t aux32 = (uint32_t)rd_u16_r16(sb_u16, q2b + 4, c) |
-                       ((uint32_t)rd_u16_r16(sb_u16, q2b + 6, c) << 16);
+      uint16_t qw0 = rd_u16_r16<Gemv>(sb_u16, q2b + 0, c);
+      uint16_t qw1 = rd_u16_r16<Gemv>(sb_u16, q2b + 2, c);
+      uint32_t aux32 = (uint32_t)rd_u16_r16<Gemv>(sb_u16, q2b + 4, c) |
+                       ((uint32_t)rd_u16_r16<Gemv>(sb_u16, q2b + 6, c) << 16);
       auto d = iq_scale_r16<QT>(bd, aux32 >> 28);
       #pragma unroll
       for (int sub = 0; sub < 2; sub++) {
@@ -1289,11 +1303,11 @@ __device__ __forceinline__ void for_each_u_r16(const uint16_t* __restrict__ sb_u
   } else if constexpr (QT == 17) { // IQ2_XS: 74 B (4 KB LDS grid)
     const uint64_t* gl = reinterpret_cast<const uint64_t*>(grid_lds);
     auto bd = iq_bd_r16<Packed>(sb_u16, c);
-    #pragma unroll 2
+    #pragma clang loop unroll_count(Gemv ? 8 : 2)
     for (int ib = u_begin >> 1; ib < (u_end >> 1); ib++) {
       uint8_t scb = rd_u8_r16(sb_u16, 66 + ib, c);
-      uint16_t q2_0 = rd_u16_r16(sb_u16, 2 + 8 * ib + 2 * h, c);
-      uint16_t q2_1 = rd_u16_r16(sb_u16, 2 + 8 * ib + 2 * (2 + h), c);
+      uint16_t q2_0 = rd_u16_r16<Gemv>(sb_u16, 2 + 8 * ib + 2 * h, c);
+      uint16_t q2_1 = rd_u16_r16<Gemv>(sb_u16, 2 + 8 * ib + 2 * (2 + h), c);
       #pragma unroll
       for (int sub = 0; sub < 2; sub++) {
         uint16_t q2 = sub ? q2_1 : q2_0;
@@ -1317,11 +1331,11 @@ __device__ __forceinline__ void for_each_u_r16(const uint16_t* __restrict__ sb_u
     }
   } else if constexpr (QT == 19) { // IQ1_S: 50 B (8 KB LDS grid!)
     auto bd = iq_bd_r16<Packed>(sb_u16, c);
-    #pragma unroll 2
+    #pragma clang loop unroll_count(Gemv ? 8 : 2)
     for (int ib = u_begin >> 1; ib < (u_end >> 1); ib++) {
-      uint16_t qhb = rd_u16_r16(sb_u16, 34 + 2 * ib, c);
-      uint16_t qw0 = rd_u16_r16(sb_u16, 2 + 4 * ib + 0, c);
-      uint16_t qw1 = rd_u16_r16(sb_u16, 2 + 4 * ib + 2, c);
+      uint16_t qhb = rd_u16_r16<Gemv>(sb_u16, 34 + 2 * ib, c);
+      uint16_t qw0 = rd_u16_r16<Gemv>(sb_u16, 2 + 4 * ib + 0, c);
+      uint16_t qw1 = rd_u16_r16<Gemv>(sb_u16, 2 + 4 * ib + 2, c);
       #pragma unroll
       for (int sub = 0; sub < 2; sub++) {
         int il = (sub << 1) | h;
@@ -1346,15 +1360,15 @@ __device__ __forceinline__ void for_each_u_r16(const uint16_t* __restrict__ sb_u
       }
     }
   } else if constexpr (QT == 29) { // IQ1_M: 56 B (8 KB LDS grid!)
-    uint16_t sc0 = rd_u16_r16(sb_u16, 48, c), sc1 = rd_u16_r16(sb_u16, 50, c);
-    uint16_t sc2 = rd_u16_r16(sb_u16, 52, c), sc3 = rd_u16_r16(sb_u16, 54, c);
+    uint16_t sc0 = rd_u16_r16<Gemv>(sb_u16, 48, c), sc1 = rd_u16_r16<Gemv>(sb_u16, 50, c);
+    uint16_t sc2 = rd_u16_r16<Gemv>(sb_u16, 52, c), sc3 = rd_u16_r16<Gemv>(sb_u16, 54, c);
     uint16_t u16 = (sc0 >> 12) | ((sc1 >> 8) & 0x00f0u) | ((sc2 >> 4) & 0x0f00u) | (sc3 & 0xf000u);
     _Float16 bd = __builtin_bit_cast(_Float16, u16);
-    #pragma unroll 2
+    #pragma clang loop unroll_count(Gemv ? 8 : 2)
     for (int ib = u_begin >> 1; ib < (u_end >> 1); ib++) {
-      uint16_t qh_pair = rd_u16_r16(sb_u16, 32 + 2 * ib, c);
-      uint16_t qw0 = rd_u16_r16(sb_u16, 4 * ib + 0, c);
-      uint16_t qw1 = rd_u16_r16(sb_u16, 4 * ib + 2, c);
+      uint16_t qh_pair = rd_u16_r16<Gemv>(sb_u16, 32 + 2 * ib, c);
+      uint16_t qw0 = rd_u16_r16<Gemv>(sb_u16, 4 * ib + 0, c);
+      uint16_t qw1 = rd_u16_r16<Gemv>(sb_u16, 4 * ib + 2, c);
       uint16_t scw = (ib < 2) ? sc0 : (ib < 4) ? sc1 : (ib < 6) ? sc2 : sc3;
       #pragma unroll
       for (int sub = 0; sub < 2; sub++) {
@@ -1384,19 +1398,19 @@ __device__ __forceinline__ void for_each_u_r16(const uint16_t* __restrict__ sb_u
   } else if constexpr (QT == 23) { // IQ4_XS: 136 B (64B LDS f32 LUT!)
     const float* lut = reinterpret_cast<const float*>(grid_lds);
     float bd = rd_f16_r16(sb_u16, 0, c);
-    uint16_t sh = rd_u16_r16(sb_u16, 2, c);
-    uint16_t sl01 = rd_u16_r16(sb_u16, 4, c);
-    uint16_t sl23 = rd_u16_r16(sb_u16, 6, c);
-    #pragma unroll 1
+    uint16_t sh = rd_u16_r16<Gemv>(sb_u16, 2, c);
+    uint16_t sl01 = rd_u16_r16<Gemv>(sb_u16, 4, c);
+    uint16_t sl23 = rd_u16_r16<Gemv>(sb_u16, 6, c);
+    #pragma clang loop unroll_count(Gemv ? 8 : 1)
     for (int ib = u_begin >> 1; ib < (u_end >> 1); ib++) {
       uint16_t slw = (ib < 4) ? sl01 : sl23;
       int ls = (int)(((slw >> (4 * (ib & 3))) & 0xFu) | (((sh >> (2 * ib)) & 3u) << 4));
       float d = bd * (float)(ls - 32);
       int qbase = 8 + 16 * ib + (h << 3);
-      uint16_t qp0 = rd_u16_r16(sb_u16, qbase + 0, c);
-      uint16_t qp1 = rd_u16_r16(sb_u16, qbase + 2, c);
-      uint16_t qp2 = rd_u16_r16(sb_u16, qbase + 4, c);
-      uint16_t qp3 = rd_u16_r16(sb_u16, qbase + 6, c);
+      uint16_t qp0 = rd_u16_r16<Gemv>(sb_u16, qbase + 0, c);
+      uint16_t qp1 = rd_u16_r16<Gemv>(sb_u16, qbase + 2, c);
+      uint16_t qp2 = rd_u16_r16<Gemv>(sb_u16, qbase + 4, c);
+      uint16_t qp3 = rd_u16_r16<Gemv>(sb_u16, qbase + 6, c);
       float wlo[8] = {
         d * lut[qp0 & 0xFu], d * lut[(qp0 >> 8) & 0xFu],
         d * lut[qp1 & 0xFu], d * lut[(qp1 >> 8) & 0xFu],
@@ -1477,7 +1491,7 @@ __device__ __forceinline__ void ggml_gemv_r16_sk_impl(const float* __restrict__ 
   for (int sb = sb0; sb < sb1; sb++) {
     const uint16_t* sb_u16 = wrb + (int64_t)sb * N16 * 16;
     const float* xsb = x + (sb << 8);
-    for_each_u_r16<QT>(sb_u16, 0, 16, h, c, grid_lds, [&](int u, const float wv[8]) {
+    for_each_u_r16<QT, false, false, true>(sb_u16, 0, 16, h, c, grid_lds, [&](int u, const float wv[8]) {
       int k0 = u * 16 + h * 8;
       float4 x0 = *(const float4*)(xsb + k0);
       float4 x1 = *(const float4*)(xsb + k0 + 4);

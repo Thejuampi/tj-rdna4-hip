@@ -14,10 +14,10 @@ Model: `ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF` (`IQ3_XXS`, 9.24 GiB GPU)
 | **142K ctx (needle)** | **40.6 tok/s dec** | `1,250 tok/s` prefill (`12.50 GiB` VRAM, 0 spill; `37.0 ms` verify16) |
 | **Code / edit (DFlash-2)** | **234–381 tok/s** | `29.1 ms` verify16, lossless exact match |
 | **Tool calling (DFlash-2)** | **185–319 tok/s** | Thinking → commentary → tool call |
-| **Raw decode (no draft)** | **40.2 → 37.5 tok/s** | `24.8 ms` @ 0 → `26.7 ms` @ 142K (~90% of 640 GB/s ceiling) |
+| **Raw decode (original, no draft)** | **42.2 tok/s on prose** | 39.8 → 42.2 tok/s with `--no-spec`. At 142K, 38.25 → 39.59 tok/s. [Measurements and parity tests](tests/RAW_DECODE.md) |
 | **VRAM footprint (16K KV)** | **12.13 GiB** | Q8 paged full KV (`1.65 MiB/page`), `0.09 GiB` non-local, up to 295K ctx |
 
-Quality: **13/13 GGML quant types** pass exact parity vs `ggml-base.dll` (`~0.0002` FP16 WMMA, `0.000001` FP32 GEMV) and **5/5** end-to-end quality gates (math, coding, tool calling, 16K/80K needle retrieval).
+For raw decode, **13/13 GGML formats** matched the reference GPU on sampled inputs. All **6/6 task checks** passed, including 16K and 80K retrieval. [Full-logit comparisons](tests/RAW_DECODE.md) also cover the sliding window, ring wrap, and KV growth.
 
 ## Key Engineering
 
@@ -32,6 +32,9 @@ Quality: **13/13 GGML quant types** pass exact parity vs `ggml-base.dll` (`~0.00
 ```powershell
 # Build gfx1201 HSACO kernels + C++20 host binary
 pwsh -File build.ps1
+
+# Original Glimmer 1.5, raw decode with no draft, patch, or prompt lookup
+.\build\tj-rdna4-hip.exe --model path\to\Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf --no-spec --prompt "Write a scene at sea." --max-new 256
 
 # Serve OpenAI-compatible API on http://127.0.0.1:8095/v1
 .\build\tj-rdna4-hip.exe `

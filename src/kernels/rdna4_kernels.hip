@@ -2092,16 +2092,23 @@ r3_attn_full256_q8(const float* Q, const int8_t* Kb, const int8_t* Vtp,
                                  tok, blockIdx.x & 1, 0, pos + tok, 0, T, prefix);
 }
 
-extern "C" __global__ void attention_merge_gqa(const float* __restrict__ pacc,
-                                               const float* __restrict__ pm,
-                                               const float* __restrict__ pl,
-                                               float* __restrict__ out,
-                                               int T, int S) {
+template<bool Gated>
+__device__ __forceinline__ void merge_gqa(const float* __restrict__ pacc,
+                                          const float* __restrict__ pm,
+                                          const float* __restrict__ pl,
+                                          float* __restrict__ out, int T, int S,
+                                          const float* __restrict__ gate) {
   __shared__ float sh_w[128], sh_l[128], wave_max[4];
   __shared__ int wave_end[4];
   const int d = threadIdx.x;
   const int64_t stride = (int64_t)T * HEADS, base = blockIdx.x;
   const int64_t o_base = base * HD + d, o_stride = stride * HD;
+
+  auto store = [&](float value) {
+    // Round the attention result before multiplying, as in sigmoid_mul.
+    if constexpr (Gated) value *= 1.f / (1.f + expf(-gate[o_base]));
+    out[o_base] = value;
+  };
 
   // The 128 threads cover every split. Each wave reports its first empty
   // slot, including lanes beyond S, and the maximum of its 32 scores.
@@ -2125,7 +2132,7 @@ extern "C" __global__ void attention_merge_gqa(const float* __restrict__ pacc,
   if (active == 1 && gm > -1e29f && isfinite(gm)) {
     // The sole weight is exactly one. Keep the +0 and reciprocal rounding.
     const float den = sh_l[0];
-    out[o_base] = (0.f + pacc[o_base]) * (den > 0.f ? 1.f / den : 0.f);
+    store((0.f + pacc[o_base]) * (den > 0.f ? 1.f / den : 0.f));
     return;
   }
 
@@ -2144,7 +2151,17 @@ extern "C" __global__ void attention_merge_gqa(const float* __restrict__ pacc,
   }
   // The first omitted +0 term also converts a rounded -0 to +0.
   if (active < S) acc += 0.f;
-  out[o_base] = acc * (den > 0.f ? 1.f / den : 0.f);
+  store(acc * (den > 0.f ? 1.f / den : 0.f));
+}
+
+extern "C" __global__ void attention_merge_gqa(const float* pacc, const float* pm, const float* pl,
+                                               float* out, int T, int S) {
+  merge_gqa<false>(pacc, pm, pl, out, T, S, nullptr);
+}
+
+extern "C" __global__ void raw_merge_gate(const float* pacc, const float* pm, const float* pl,
+                                          float* out, int T, int S, const float* gate) {
+  merge_gqa<true>(pacc, pm, pl, out, T, S, gate);
 }
 
 extern "C" __global__ void draft_argmax(const float* __restrict__ scores,
@@ -2443,3 +2460,4 @@ gemm_q4_i8_r128_f16(const int8_t* __restrict__ qa,
 #include "ggml_kernels.hip"
 #include "prefill_fused.hip"
 #include "draft_fast.hip"
+#include "raw_decode.hip"

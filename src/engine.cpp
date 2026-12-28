@@ -564,7 +564,12 @@ void Engine::launch_gguf_splitk(const GgufWeight& w, float* xin, float* dst, int
   if (T == 1) {
     std::snprintf(kname, sizeof(kname), "ggml_gemv_sk_%s", suf);
     void* ag[] = {&xin, const_cast<uint8_t**>(&w.data), &dst, &rows, &K, &nsk};
-    launch_timed(bucket, kname, gx, nsk, 1, 256, ag);
+    // Change only the number of rows per workgroup. Each dot product
+    // still uses the same wave lanes and split boundaries.
+    if (!delta_ && !d_draft_feats_ && (rows == H || rows == INTER))
+      launch_timed(bucket, kname, (rows + 63) / 64, nsk, 1, 128, ag);
+    else
+      launch_timed(bucket, kname, gx, nsk, 1, 256, ag);
   } else {
     std::snprintf(kname, sizeof(kname), "ggml_gemm_v16_sk_%s", suf);
     void* ag[] = {&d_zh_, const_cast<uint8_t**>(&w.data), &dst, &T, &rows, &K, &nsk};
@@ -663,6 +668,19 @@ void Engine::run_forward_impl(int T, bool with_head) {
         return shape(L.g_q, Q_DIM) && shape(L.g_k, KV_DIM) && shape(L.g_v, KV_DIM) &&
                shape(L.g_gate, Q_DIM) && shape(L.g_mlp_gate, INTER) && shape(L.g_mlp_up, INTER);
       });
+  // The base model's one-token graph can carry the next normalized input
+  // in d_h_. Keep prefill tails, verification, and the patch path separate.
+  static_assert(gguf_splits(H, Q_DIM) == 4 && gguf_splits(H, INTER) == 4);
+  const bool raw = grouped && T == 1 && !d_draft_feats_ &&
+      std::all_of(weights_.layers.begin(), weights_.layers.end(), [](const LayerWeights& L) {
+        return L.g_o.rows == H && L.g_o.K == Q_DIM && L.g_mlp_down.rows == H && L.g_mlp_down.K == INTER;
+      });
+  auto finish_projection = [&](const GgufWeight& w, float* x, const float* post, const float* pre) {
+    // Both partial producers from this branch have finished before d_part_ is reused.
+    launch_gguf_splitk(w, x, d_part_, 1, 4, 2);
+    void* args[] = {&d_x_, &d_part_, &post, &pre, &d_h_};
+    launch_timed(0, "raw_norm_split4", 1, 1, 1, 256, args);
+  };
   // Set false for the norm-only A/B. Only the original K/V need plain FP16.
   constexpr bool pair_q8_kv = true;
   const bool paired_kv = packed_chain && pair_q8_kv;
@@ -699,7 +717,7 @@ void Engine::run_forward_impl(int T, bool with_head) {
       run_gguf_linear(w, x, y, T, T > 1, 2, packed);
       if constexpr (Patched) apply_weight_delta(li, branch, T, y, x, packed);
     };
-    if (!packed_chain) {
+    if (!packed_chain && (!raw || li == 0)) {
       void* an1[] = {&d_x_, const_cast<float**>(&L.input_ln), &d_h_, &hdim, &eps, &mode0};
       launch_timed(0, "rms_norm", T, 1, 1, 256, an1);
     }
@@ -818,12 +836,17 @@ void Engine::run_forward_impl(int T, bool with_head) {
         launch_timed(5, "attention_vt_sk", (T * 2 * S + 7) / 8, 1, 1, 256, aa);
       }
     }
-    if (T <= 16) {
+    if (raw) {
+      void* am[] = {&d_attn_acc_, &d_attn_m_, &d_attn_l_, &d_gatedbuf_, &T, &S, &d_gatebuf_};
+      launch_timed(7, "raw_merge_gate", HEADS, 1, 1, 128, am);
+    } else if (T <= 16) {
       void* am[] = {&d_attn_acc_, &d_attn_m_, &d_attn_l_, &d_attnbuf_, &T, &S};
       launch_timed(7, "attention_merge_gqa", T * HEADS, 1, 1, 128, am);
     }
 
-    if (weights_.is_gguf) {
+    if (raw) {
+      finish_projection(L.g_o, d_gatedbuf_, L.post_attn_ln, L.pre_ffn_ln);
+    } else if (weights_.is_gguf) {
       int nq = T * Q_DIM;
       if (T == 1) {
         void* asig[] = {&d_attnbuf_, &d_gatebuf_, &d_gatedbuf_, &nq};
@@ -845,7 +868,7 @@ void Engine::run_forward_impl(int T, bool with_head) {
     }
     if (packed_chain) {
       add_norm_pack(d_obuf_, L.post_attn_ln, L.pre_ffn_ln, d_zh_, nullptr);
-    } else {
+    } else if (!raw) {
       void* apa[] = {&d_x_, &d_obuf_, const_cast<float**>(&L.post_attn_ln), &hdim, &peps};
       launch_timed(0, "rms_norm_add", T, 1, 1, 256, apa);
       void* an2[] = {&d_x_, const_cast<float**>(&L.pre_ffn_ln), &d_h_, &hdim, &eps, &mode0};
@@ -861,7 +884,10 @@ void Engine::run_forward_impl(int T, bool with_head) {
       void* args[] = {&d_part_, &act};
       launch_timed(1, T == 1 ? "ggml_sum_silu_f32" : "ggml_sum_silu_f16",
                    T * INTER / 256, 1, 1, 256, args);
-      project(1, L.g_mlp_down, T == 1 ? d_act_ : nullptr, d_downbuf_);
+      if (raw && li + 1 < LAYERS)
+        finish_projection(L.g_mlp_down, d_act_, L.post_ffn_ln, weights_.layers[li + 1].input_ln);
+      else
+        project(1, L.g_mlp_down, T == 1 ? d_act_ : nullptr, d_downbuf_);
     } else if (weights_.is_gguf) {
       const auto* packed = packed_chain ? d_zh_ :
           prepare_gguf_input(d_h_, T, H, {&L.g_mlp_gate, &L.g_mlp_up});
@@ -910,7 +936,7 @@ void Engine::run_forward_impl(int T, bool with_head) {
     if (packed_chain && li + 1 < LAYERS) {
       add_norm_pack(d_downbuf_, L.post_ffn_ln, weights_.layers[li + 1].input_ln,
                     attn_packed, attn_plain);
-    } else {
+    } else if (!raw || li + 1 == LAYERS) {
       void* apf[] = {&d_x_, &d_downbuf_, const_cast<float**>(&L.post_ffn_ln), &hdim, &peps};
       launch_timed(0, "rms_norm_add", T, 1, 1, 256, apf);
     }
@@ -954,7 +980,18 @@ void Engine::run_head_t1(int T) {
     launch_timed(9, fn, (VOCAB + 7) / 8, 1, 1, 256, ag);
   }
   void* am[] = {&d_logits_batch_, &d_pick_ids_, &d_pick_vals_, &vocab};
-  launch_timed(10, "draft_argmax", 1, 1, 1, 256, am);
+  if (T == 1 && weights_.is_gguf && !delta_ && !d_draft_feats_) {
+    // The projection scratch is dead. Keep the full logits intact for callers.
+    constexpr int groups = (VOCAB + 1023) / 1024;
+    static_assert(groups <= 256);
+    int blocks = groups;
+    void* first[] = {&d_logits_batch_, &d_part_, &vocab};
+    launch_timed(10, "raw_pick_blocks", blocks, 1, 1, 256, first);
+    void* last_pick[] = {&d_part_, &d_pick_ids_, &d_pick_vals_, &blocks};
+    launch_timed(10, "raw_pick_final", 1, 1, 1, 256, last_pick);
+  } else {
+    launch_timed(10, "draft_argmax", 1, 1, 1, 256, am);
+  }
 }
 
 void Engine::run_head_t16() {

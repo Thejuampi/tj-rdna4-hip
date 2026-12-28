@@ -1433,8 +1433,15 @@ __device__ __forceinline__ half8 wmma_half8_r16(bool valid, const float w[8]) {
 }
 __device__ __forceinline__ half8 wmma_half8_r16(bool, half8 w) { return w; }
 
+// Decode shares only the IQ table. Prefill also shares Ash between waves.
+__device__ __forceinline__ __attribute__((convergent)) void pre64_lds_barrier() {
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+  __builtin_amdgcn_s_barrier();
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+}
+
 // =========================================================================
-// 1b. Coalesced Decode1 GEMV on W_r16 (128 rows/block, 16 rows/wave32)
+// 1b. Coalesced Decode1 GEMV on W_r16 (64 or 128 rows/block, 16 rows/wave32)
 //     FP32 dequant and ordered FMA, with hoisted headers and LDS IQ tables.
 // =========================================================================
 template <int QT>
@@ -1446,14 +1453,17 @@ __device__ __forceinline__ void ggml_gemv_r16_sk_impl(const float* __restrict__ 
   constexpr int N16 = sb256_bytes<QT>() >> 1;
   int tid = threadIdx.x;
   if constexpr (GemvGridLds<QT>::WORDS > 1) {
+    // The loaders expect logical thread IDs 0..255. With four waves,
+    // each thread supplies its partner's words before the LDS barrier.
     GemvGridLds<QT>::load(grid_lds, tid);
-    __syncthreads();
+    if (blockDim.x == 128) GemvGridLds<QT>::load(grid_lds, tid + 128);
+    pre64_lds_barrier();
   }
   int warp = tid >> 5;
   int lane = tid & 31;
   int c = lane & 15;
   int h = lane >> 4;
-  int rb = blockIdx.x * 8 + warp;
+  int rb = blockIdx.x * (blockDim.x >> 5) + warp;
   int row = rb * 16 + c;
   if (row >= rows) return;
 
@@ -1481,7 +1491,8 @@ __device__ __forceinline__ void ggml_gemv_r16_sk_impl(const float* __restrict__ 
       acc = fmaf(wv[7], x1.w, acc);
     });
   }
-  acc += __shfl_xor(acc, 16, 32);
+  // The same output row occupies matching lanes in the two wave32 halves.
+  acc += attn_xor16(acc);
   if (h == 0) {
     y[(int64_t)sk * rows + row] = acc;
   }
@@ -1708,13 +1719,6 @@ __device__ __forceinline__ void ggml_gemm_pre64_impl(const _Float16* __restrict_
       }
     }
   }
-}
-
-// Only the IQ table and Ash are shared between waves.
-__device__ __forceinline__ __attribute__((convergent)) void pre64_lds_barrier() {
-  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-  __builtin_amdgcn_s_barrier();
-  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 }
 
 enum class Pre64Out { Plain, SiluPack, SigPack };

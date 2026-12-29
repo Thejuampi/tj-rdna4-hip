@@ -60,6 +60,13 @@ struct MemStats {
   uint64_t host_rss_bytes = 0;
   uint64_t host_private_bytes = 0;
   bool dxgi_ok = false;
+  uint64_t ram_total_bytes = 0;
+  uint64_t ram_avail_phys_bytes = 0;
+  uint64_t ram_avail_commit_bytes = 0;
+  bool ram_ok = false;
+  uint8_t adapter_luid[8] = {};
+  uint32_t adapter_node_mask = 0;
+  bool luid_ok = false;
 };
 
 MemStats query_mem_stats();

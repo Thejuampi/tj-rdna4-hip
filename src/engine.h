@@ -2,10 +2,12 @@
 
 #include "common.h"
 #include "server.h"
+#include "suffix_draft.h"
 #include "weights.h"
 #include <array>
 #include <functional>
 #include <initializer_list>
+#include <list>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -35,15 +37,24 @@ struct EngineConfig {
   bool fp32_q4_scales = false;
   bool use_graphs = true;
   bool use_spec = true;
+  const Tokenizer* tokenizer = nullptr; // Borrowed from the owning model session.
+  bool strict_memory = false;
+  int context_cache_mib = 2304; // host memory for inactive text conversations, 0 disables
 };
 
 struct PrefixSnapshot {
   int aligned_pos = 0; // multiple of PAGE_TOKENS / max_t
   std::vector<int> prefix_ids;
+  std::vector<ImageSpan> image_spans;
   std::vector<uint16_t> slide_k;
   std::vector<uint16_t> slide_v;
   std::vector<std::vector<uint16_t>> draft_k;
   std::vector<std::vector<uint16_t>> draft_v;
+  // Only uninterrupted, page-aligned prompt prefill is replayable across chats.
+  bool replayable = false;
+  std::unique_ptr<uint8_t[]> full;
+  size_t full_bytes() const { return size_t(aligned_pos / PAGE_TOKENS) * KVPool::bytes_per_page_all(); }
+  size_t host_bytes() const;
 };
 
 class Engine {
@@ -54,12 +65,14 @@ public:
   Engine& operator=(const Engine&) = delete;
 
   bool init(const EngineConfig& cfg, std::string* err = nullptr);
+  size_t estimate_gguf_workspace(int max_t) { return workspace_layout(max_t, true, false); }
   void shutdown();
   void reset();
 
   // Forward a chunk of tokens (1 <= T <= max_t) starting at pos0.
   // Leaves final hidden states in d_x_ [T, H]. Uses HIP graphs for T==1, T==16, T==256.
   void forward_tokens(const int* ids, int T, int pos0);
+  void forward_prompt_slice(const int* ids, const std::vector<ImageSpan>& spans, int pos0, int T);
 
   // Verify T=16 tokens with lossless FP16-WMMA forward + FP16-WMMA lm_head + GPU argmax.
   // Copies top-1 argmax IDs [16] to h_picks. If h_logits_out != nullptr, also copies [16, VOCAB].
@@ -76,7 +89,7 @@ public:
   // Optional callback to hook DFlash draft feature capture (layers [1,13,25,37,49]).
   void set_draft_feats(float* d_feats_buf);
 
-  // Prefix-cached generation API (lossless greedy baseline; extended with DFlash+lookup in M4)
+  // Prefix-cached generation with request-local suffix, edit and DFlash proposals.
   struct GenStats {
     int cached = 0;
     int prompt_tokens = 0;
@@ -91,7 +104,7 @@ public:
   std::vector<int> generate_greedy(const std::vector<int>& prompt, int max_new, GenStats* stats = nullptr);
   GenResult generate(const GenRequest& req);
   void set_use_spec(bool on) { cfg_.use_spec = on; }
-  void clear_prefix_ckpt() { ckpt_ = PrefixSnapshot{}; }
+  void clear_prefix_ckpt();
   DFlashDraft* draft() const { return draft_.get(); }
   bool has_draft() const { return draft_ != nullptr; }
   void bench_draft(int pos0);
@@ -137,9 +150,12 @@ public:
   };
 
 private:
+  bool init_resources(std::string* err);
   void launch_timed(int bucket, const char* name, int gx, int gy, int gz, int bx, void** args);
-  void alloc_workspace();
+  void alloc_workspace() { workspace_layout(cfg_.max_t, weights_.is_gguf, true); }
+  size_t workspace_layout(int max_t, bool gguf, bool allocate);
   void free_workspace();
+  void submit_prefill(int slot, int pos0, int T);
   void run_forward_body(int T, bool with_head);
   template<bool Patched> void run_forward_impl(int T, bool with_head);
   struct DeviceDelta;
@@ -170,6 +186,13 @@ private:
   ModelWeights weights_;
   KVPool kv_;
   PrefixSnapshot ckpt_;
+  PrefixSnapshot replay_anchor_;  // last cold-equivalent prefix while the live chat advances
+  std::list<PrefixSnapshot> inactive_;  // MRU first, scoped to this loaded model
+  void forget_live_checkpoint();
+  size_t inactive_bytes() const;
+  void archive_prefix();
+  PrefixSnapshot take_prefix(const std::vector<int>& prompt, int longer_than, bool need_draft);
+  bool transfer_full_prefix(PrefixSnapshot& snapshot, bool restore);
   float* d_draft_feats_ = nullptr;
 
   // HIP Graph handles (re-captured cleanly if kv_.generation changes)
@@ -220,17 +243,18 @@ private:
   int h2d_slot_ = 0;
   int* h_pick_ids_ = nullptr;       // [16]
 
+  void prepare_kv(int needed_tokens, bool allow_reload);
   void check_vram_pressure(int needed_tokens);
-  void maybe_reload_draft(int prompt_tokens);
-  void index_ngrams_up_to(int len);
-  bool lookup_draft(int anchor, int out15[15], int min_match);
-  static uint64_t hash4(int a, int b, int c, int d);
+  void shed_draft();
+  void maybe_reload_draft();
+  double draft_reload_after_ms_ = 0;
 
   int pos_ = 0;
   std::vector<int> resident_ids_;
+  std::vector<ImageSpan> resident_spans_;
+  // Includes uncommitted speculative rows and conservative snapshot bounds.
+  RingWrites target_writes_, draft_writes_;
   std::unique_ptr<DFlashDraft> draft_;
-  std::unordered_map<uint64_t, int> ngram4_;
-  int ngram_indexed_ = 0;
   ProfileBuckets* prof_ = nullptr;
 };
 

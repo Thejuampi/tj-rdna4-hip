@@ -21,7 +21,7 @@ if (-not $HostOnly) {
   if ($LASTEXITCODE -ne 0 -or -not (Test-Path $hsaco)) { throw "Kernel build failed: $hipSrc" }
   Write-Host ("built {0} ({1} bytes) in {2:N1}s" -f $hsaco, (Get-Item $hsaco).Length, $t0.Elapsed.TotalSeconds)
 
-  # Keep the original module's constant displacements and all 199 kernels intact.
+  # Keep the weight-delta kernel in its own module.
   $deltaSrc = Join-Path $root "src\kernels\weight_delta.hip"
   $deltaModule = Join-Path $buildDir "weight_delta.hsaco"
   & $hipcc --genco --offload-arch=gfx1201 -O3 -std=c++20 $deltaSrc -o $deltaModule
@@ -31,6 +31,7 @@ if (-not $HostOnly) {
 
 # 2. Compile host C++20 engine with clang++.exe (pure host pass, ~3s builds!)
 if (-not $KernelsOnly) {
+  if ($env:RDNA4_HOST_CXX) { $clangxx = $env:RDNA4_HOST_CXX }
   $sources = @(
     "src\common.cpp",
     "src\safetensors.cpp",
@@ -38,10 +39,11 @@ if (-not $KernelsOnly) {
     "src\weights.cpp",
     "src\weight_delta.cpp",
     "src\engine.cpp",
+    "src\suffix_draft.cpp",
     "src\main.cpp"
   ) | ForEach-Object { Join-Path $root $_ }
 
-  $optSources = @("src\tokenizer.cpp", "src\chat_template.cpp", "src\sampler.cpp", "src\quality_gate.cpp", "src\npz_reader.cpp", "src\draft.cpp", "src\server.cpp", "src\model_registry.cpp")
+  $optSources = @("src\tokenizer.cpp", "src\chat_template.cpp", "src\sampler.cpp", "src\quality_gate.cpp", "src\npz_reader.cpp", "src\draft.cpp", "src\server.cpp", "src\model_registry.cpp", "src\memory_admission.cpp", "src\vision_session.cpp")
   $defines = @()
   if (-not $CoreOnly) {
     foreach ($rel in $optSources) {
@@ -51,6 +53,10 @@ if (-not $KernelsOnly) {
         $name = [IO.Path]::GetFileNameWithoutExtension($rel).ToUpperInvariant()
         $defines += "-DRDNA4_HAS_$name=1"
       }
+    }
+    # The strict activation transaction in engine.cpp also covers the two legacy loaders.
+    if ($defines -contains "-DRDNA4_HAS_VISION_SESSION=1") {
+      $sources = $sources | Where-Object { [IO.Path]::GetFileName($_) -notin @("weights.cpp", "draft.cpp") }
     }
   }
 
@@ -70,5 +76,11 @@ if (-not $KernelsOnly) {
   )
   & $clangxx @hArgs
   if ($LASTEXITCODE -ne 0 -or -not (Test-Path $exe)) { throw "Host build failed" }
+  $visionDir = Join-Path $root "vision\build\vision"
+  if (Test-Path -LiteralPath (Join-Path $visionDir "rdna4_vision.dll")) {
+    $visionOut = Join-Path $buildDir "vision"
+    New-Item -ItemType Directory -Force -Path $visionOut | Out-Null
+    Copy-Item -Path (Join-Path $visionDir "*") -Destination $visionOut -Recurse -Force
+  }
   Write-Host ("built {0} ({1} bytes) in {2:N1}s" -f $exe, (Get-Item $exe).Length, $t0.Elapsed.TotalSeconds)
 }

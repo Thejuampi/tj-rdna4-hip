@@ -836,10 +836,21 @@ __device__ __forceinline__ IqHalfScale iq_scale_r16(_Float16 bd, uint32_t s) {
   return {{a, a}, {bias, bias}, {bd, bd}};
 }
 
+__device__ __forceinline__ uint2 nibble_mask(uint32_t n) {
+  uint32_t bits = n | (n << 15);
+  return {(bits << 15) & 0x80008000u, (bits << 13) & 0x80008000u};
+}
+
+template<int QT, bool Table>
 __device__ __forceinline__ half8 iq_half8_r16(IqHalfScale d, uint32_t g0, uint32_t g1,
-                                              uint8_t signs) {
-  // Put sign bits j and j+1 sixteen bits apart, then align them to both FP16 signs.
+                                              uint8_t signs, const uint32_t* grid) {
   uint32_t spread = signs | ((uint32_t)signs << 15);
+  vu4 masks;
+  if constexpr (Table) {
+    const auto* lut = reinterpret_cast<const uint2*>(grid + IqGridLds<QT>::WORDS);
+    uint2 lo = lut[signs & 15u], hi = lut[signs >> 4];
+    masks = {lo.x, lo.y, hi.x, hi.y};
+  }
   vu4 pairs;
   #pragma unroll
   for (int i = 0; i < 4; i++) {
@@ -849,7 +860,7 @@ __device__ __forceinline__ half8 iq_half8_r16(IqHalfScale d, uint32_t g0, uint32
     // Fused cancellation gives m * alpha exactly (m * (2*s+1) <= 1922).
     // Keep bd separate so only the final multiply rounds the weight.
     half2v factor = __builtin_elementwise_fma(__builtin_bit_cast(half2v, bits), d.alpha, d.bias);
-    uint32_t mask = (spread << (15 - 2 * i)) & 0x80008000u;
+    uint32_t mask = Table ? masks[i] : (spread << (15 - 2 * i)) & 0x80008000u;
     half2v signed_factor = __builtin_bit_cast(half2v, __builtin_bit_cast(uint32_t, factor) ^ mask);
     pairs[i] = __builtin_bit_cast(uint32_t, signed_factor * d.bd);
   }
@@ -885,11 +896,7 @@ template <int QT> struct GemvGridLds {
         lut[i] = {__builtin_bit_cast(uint32_t, magic_pair(bytes, 0) - bias),
                   __builtin_bit_cast(uint32_t, magic_pair(bytes, 1) - bias)};
       }
-      if (tid < 16) {
-        // Spread adjacent nibble bits to bit 15 of each packed half.
-        uint32_t bits = (uint32_t)tid | ((uint32_t)tid << 15);
-        lut[entries + tid] = {(bits << 15) & 0x80008000u, (bits << 13) & 0x80008000u};
-      }
+      if (tid < 16) lut[entries + tid] = nibble_mask(tid);
     } else {
       IqGridLds<QT>::load(dst, tid);
     }
@@ -989,7 +996,7 @@ __device__ __forceinline__ LaneBlock load_lane_r16(const uint16_t* g, int h, int
   return b;
 }
 
-template <int QT, bool Packed, bool Stream = false, typename Fn>
+template <int QT, bool Packed, bool Stream = false, bool Table = false, typename Fn>
 __device__ __forceinline__ void lane_ib_r16(const uint16_t* g, const LaneBlock& b, int j,
                                             int z, int h, int c, const uint32_t* grid,
                                             Fn&& fn, bool valid) {
@@ -1090,16 +1097,22 @@ __device__ __forceinline__ void lane_ib_r16(const uint16_t* g, const LaneBlock& 
       _Float16 bd = __builtin_bit_cast(_Float16, b.bd);
       if constexpr (Packed) {
         auto d = iq_scale_r16<QT>(bd, s);
-        fn(u, mask_half8(valid, iq_half8_r16(d, g0, g1, signs)));
+        fn(u, mask_half8(valid, iq_half8_r16<QT, Table>(d, g0, g1, signs, grid)));
       } else {
         const auto* masks = reinterpret_cast<const uint2*>(grid) + GemvGridLds<QT>::entries;
         uint2 hi = masks[signs >> 4], lo = masks[signs & 15u];
-        half8 signed_mag = __builtin_bit_cast(half8, mag ^ (vu4){lo.x, lo.y, hi.x, hi.y});
+        vu4 signed_mag = mag ^ (vu4){lo.x, lo.y, hi.x, hi.y};
         float d = iq_scale_r16<QT>((float)bd, s);
-        float8 fp = __builtin_convertvector(signed_mag, float8);
         float w[8];
+        // Decode1: only src0 is FP16. Select each half in place and use FP32
+        // neg(0) so a negative zero product keeps its sign.
         #pragma unroll
-        for (int k = 0; k < 8; ++k) w[k] = d * fp[k];
+        for (int i = 0; i < 4; ++i) {
+          asm("v_fma_mix_f32 %0, %1, %2, neg(0) op_sel:[0,0,0] op_sel_hi:[1,0,0]"
+              : "=v"(w[2 * i]) : "v"(signed_mag[i]), "v"(d));
+          asm("v_fma_mix_f32 %0, %1, %2, neg(0) op_sel:[1,0,0] op_sel_hi:[1,0,0]"
+              : "=v"(w[2 * i + 1]) : "v"(signed_mag[i]), "v"(d));
+        }
         fn(u, w);
       }
     }
@@ -1108,7 +1121,8 @@ __device__ __forceinline__ void lane_ib_r16(const uint16_t* g, const LaneBlock& 
 
 // Lane-major readers here always consume the full superblock. Interleave
 // the two stripes so the FP32 dot and the WMMA chain visit u=0..15 in order.
-template <int QT, bool Packed = false, bool ScaleFirst = false, bool Gemv = false, typename Fn>
+template <int QT, bool Packed = false, bool ScaleFirst = false, bool Gemv = false,
+          bool Table = false, typename Fn>
 __device__ __forceinline__ void for_each_u_r16(const uint16_t* __restrict__ sb_u16,
                                                int u_begin, int u_end, int h, int c,
                                                const uint32_t* __restrict__ grid_lds,
@@ -1123,9 +1137,9 @@ __device__ __forceinline__ void for_each_u_r16(const uint16_t* __restrict__ sb_u
     LaneBlock odd  = load_lane_r16<QT, stream>(sb_u16, h, c, 1);
     #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      lane_ib_r16<QT, Packed, stream>(sb_u16, even, j, 0, h, c, grid_lds, fn, valid);
+      lane_ib_r16<QT, Packed, stream, Table>(sb_u16, even, j, 0, h, c, grid_lds, fn, valid);
       if constexpr (!Gemv && (Packed || !GemvGridLds<QT>::expand)) __builtin_amdgcn_sched_barrier(0);
-      lane_ib_r16<QT, Packed, stream>(sb_u16, odd,  j, 1, h, c, grid_lds, fn, valid);
+      lane_ib_r16<QT, Packed, stream, Table>(sb_u16, odd,  j, 1, h, c, grid_lds, fn, valid);
       if (!wide || (j & 1)) __builtin_amdgcn_sched_barrier(0);
     }
   } else if constexpr (QT == 42 && Packed) {
@@ -1288,7 +1302,7 @@ __device__ __forceinline__ void for_each_u_r16(const uint16_t* __restrict__ sb_u
         uint32_t g1 = (uint32_t)(gval >> 32);
         uint8_t signs = iq2xs_signs_alu((aux32 >> (7 * il)) & 127u);
         if constexpr (Packed) {
-          fn(ib * 2 + sub, valid ? iq_half8_r16(d, g0, g1, signs) : (half8){});
+          fn(ib * 2 + sub, valid ? iq_half8_r16<QT, Table>(d, g0, g1, signs, grid_lds) : (half8){});
         } else {
           float w[8];
           #pragma unroll
@@ -1317,7 +1331,7 @@ __device__ __forceinline__ void for_each_u_r16(const uint16_t* __restrict__ sb_u
         auto d = iq_scale_r16<QT>(bd, (scb >> (4 * sub)) & 0xFu);
         uint8_t signs = iq2xs_signs_alu(q2 >> 9);
         if constexpr (Packed) {
-          fn(ib * 2 + sub, valid ? iq_half8_r16(d, g0, g1, signs) : (half8){});
+          fn(ib * 2 + sub, valid ? iq_half8_r16<QT, Table>(d, g0, g1, signs, grid_lds) : (half8){});
         } else {
           float w[8];
           #pragma unroll
@@ -1465,7 +1479,8 @@ template <int QT>
 __device__ __forceinline__ void ggml_gemv_r16_sk_impl(const float* __restrict__ x,
                                                       const uint8_t* __restrict__ w,
                                                       float* __restrict__ y,
-                                                      int rows, int K, int nsk) {
+                                                      int rows, int K, int nsk,
+                                                      int group, int sk) {
   __shared__ alignas(16) uint32_t grid_lds[GemvGridLds<QT>::WORDS];
   constexpr int N16 = sb256_bytes<QT>() >> 1;
   int tid = threadIdx.x;
@@ -1480,12 +1495,11 @@ __device__ __forceinline__ void ggml_gemv_r16_sk_impl(const float* __restrict__ 
   int lane = tid & 31;
   int c = lane & 15;
   int h = lane >> 4;
-  int rb = blockIdx.x * (blockDim.x >> 5) + warp;
+  int rb = group * (blockDim.x >> 5) + warp;
   int row = rb * 16 + c;
   if (row >= rows) return;
 
   int nsb = K >> 8;
-  int sk = (int)blockIdx.y;
   int sb0 = (sk * nsb) / nsk;
   int sb1 = ((sk + 1) * nsb) / nsk;
 
@@ -1515,23 +1529,46 @@ __device__ __forceinline__ void ggml_gemv_r16_sk_impl(const float* __restrict__ 
   }
 }
 
+// One workgroup computes one existing split of either Q/gate or its Q8_0
+// partner K/V. Both use the same input and disjoint FP32 partial buffers.
+// Keep the original row assignment, reduction order and split boundaries.
+template<int QT>
+__device__ __forceinline__ void raw_project_pair(const float* x, const uint8_t* w, const uint8_t* w8,
+                                                 float* y, float* y8) {
+  constexpr int q_groups = Q_DIM / 128, kv_groups = KV_DIM / 128;
+  constexpr int q_splits = 4, kv_splits = 26;
+  int g = blockIdx.x;
+  if (g < q_groups * q_splits) {
+    ggml_gemv_r16_sk_impl<QT>(x, w, y, Q_DIM, H_DIM, q_splits, g % q_groups, g / q_groups);
+  } else {
+    g -= q_groups * q_splits;
+    ggml_gemv_r16_sk_impl<8>(x, w8, y8, KV_DIM, H_DIM, kv_splits, g % kv_groups, g / kv_groups);
+  }
+}
+
 // =========================================================================
 // 2. Coalesced Verify16 GEMM (2 <= T <= 16) on W_r16: ZERO Wsh, ZERO Red!
 //    Double-buffered Xsh[2][16*264] (16.9KB) + LDS IQ LUTs (0-8KB):
 //    1 barrier/sb, overlapped Xh global loads with WMMA + dequant!
 // =========================================================================
-template <int QT>
+template <int QT, bool Full = false>
 __device__ __forceinline__ void ggml_gemm_v16_sk_impl(const _Float16* __restrict__ xh,
                                                       const uint8_t* __restrict__ w,
                                                       float* __restrict__ y,
                                                       int T, int rows, int K, int nsk) {
   __shared__ alignas(16) _Float16 Xsh[2][16 * 264];
-  __shared__ alignas(16) uint32_t grid_lds[IqGridLds<QT>::WORDS];
+  constexpr bool table = Full && (QT == 16 || QT == 17 || QT == 18 || QT == 21 || QT == 22);
+  constexpr int words = IqGridLds<QT>::WORDS;
+  __shared__ alignas(16) uint32_t grid_lds[words + (table ? 32 : 0)];
   constexpr int N16 = sb256_bytes<QT>() >> 1;
 
   int tid = threadIdx.x;
   if constexpr (IqGridLds<QT>::WORDS > 1) {
     IqGridLds<QT>::load(grid_lds, tid);
+  }
+  if constexpr (table) {
+    static_assert(words % 2 == 0 && sizeof(uint2) == 8);
+    if (tid < 16) reinterpret_cast<uint2*>(grid_lds + words)[tid] = nibble_mask(tid);
   }
   int warp = tid >> 5;
   int lane = tid & 31;
@@ -1539,7 +1576,7 @@ __device__ __forceinline__ void ggml_gemm_v16_sk_impl(const _Float16* __restrict
   int h = lane >> 4;
   int rb = blockIdx.x * 8 + warp;
   int row = rb * 16 + c;
-  bool rowok = row < rows;
+  bool rowok = Full || row < rows;
 
   int nsb = K >> 8;
   int sk = (int)blockIdx.z;
@@ -1557,20 +1594,24 @@ __device__ __forceinline__ void ggml_gemm_v16_sk_impl(const _Float16* __restrict
 
   auto load_x = [&](int sb_idx, int buf) {
     int kb = sb_idx << 8;
-    uint4 v0 = (tok0 < T) ? *(const uint4*)(xh + (int64_t)tok0 * K + kb + k8_0) : (uint4){0, 0, 0, 0};
-    uint4 v1 = (tok1 < T) ? *(const uint4*)(xh + (int64_t)tok1 * K + kb + k8_1) : (uint4){0, 0, 0, 0};
+    uint4 v0 = (Full || tok0 < T) ? *(const uint4*)(xh + (int64_t)tok0 * K + kb + k8_0) : (uint4){0, 0, 0, 0};
+    uint4 v1 = (Full || tok1 < T) ? *(const uint4*)(xh + (int64_t)tok1 * K + kb + k8_1) : (uint4){0, 0, 0, 0};
     *(uint4*)&Xsh[buf][tok0 * 264 + k8_0] = v0;
     *(uint4*)&Xsh[buf][tok1 * 264 + k8_1] = v1;
   };
 
   load_x(sb0, 0);
-  __syncthreads();
+  if constexpr (!Full) __syncthreads();
 
   for (int sb = sb0; sb < sb1; sb++) {
+    // Publish X and the IQ tables before their first read. On subsequent
+    // trips this also retires all readers of the bank about to be refilled.
+    // No barrier follows the final WMMA, even on single-block K/V splits.
+    if constexpr (Full) pre64_lds_barrier();
     int buf = (sb - sb0) & 1;
     if (sb + 1 < sb1) load_x(sb + 1, buf ^ 1);
     const uint16_t* sb_u16 = wrb + (int64_t)sb * N16 * 16;
-    for_each_u_r16<QT, packed_wmma_r16<QT>>(sb_u16, 0, 16, h, c, grid_lds, [&](int u, auto wv) {
+    for_each_u_r16<QT, packed_wmma_r16<QT>, false, false, table>(sb_u16, 0, 16, h, c, grid_lds, [&](int u, auto wv) {
       half8 A = wmma_half8_r16(rowok, wv);
       half8 B = *(const half8*)&Xsh[buf][c * 264 + u * 16 + h * 8];
       acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(B, A, acc);
@@ -1580,14 +1621,14 @@ __device__ __forceinline__ void ggml_gemm_v16_sk_impl(const _Float16* __restrict
         if (u & 1) asm volatile("" : "+v"(acc));
       }
     }, rowok);
-    __syncthreads();
+    if constexpr (!Full) __syncthreads();
   }
 
   if (rowok) {
     #pragma unroll
     for (int i = 0; i < 8; i++) {
       int tok = h * 8 + i;
-      if (tok < T) y[((int64_t)sk * T + tok) * rows + row] = acc[i];
+      if (Full || tok < T) y[((int64_t)sk * T + tok) * rows + row] = acc[i];
     }
   }
 }
@@ -2233,12 +2274,21 @@ extern "C" __global__ void silu_mul_f16_packed256(const float* __restrict__ m1,
   extern "C" __global__ void __launch_bounds__(256, 4) ggml_gemv_sk_##NAME( \
       const float* __restrict__ x, const uint8_t* __restrict__ w, \
       float* __restrict__ y, int rows, int K, int nsk) { \
-    ggml_hip::ggml_gemv_r16_sk_impl<QT>(x, w, y, rows, K, nsk); \
+    ggml_hip::ggml_gemv_r16_sk_impl<QT>(x, w, y, rows, K, nsk, blockIdx.x, blockIdx.y); \
+  } \
+  extern "C" __global__ void __launch_bounds__(256, 4) raw_pair_##NAME( \
+      const float* x, const uint8_t* w, const uint8_t* w8, float* y, float* y8) { \
+    ggml_hip::raw_project_pair<QT>(x, w, w8, y, y8); \
   } \
   extern "C" __global__ void __launch_bounds__(256, 4) ggml_gemm_v16_sk_##NAME( \
       const _Float16* __restrict__ xh, const uint8_t* __restrict__ w, \
       float* __restrict__ y, int T, int rows, int K, int nsk) { \
     ggml_hip::ggml_gemm_v16_sk_impl<QT>(xh, w, y, T, rows, K, nsk); \
+  } \
+  extern "C" __global__ void __launch_bounds__(256, 4) ggml_gemm_v16_full_##NAME( \
+      const _Float16* __restrict__ xh, const uint8_t* __restrict__ w, \
+      float* __restrict__ y, int /*T*/, int rows, int K, int nsk) { \
+    ggml_hip::ggml_gemm_v16_sk_impl<QT, true>(xh, w, y, 16, rows, K, nsk); \
   } \
   extern "C" __global__ void __launch_bounds__(256, 4) ggml_dequant_f16_##NAME( \
       const uint8_t* __restrict__ w, _Float16* __restrict__ wslab, \

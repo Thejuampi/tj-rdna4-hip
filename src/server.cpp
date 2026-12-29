@@ -132,6 +132,129 @@ bool send_error_json(SOCKET sock, int code, std::string_view msg, const char* er
   return send_json_response(sock, code, root);
 }
 
+MultimodalImageInput decode_image_url(std::string_view url, uint64_t max_bytes) {
+  constexpr std::string_view prefix = "data:image/";
+  constexpr std::string_view separator = ";base64,";
+  const auto end = url.find(';');
+  if (!url.starts_with(prefix) || end == url.npos || end <= prefix.size() ||
+      !url.substr(end).starts_with(separator)) {
+    throw std::invalid_argument("expected a data:image/...;base64,... URL");
+  }
+  if (!std::isalnum(static_cast<unsigned char>(url[prefix.size()])))
+    throw std::invalid_argument("invalid image MIME type");
+  for (unsigned char c : url.substr(prefix.size(), end - prefix.size())) {
+    if (!std::isalnum(c) && c != '.' && c != '+' && c != '-' && c != '_')
+      throw std::invalid_argument("invalid image MIME type");
+  }
+
+  auto data = url.substr(end + separator.size());
+  if (data.empty() || data.size() % 4) throw std::invalid_argument("invalid base64 image length");
+  const size_t padding = data.ends_with("==") ? 2 : data.ends_with('=') ? 1 : 0;
+  const size_t size = data.size() / 4 * 3 - padding;
+  if (size > max_bytes) throw std::invalid_argument("image exceeds max_image_bytes");
+  data.remove_suffix(padding);
+
+  MultimodalImageInput image;
+  image.mime = ascii_lower(url.substr(5, end - 5));
+  image.bytes.reserve(size);
+  uint32_t bits = 0;
+  int pending = 0;
+  for (unsigned char c : data) {
+    unsigned value;
+    if (c >= 'A' && c <= 'Z') value = c - 'A';
+    else if (c >= 'a' && c <= 'z') value = c - 'a' + 26;
+    else if (c >= '0' && c <= '9') value = c - '0' + 52;
+    else if (c == '+') value = 62;
+    else if (c == '/') value = 63;
+    else throw std::invalid_argument("invalid base64 image character or padding");
+    bits = (bits << 6) | value;
+    pending += 6;
+    if (pending >= 8) {
+      pending -= 8;
+      image.bytes.push_back(static_cast<uint8_t>(bits >> pending));
+    }
+  }
+  if (bits & ((1u << pending) - 1)) throw std::invalid_argument("invalid base64 image padding bits");
+  // The projector receives only bytes, so catch conflicting MIME declarations
+  // here. The actual decoder checks the full header, dimensions and contents.
+  const std::string_view raw(reinterpret_cast<const char*>(image.bytes.data()), image.bytes.size());
+  if ((raw.starts_with("\x89PNG\r\n\x1a\n") && image.mime != "image/png" && image.mime != "image/x-png") ||
+      (raw.starts_with("\xff\xd8\xff") && image.mime != "image/jpeg" && image.mime != "image/jpg" &&
+       image.mime != "image/pjpeg") ||
+      ((raw.starts_with("GIF87a") || raw.starts_with("GIF89a")) && image.mime != "image/gif") ||
+      (raw.starts_with("BM") && image.mime != "image/bmp" && image.mime != "image/x-ms-bmp") ||
+      (raw.starts_with("RIFF") && raw.size() >= 12 && raw.substr(8, 4) == "WEBP" && image.mime != "image/webp"))
+    throw std::invalid_argument("image MIME type does not match the data");
+  return image;
+}
+
+std::vector<MultimodalImageInput> extract_images(const json::Value& req, const RegisteredModelInfo& model) {
+  if (!model.has_projector) throw std::invalid_argument("selected model has no image projector configured");
+  std::vector<MultimodalImageInput> images;
+  for (const auto& message : req.get("messages")->as_array()) {
+    const auto* content = message.get("content");
+    if (!content || !content->is_array()) {
+      if (content && content->is_object())
+        throw std::invalid_argument("image parts must be inside a message content array");
+      continue;
+    }
+    for (const auto& part : content->as_array()) {
+      if (part.is_array()) throw std::invalid_argument("nested message content arrays are invalid");
+      const auto type = part.get_str("type");
+      if (type != "image_url" && type != "input_image" && type != "image") continue;
+      if (images.size() >= model.max_images) throw std::invalid_argument("too many images (max_images)");
+      const auto* payload = part.get("image_url");
+      auto alternative = [&](const char* key, bool allowed) {
+        if (const auto* field = part.get(key)) {
+          if (!allowed || payload) throw std::invalid_argument("invalid or ambiguous image fields");
+          payload = field;
+        }
+      };
+      alternative("url", type != "image_url");
+      alternative("image", type == "image");
+      if (payload && payload->is_object()) payload = payload->get("url");
+      if (!payload || !payload->is_string()) throw std::invalid_argument("missing or invalid image URL");
+      images.push_back(decode_image_url(payload->as_string(), model.max_image_bytes));
+    }
+  }
+  if (images.empty()) throw std::invalid_argument("expected an image part in a message content array");
+  return images;
+}
+
+// Finish rendering, projection and context checks before sending any SSE bytes.
+bool prepare_prompt(SOCKET client, ModelSession& session, const RegisteredModelInfo& model,
+                    const json::Value& req, const std::vector<MultimodalImageInput>& images,
+                    bool with_tools, EncodedPrompt& out) {
+  std::string prompt;
+  RenderedPrompt rendered;
+  try {
+    if (images.empty()) {
+      prompt = with_tools ? render_tools(req) : render_plain(req);
+    } else {
+      const auto marker = session.media_marker();
+      rendered = with_tools ? render_tools_multimodal(req, marker) : render_plain_multimodal(req, marker);
+    }
+  } catch (const std::exception& e) {
+    send_error_json(client, 400, e.what());
+    return false;
+  }
+  if (images.empty()) {
+    out.ids = session.encode(prompt, true);
+  } else {
+    std::string error;
+    bool client_error = false;
+    if (!session.prepare_multimodal(rendered, images, out, error, client_error)) {
+      send_error_json(client, client_error ? 400 : 500, error);
+      return false;
+    }
+  }
+  if (out.ids.size() >= static_cast<size_t>(model.context_length)) {
+    send_error_json(client, 400, "context full");
+    return false;
+  }
+  return true;
+}
+
 bool send_sse_headers(SOCKET sock) {
   static constexpr std::string_view kHdr =
       "HTTP/1.1 200 OK\r\n"
@@ -631,6 +754,7 @@ struct HttpServer::Impl {
                       ModelSession& session,
                       const RegisteredModelInfo& model,
                       const json::Value& req,
+                      const std::vector<MultimodalImageInput>& images,
                       const SamplerParams& sampler,
                       const json::Value& base,
                       int limit,
@@ -640,6 +764,7 @@ struct HttpServer::Impl {
                      ModelSession& session,
                      const RegisteredModelInfo& model,
                      const json::Value& req,
+                     const std::vector<MultimodalImageInput>& images,
                      const SamplerParams& sampler,
                      const json::Value& base,
                      int limit,
@@ -911,12 +1036,21 @@ void HttpServer::Impl::handle_chat_completions(SOCKET client, const HttpRequest&
   bool has_tools = (tools_v && tools_v->is_array() && !tools_v->empty());
 
   try {
+    std::vector<MultimodalImageInput> images;
+    if (request_has_images(req)) {
+      try {
+        images = extract_images(req, *model);
+      } catch (const std::invalid_argument& e) {
+        send_error_json(client, 400, e.what());
+        return;
+      }
+    }
     std::string error;
     if (!cb.with_model(model->id, [&](ModelSession& session) {
           if (has_tools) {
-            run_tool_flow(client, session, *model, req, sampler, base, limit, stream, inkling_prefill);
+            run_tool_flow(client, session, *model, req, images, sampler, base, limit, stream, inkling_prefill);
           } else {
-            run_plain_flow(client, session, *model, req, sampler, base, limit, stream, inkling_prefill);
+            run_plain_flow(client, session, *model, req, images, sampler, base, limit, stream, inkling_prefill);
           }
         }, error)) {
       send_error_json(client, 500, error);
@@ -930,25 +1064,15 @@ void HttpServer::Impl::run_plain_flow(SOCKET client,
                                       ModelSession& session,
                                       const RegisteredModelInfo& model,
                                       const json::Value& req,
+                                      const std::vector<MultimodalImageInput>& images,
                                       const SamplerParams& sampler,
                                       const json::Value& base,
                                       int limit,
                                       bool stream,
                                       bool inkling_prefill) {
-  std::string prompt;
-  try {
-    prompt = render_plain(req);
-  } catch (const std::exception& e) {
-    send_error_json(client, 400, e.what());
-    return;
-  }
-
-  std::vector<int> ids = session.encode(prompt, true);
-  if (ids.size() >= static_cast<size_t>(model.context_length)) {
-    send_error_json(client, 400, "context full");
-    return;
-  }
-  int req_limit = std::min(limit, model.context_length - static_cast<int>(ids.size()));
+  EncodedPrompt encoded;
+  if (!prepare_prompt(client, session, model, req, images, false, encoded)) return;
+  int req_limit = std::min(limit, model.context_length - static_cast<int>(encoded.ids.size()));
 
   bool headers_sent = false;
   try {
@@ -965,7 +1089,8 @@ void HttpServer::Impl::run_plain_flow(SOCKET client,
     bool client_broken = false;
 
     GenRequest greq;
-    greq.prompt_ids = std::move(ids);
+    greq.prompt_ids = std::move(encoded.ids);
+    greq.image_spans = std::move(encoded.image_spans);
     greq.max_new = req_limit;
     greq.sampler = sampler;
     greq.external = true;
@@ -1046,6 +1171,7 @@ void HttpServer::Impl::run_tool_flow(SOCKET client,
                                      ModelSession& session,
                                      const RegisteredModelInfo& model,
                                      const json::Value& req,
+                                     const std::vector<MultimodalImageInput>& images,
                                      const SamplerParams& sampler,
                                      const json::Value& base,
                                      int limit,
@@ -1116,20 +1242,9 @@ void HttpServer::Impl::run_tool_flow(SOCKET client,
     outputs.push_back("self");
   }
 
-  std::string prompt;
-  try {
-    prompt = render_tools(req);
-  } catch (const std::exception& e) {
-    send_error_json(client, 400, e.what());
-    return;
-  }
-
-  std::vector<int> ids = session.encode(prompt, true);
-
-  if (ids.size() >= static_cast<size_t>(model.context_length)) {
-    send_error_json(client, 400, "context full");
-    return;
-  }
+  EncodedPrompt encoded;
+  if (!prepare_prompt(client, session, model, req, images, true, encoded)) return;
+  auto& ids = encoded.ids;
   int remaining = std::min(limit, model.context_length - static_cast<int>(ids.size()));
 
   // Precompute prefix token routes corresponding to " to=<recipient><|message|>" minus leading " to".
@@ -1236,6 +1351,11 @@ void HttpServer::Impl::run_tool_flow(SOCKET client,
     const std::vector<int> cont_ids = session.encode("<|start|>assistant to", false);
 
     for (int round = 0; round < kMaxToolRounds && remaining > 0; ++round) {
+      if (!images.empty() && round > 0) {
+        // Feedback and continuation markers also consume physical KV positions.
+        if (ids.size() >= static_cast<size_t>(model.context_length)) break;
+        remaining = std::min(remaining, model.context_length - static_cast<int>(ids.size()));
+      }
       if (self_budget <= 0 || round + 1 == kMaxToolRounds) {
         drop_planning_routes();
       }
@@ -1246,6 +1366,7 @@ void HttpServer::Impl::run_tool_flow(SOCKET client,
 
       GenRequest greq;
       greq.prompt_ids = ids;
+      greq.image_spans = encoded.image_spans;
       greq.max_new = remaining;
       greq.sampler = round_sampler;
       greq.allowed_fn = allowed_fn;

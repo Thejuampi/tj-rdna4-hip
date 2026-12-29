@@ -3,6 +3,7 @@
 #include "json.h"
 #include "sampler.h"
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -13,6 +14,36 @@ namespace rdna4 {
 
 // One complete copy plus up to 15 further tokens committed by verify16.
 inline constexpr size_t kCycleRewindLimit = kMaxCyclePeriod + 15;
+
+struct RenderedPrompt;
+
+// Each projected row occupies one physical prompt position, outside the vocabulary.
+inline constexpr int kImageRow = -1;
+
+struct ProjectedImage {
+  uint64_t digest = 0;
+  std::vector<uint8_t> raw_bytes;
+  int width = 0;
+  int rows = 0;
+  std::vector<float> fp32;
+};
+
+struct ImageSpan {
+  uint32_t begin = 0;
+  uint32_t count = 0;
+  uint32_t row0 = 0;
+  std::shared_ptr<const ProjectedImage> image;
+};
+
+struct EncodedPrompt {
+  std::vector<int> ids;
+  std::vector<ImageSpan> image_spans;
+};
+
+struct MultimodalImageInput {
+  std::vector<uint8_t> bytes;
+  std::string mime;
+};
 
 /// Parameters passed to the inference backend for a single generation round.
 struct GenRequest {
@@ -29,6 +60,7 @@ struct GenRequest {
   bool external = true;
   // Return false to stop generation during prefill.
   std::function<bool(int loaded, int total, int cached, int computed, double elapsed_ms)> on_prefill;
+  std::vector<ImageSpan> image_spans;
 };
 
 /// Result and timing statistics returned by the inference backend.
@@ -48,6 +80,9 @@ struct RegisteredModelInfo {
   int context_length = 0;
   int max_output_tokens = 32768;
   SamplerParams sampling_defaults;
+  bool has_projector = false;
+  uint32_t max_images = 8;
+  uint64_t max_image_bytes = 16777216;
 };
 
 /// The tokenizer and inference functions of one loaded model.
@@ -57,6 +92,14 @@ public:
   virtual std::vector<int> encode(const std::string& text, bool add_bos) const = 0;
   virtual std::string decode(const std::vector<int>& ids, bool skip_special) const = 0;
   virtual GenResult generate(GenRequest req) = 0;
+  virtual bool has_projector() const { return false; }
+  virtual std::string media_marker() const { return "<__media__>"; }
+  virtual bool prepare_multimodal(const RenderedPrompt&, const std::vector<MultimodalImageInput>&,
+                                  EncodedPrompt&, std::string& error, bool& is_client_error) {
+    error = "selected model has no image projector configured";
+    is_client_error = true;
+    return false;
+  }
 };
 
 struct ServerCallbacks {

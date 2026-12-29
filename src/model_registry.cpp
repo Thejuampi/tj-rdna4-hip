@@ -36,6 +36,80 @@ bool bool_field(const json::Value& object, const char* name, bool fallback) {
   return value->as_bool();
 }
 
+ProjectorConfig read_projector(const json::Value& obj, const std::filesystem::path& directory) {
+  if (!obj.is_object()) throw std::invalid_argument("projector must be an object or null");
+  ProjectorConfig p;
+  const auto* path = obj.get("path");
+  if (!path || !path->is_string() || path->as_string().empty()) {
+    throw std::invalid_argument("projector.path must be a non-empty string");
+  }
+  const auto& raw = path->as_string();
+  if (raw.find('\0') != std::string::npos) {
+    throw std::invalid_argument("projector.path contains a NUL character");
+  }
+  const auto resolved = (directory / std::u8string(raw.begin(), raw.end())).u8string();
+  p.path.assign(resolved.begin(), resolved.end());
+
+  const auto device = obj.get_str("device");
+  if (device == "cpu") p.device = ProjectorDevice::CPU;
+  else if (device == "gpu") p.device = ProjectorDevice::GPU;
+  else throw std::invalid_argument("projector.device is required and must be exactly 'cpu' or 'gpu'");
+
+  for (const auto& [key, value] : obj.as_object()) {
+    if (key == "path" || key == "device") continue;
+    auto positive = [&]<typename T>(T& field) {
+      if (!value.is_int() || value.as_int() <= 0 || !std::in_range<T>(value.as_int())) {
+        throw std::invalid_argument("projector." + key + " must be a positive integer in range");
+      }
+      field = static_cast<T>(value.as_int());
+    };
+    if (key == "image_min_tokens") positive(p.image_min_tokens);
+    else if (key == "image_max_tokens") positive(p.image_max_tokens);
+    else if (key == "threads") positive(p.threads);
+    else if (key == "max_images") positive(p.max_images);
+    else if (key == "max_image_pixels") positive(p.max_image_pixels);
+    else if (key == "max_image_bytes") positive(p.max_image_bytes);
+    else throw std::invalid_argument("unknown projector field '" + key + "'");
+  }
+  return p;
+}
+
+// This also covers single-model entries constructed directly by the CLI.
+void validate_projector(const ProjectorConfig& p, const std::string& label) {
+  if (p.path.empty() || p.path.find('\0') != std::string::npos) {
+    throw std::invalid_argument(label + ".path must be non-empty and contain no NUL characters");
+  }
+  if (p.device != ProjectorDevice::CPU && p.device != ProjectorDevice::GPU) {
+    throw std::invalid_argument(label + ".device must be CPU or GPU");
+  }
+  // Match GGML_MAX_N_THREADS without introducing a ggml header dependency.
+  if (p.threads < 1 || p.threads > 512) {
+    throw std::invalid_argument(label + ".threads must be in [1, 512]");
+  }
+  if (p.max_images < 1 || p.max_images > 1024) {
+    throw std::invalid_argument(label + ".max_images must be in [1, 1024]");
+  }
+
+  // The decoder takes signed byte counts, including up to four bytes per pixel.
+  constexpr auto max_int = std::numeric_limits<int>::max();
+  if (!p.max_image_pixels || p.max_image_pixels > max_int / 4) {
+    throw std::invalid_argument(label + ".max_image_pixels must be positive and fit a decoded RGBA image in INT_MAX bytes");
+  }
+  if (!p.max_image_bytes || p.max_image_bytes > max_int) {
+    throw std::invalid_argument(label + ".max_image_bytes must be in [1, INT_MAX]");
+  }
+  auto tokens = [&](int n, const char* name) {
+    if (n != -1 && (n <= 0 || n > max_int / p.max_images)) {
+      throw std::invalid_argument(label + "." + name + " must be positive and fit an int across max_images");
+    }
+  };
+  tokens(p.image_min_tokens, "image_min_tokens");
+  tokens(p.image_max_tokens, "image_max_tokens");
+  if (p.image_max_tokens != -1 && p.image_min_tokens > p.image_max_tokens) {
+    throw std::invalid_argument(label + ".image_min_tokens cannot exceed image_max_tokens");
+  }
+}
+
 ModelEntryConfig read_model(const json::Value& model, const std::filesystem::path& directory,
                             const ModelEntryConfig& defaults) {
   if (!model.is_object()) throw std::invalid_argument("must be an object");
@@ -62,6 +136,11 @@ ModelEntryConfig read_model(const json::Value& model, const std::filesystem::pat
   entry.max_output_tokens = integer_field(model, "max_output_tokens", defaults.max_output_tokens);
   entry.use_spec = bool_field(model, "use_spec", defaults.use_spec);
   entry.use_graphs = bool_field(model, "use_graphs", defaults.use_graphs);
+  // A projector belongs to one registry entry. Never inherit a CLI projector.
+  entry.projector.reset();
+  if (const auto* p = model.get("projector"); p && !p->is_null()) {
+    entry.projector = read_projector(*p, directory);
+  }
   if (const auto* sampling = model.get("sampling_defaults")) {
     if (!sampling->is_object()) throw std::invalid_argument("sampling_defaults must be an object");
     integer_field(*sampling, "top_k", defaults.sampling_defaults.top_k);
@@ -94,6 +173,7 @@ ModelRegistryConfig::ModelRegistryConfig(std::vector<ModelEntryConfig> models,
       throw std::invalid_argument(label + ".max_ctx is out of range");
     }
     if (entry.max_output_tokens <= 0) throw std::invalid_argument(label + ".max_output_tokens must be positive");
+    if (entry.projector) validate_projector(*entry.projector, label + ".projector");
   }
 
   if (default_id) {
@@ -179,8 +259,14 @@ ServerCallbacks ModelManager::server_callbacks() {
   ServerCallbacks callbacks;
   callbacks.models.reserve(registry_.models().size());
   for (const auto& model : registry_.models()) {
-    callbacks.models.push_back({model.id, model.context_length, model.max_output_tokens,
-                                model.sampling_defaults});
+    RegisteredModelInfo info{model.id, model.context_length, model.max_output_tokens,
+                             model.sampling_defaults};
+    if (model.projector) {
+      info.has_projector = true;
+      info.max_images = static_cast<uint32_t>(model.projector->max_images);
+      info.max_image_bytes = model.projector->max_image_bytes;
+    }
+    callbacks.models.push_back(std::move(info));
   }
   callbacks.with_model = [this](std::string_view id, const auto& use, std::string& error) {
     return with_model(id, use, error);

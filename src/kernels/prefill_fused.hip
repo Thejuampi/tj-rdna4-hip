@@ -1,4 +1,4 @@
-// GGUF prefill only. The host checks every layer before selecting this chain.
+// GGUF prefill and small-batch consumers. The host checks all layer shapes.
 namespace r3 {
 using half4 = _Float16 __attribute__((ext_vector_type(4)));
 constexpr int n4 = H_DIM / 4;
@@ -6,13 +6,6 @@ constexpr int items = (n4 + 255) / 256;
 constexpr int splits = 13;
 constexpr int plane = 256 * KV_DIM;
 static_assert(H_DIM == 6656 && 2 * splits * plane == 256 * H_DIM);
-
-// Retain a rounded FP32 intermediate in a register. Without this, clang
-// selects mixed-output FP16 FMA for packing and contracts the RoPE sum.
-__device__ __forceinline__ float keep_f32(float v) {
-  asm("" : "+v"(v));
-  return v;
-}
 
 // Match the contraction in rms_norm and rms_norm_add. Round y*y first,
 // then accumulate x, z and w, before adding this float4 to the lane sum.
@@ -159,6 +152,42 @@ r3_q8_kv256(const _Float16* __restrict__ packed, const uint8_t* __restrict__ wK,
   }
 }
 
+namespace r3 {
+// Verify16 always writes the sliding ring here. Keep the original prefill256
+// writers below in their own entry points to preserve their generated ISA.
+__device__ __forceinline__ void write_slide(
+    float* q, float val, float v, _Float16* kpool, _Float16* vtp,
+    const float* invf, const int* pos0p, int wphys, float q_scale, int t, int head) {
+  int d = threadIdx.x;
+  int p = *pos0p + t;
+  int col = (head - HEADS) * HD + d;
+
+  __shared__ float sh[HD];
+  sh[d] = val * val;
+  ggml_hip::pre64_lds_barrier();
+  for (int stride = 64; stride > 0; stride >>= 1) {
+    if (d < stride) sh[d] += sh[d + stride];
+    ggml_hip::pre64_lds_barrier();
+  }
+  float scale = head < HEADS ? q_scale : 1.f;
+  float normed = val * (scale / sqrtf(sh[0] * (1.f / 128.f) + 1e-5f));
+  // GGUF sliding RoPE pairs adjacent lanes within each 16-lane row.
+  float ang = (float)p * invf[d >> 1];
+  float c = cosf(ang), s = sinf(ang);
+  float part = pre16_xor<0x161>(normed);
+  float a = r3::keep_f32(normed * c), b = r3::keep_f32(part * s);
+  normed = (d & 1) ? (a + b) : (a - b);
+
+  if (head < HEADS) {
+    q[t * Q_DIM + head * HD + d] = normed;
+  } else {
+    int slot = p % wphys;
+    kpool[slot * KV_DIM + col] = (_Float16)normed;
+    vtp[col * wphys + slot] = (_Float16)v;
+  }
+}
+} // namespace r3
+
 extern "C" __global__ void __launch_bounds__(128)
 r3_qk_write256(float* __restrict__ q, const float* __restrict__ partials,
                _Float16* __restrict__ kpool, _Float16* __restrict__ vtp,
@@ -245,8 +274,8 @@ namespace r6 {
 using f4 = float __attribute__((ext_vector_type(4)));
 constexpr int ffn_dim = 19968;
 
-template<int stride>
-__device__ __forceinline__ f4 sum4(const f4* p) {
+template<int stride, typename V>
+__device__ __forceinline__ V sum4(const V* p) {
   return ((p[0] + p[stride]) + p[2 * stride]) + p[3 * stride];
 }
 
@@ -269,6 +298,25 @@ __device__ __forceinline__ float sum26(const float* p) {
   return (((acc + v.x) + v.y) + v.z) + v.w;
 }
 
+// One lane per head dimension. Q and gate use the same column, as do
+// K and V. Only Q and the gate need to survive the writer in FP32.
+__device__ __forceinline__ void verify_qkvg(const float* part, float* gate, int t, int head,
+                                             int d, float& val, float& v) {
+  constexpr int nq = 16 * Q_DIM, nk = 16 * KV_DIM;
+  const float* k = part + 4 * nq;
+  const float* vp = k + 26 * nk;
+  if (head < HEADS) {
+    int i = t * Q_DIM + head * HD + d;
+    val = sum4<nq>(part + i);
+    gate[i] = sum4<nq>(vp + 26 * nk + i);
+    v = 0.f;
+  } else {
+    int i = t * KV_DIM + (head - HEADS) * HD + d;
+    val = sum26<nk>(k + i);
+    v = sum26<nk>(vp + i);
+  }
+}
+
 template<int n>
 __device__ __forceinline__ float sum_silu(const float* p) {
   // Contiguous planes: gate 0, gate 1, up 0, up 1. One thread per element.
@@ -277,6 +325,27 @@ __device__ __forceinline__ float sum_silu(const float* p) {
   return (g / (1.0f + expf(-g))) * u;
 }
 } // namespace r6
+
+extern "C" __global__ void __launch_bounds__(128)
+ver16_qk_write(const float* __restrict__ part, float* __restrict__ q, float* __restrict__ gate,
+               _Float16* __restrict__ kpool, _Float16* __restrict__ vtp,
+               const float* invf, const int* pos0p, int wphys, float q_scale) {
+  int t = blockIdx.x / 34, head = blockIdx.x % 34;
+  float val, v;
+  r6::verify_qkvg(part, gate, t, head, threadIdx.x, val, v);
+  r3::write_slide(q, val, v, kpool, vtp, invf, pos0p, wphys, q_scale, t, head);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+ver16_qk_write_q8(const float* __restrict__ part, float* __restrict__ q, float* __restrict__ gate,
+                  int8_t* __restrict__ kpool, int8_t* __restrict__ vtp,
+                  _Float16* __restrict__ ks, _Float16* __restrict__ vs,
+                  const int* ptable, const int* pos0p, float q_scale) {
+  int t = blockIdx.x / 34, head = blockIdx.x % 34;
+  float val, v;
+  r6::verify_qkvg(part, gate, t, head, threadIdx.x, val, v);
+  write_full_q8(q, val, v, kpool, vtp, ks, vs, ptable, pos0p, q_scale, t, head);
+}
 
 // Grid y selects K/Q or V/gate, z selects token. Give long K/V reductions
 // one lane per scalar and short Q/gate reductions one lane per float4.

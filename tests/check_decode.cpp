@@ -122,18 +122,43 @@ void trace_attention(Engine& engine, Trace& trace) {
     prompt_chunk(16);
   }
 }
+
+// Phase 4 only. Commit each verified batch, then prefill the gap to the
+// next checkpoint. A single traversal includes growth, wraps, and the
+// last legal batch, without timing the full-logit copies.
+void trace_verify_sweep(Engine& engine, Trace& trace) {
+  std::vector<int> ids(DEFAULT_MAX_CTX);
+  for (int i = 0; i < int(ids.size()); ++i) ids[i] = 256 + (7919LL * i) % 100000;
+  std::vector<float> scores(16 * VOCAB);
+  engine.reset();
+  int pos = 0, picks[16];
+  for (int target : {0, 25, 249, WIN - 8, WINP - 8, 16384 - 7, 81920, 145408,
+                     145408 + 25, DEFAULT_MAX_CTX - 16}) {
+    while (pos < target) {
+      int n = std::min(engine.config().max_t, target - pos);
+      engine.forward_tokens(ids.data() + pos, n, pos);
+      pos += n;
+    }
+    engine.verify16(ids.data() + pos, pos, picks, scores.data());
+    for (int i = 0; i < 16; ++i)
+      trace.step(pos + i, picks[i], {scores.data() + i * VOCAB, VOCAB});
+    std::printf("[VERIFY16] %d..%d\n", pos, pos + 15);
+    pos += 16;
+  }
+}
 }  // namespace
 
 int main(int argc, char** argv) {
   try {
-    bool attention = false, graphs = true;
+    bool attention = false, sweep = false, graphs = true;
     for (int i = 5; i < argc; ++i) {
       if (!std::strcmp(argv[i], "--attention")) attention = true;
+      else if (!std::strcmp(argv[i], "--verify-sweep")) sweep = true;
       else if (!std::strcmp(argv[i], "--no-graphs")) graphs = false;
       else throw std::runtime_error("Unrecognized option: " + std::string(argv[i]));
     }
-    if (argc < 5 || (std::strcmp(argv[3], "--record") && std::strcmp(argv[3], "--compare"))) {
-      std::fprintf(stderr, "Usage: check_decode MODEL.gguf KERNELS.hsaco --record|--compare TRACE [--no-graphs] [--attention]\n");
+    if (argc < 5 || (attention && sweep) || (std::strcmp(argv[3], "--record") && std::strcmp(argv[3], "--compare"))) {
+      std::fprintf(stderr, "Usage: check_decode MODEL.gguf KERNELS.hsaco --record|--compare TRACE [--no-graphs] [--attention|--verify-sweep]\n");
       return 2;
     }
     EngineConfig config;
@@ -148,7 +173,9 @@ int main(int argc, char** argv) {
     Engine engine;
     if (!engine.init(config, &error)) throw std::runtime_error(error);
     Trace trace(!std::strcmp(argv[3], "--record"), argv[4]);
-    if (attention) {
+    if (sweep) {
+      trace_verify_sweep(engine, trace);
+    } else if (attention) {
       trace_attention(engine, trace);
     } else {
       run(engine, tokenizer, trace,

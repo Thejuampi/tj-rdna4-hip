@@ -2,8 +2,11 @@
 
 #include "json.h"
 
+#include <cstddef>
 #include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 namespace rdna4 {
 
@@ -17,6 +20,27 @@ std::string render_plain(const json::Value& req, bool include_local_date = false
 
 // Native Muse tool template with instructions for tool-enabled work (ends with " to").
 std::string render_tools(const json::Value& req, bool include_local_date = false);
+
+// Only these half-open byte ranges represent images. Identical literal text
+// elsewhere in the prompt is ordinary text, even in tool definitions.
+struct MediaSite {
+  size_t byte_begin = 0;
+  size_t byte_end = 0;
+  size_t image_index = 0;
+};
+
+struct RenderedPrompt {
+  std::string text;
+  std::vector<MediaSite> sites;
+};
+
+RenderedPrompt render_plain_multimodal(const json::Value& req,
+                                       std::string_view media_marker = "<__media__>",
+                                       bool include_local_date = false);
+RenderedPrompt render_tools_multimodal(const json::Value& req,
+                                       std::string_view media_marker = "<__media__>",
+                                       bool include_local_date = false);
+bool request_has_images(const json::Value& req);
 
 // Exact C++20 port of muse_tools.py::split -> {recipient, body}.
 std::pair<std::string, std::string> split_recipient(const std::string& text);

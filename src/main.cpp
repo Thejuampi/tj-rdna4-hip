@@ -1,21 +1,27 @@
 #include "engine.h"
 #include "chat_template.h"
 #include "json.h"
+#include "memory_admission.h"
 #include "model_registry.h"
 #include "quality_gate.h"
 #include "server.h"
 #include "tokenizer.h"
+#include "vision_session.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <list>
 #include <memory>
 #include <optional>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -45,11 +51,32 @@ void log_hip_cleanup_error(const char* operation, hipError_t result) {
   }
 }
 
+uint64_t sum_bytes(std::initializer_list<uint64_t> sizes) {
+  uint64_t total = 0;
+  for (uint64_t size : sizes) {
+    if (size > UINT64_MAX - total) throw std::overflow_error("Memory plan exceeds uint64_t");
+    total += size;
+  }
+  return total;
+}
+
+bool check_hip(hipError_t result, const char* operation, std::string& error) {
+  if (result == hipSuccess) return true;
+  error = std::string(operation) + ": " + hipGetErrorString(result);
+  return false;
+}
+
+// VisionSession formats the ABI status as "Vision error <code> in phase ...".
+bool invalid_image_error(const std::string& error) {
+  return error.starts_with("Vision error " + std::to_string(RV_ERR_INVALID_IMAGE) + " ");
+}
+
 class EngineSession final : public rdna4::ModelSession {
 public:
   ~EngineSession() override {
     if (!engine_started_) return;
     log_hip_cleanup_error("hipDeviceSynchronize", hipDeviceSynchronize());
+    vision_.reset();
     engine.shutdown();
     hipMemPool_t pool = nullptr;
     auto result = hipDeviceGetDefaultMemPool(&pool, 0);
@@ -59,7 +86,8 @@ public:
 
   bool init(const rdna4::EngineConfig& defaults, const rdna4::ModelEntryConfig& model,
             bool need_tokenizer, std::string& error) {
-    if (need_tokenizer) {
+    const bool load_tokenizer = need_tokenizer || model.projector;
+    if (load_tokenizer) {
       double t0 = rdna4::now_ms();
       auto path = model.tokenizer_path.empty() ? find_tokenizer(model.model_path) : model.tokenizer_path;
       if (!tokenizer.load(path, &error)) {
@@ -78,11 +106,25 @@ public:
     config.max_ctx = model.context_length;
     config.use_graphs = model.use_graphs;
     config.use_spec = model.use_spec;
+    // All registry activations, including lazy HTTP switches, use this session's vocabulary.
+    config.tokenizer = load_tokenizer ? &tokenizer : nullptr;
+    std::optional<rdna4::AdmissionRequest> projector_plan;
+    if (model.projector) {
+      try {
+        if (!probe_and_admit(model, config, projector_plan.emplace(), error)) return false;
+      } catch (const std::exception& e) {
+        error = "Cannot plan model activation: " + std::string(e.what());
+        return false;
+      }
+      config.strict_memory = true;
+      config.initial_kv_tokens = model.context_length;
+    }
     engine_started_ = true;
     if (!engine.init(config, &error)) {
       error = "Engine init failed: " + error;
       return false;
     }
+    if (model.projector && !activate_projector(*model.projector, *projector_plan, error)) return false;
     std::printf("[MODEL] loaded %s (ctx=%d, draft=%s, spec=%s)\n", model.id.c_str(), config.max_ctx,
                 engine.has_draft() ? config.draft_path.c_str() : "none", config.use_spec ? "on" : "off");
     std::fflush(stdout);
@@ -97,6 +139,17 @@ public:
     return tokenizer.decode(ids, skip_special);
   }
 
+  bool has_projector() const override { return vision_ && vision_->is_active(); }
+
+  std::string media_marker() const override {
+    return has_projector() && !vision_->info().default_marker.empty()
+               ? vision_->info().default_marker : ModelSession::media_marker();
+  }
+
+  bool prepare_multimodal(const rdna4::RenderedPrompt& prompt,
+                          const std::vector<rdna4::MultimodalImageInput>& images,
+                          rdna4::EncodedPrompt& out, std::string& error, bool& is_client_error) override;
+
   rdna4::GenResult generate(rdna4::GenRequest req) override {
     if (req.on_prefill) {
       req.on_token = rdna4::GenStreamCallbacks{std::move(req.on_token), std::move(req.on_prefill)};
@@ -104,12 +157,239 @@ public:
     return engine.generate(req);
   }
 
+  rdna4::Tokenizer tokenizer; // Must outlive the engine that borrows it.
   rdna4::Engine engine;
-  rdna4::Tokenizer tokenizer;
 
 private:
+  bool probe_and_admit(const rdna4::ModelEntryConfig& model, const rdna4::EngineConfig& config,
+                       rdna4::AdmissionRequest& projector_plan, std::string& error) {
+    using namespace rdna4;
+    if (tokenizer.vocab_size() != VOCAB || tokenizer.bos_id() < 0 || tokenizer.bos_id() >= VOCAB) {
+      error = "Tokenizer vocabulary or BOS is incompatible with the decoder";
+      return false;
+    }
+    if (!check_hip(hipInit(0), "hipInit", error) ||
+        !check_hip(hipSetDevice(0), "hipSetDevice", error)) return false;
+    const auto live = query_mem_stats();
+    VisionDecoder decoder;
+    decoder.input_width = H;
+    decoder.rope_type = RV_ROPE_NEOX;
+    decoder.has_adapter_luid = live.luid_ok;
+    decoder.node_mask = live.adapter_node_mask;
+    std::copy_n(live.adapter_luid, decoder.adapter_luid.size(), decoder.adapter_luid.begin());
+    vision_ = std::make_unique<VisionSession>();
+    if (!vision_->probe(*model.projector, decoder, tokenizer, error)) return false;
+    const auto& info = vision_->info();
+    if (info.output_width != H) {
+      error = "Projector output width must match the decoder input width " + std::to_string(H);
+      return false;
+    }
+    if (info.required_caps) {
+      error = "Unsupported projector capabilities (M-RoPE, non-causal attention or unknown flags): " +
+              std::to_string(info.required_caps);
+      return false;
+    }
+    projector_plan.model_id = model.id;
+    projector_plan.device_label = info.actual_device == VisionDevice::GPU ? "gpu" : "cpu";
+    projector_plan.max_ctx = model.context_length;
+    projector_plan.has_draft = !model.draft_path.empty();
+    projector_plan.phase_name = "projector_load";
+    projector_plan.add_vram_local = info.total_peak.vram_local;
+    projector_plan.add_vram_nonlocal = info.total_peak.vram_nonlocal;
+    projector_plan.add_host_ram = info.total_peak.host_ram;
+
+    AdmissionRequest pre_plan = projector_plan;
+    pre_plan.phase_name = "pre_load";
+    uint64_t weight_peak = 0;
+    const auto weights = estimate_gguf_weights_vram_bytes(model.model_path, &weight_peak);
+    // The sidecar file upper-bounds the uploaded payload (header and checksum are stripped).
+    const uint64_t delta = model.weight_delta_path.empty() ? 0 : std::filesystem::file_size(model.weight_delta_path);
+    const uint64_t draft = model.draft_path.empty() ? 0 : estimate_draft_vram_bytes(model.draft_path, config.max_t);
+    const uint64_t kv = estimate_kv_vram_bytes(model.context_length);
+    const uint64_t arena = engine.estimate_gguf_workspace(config.max_t);
+    // The transient repack buffer is gone before the arena, KV, draft and projector are loaded.
+    pre_plan.add_vram_local = std::max(weight_peak, sum_bytes({weights, delta, arena, kv, draft,
+                                                             projector_plan.add_vram_local}));
+    const uint64_t pinned = 2ull * config.max_t * H * sizeof(float) + 2 * sizeof(int) + 16 * sizeof(int);
+    pre_plan.add_host_ram = sum_bytes({pinned, delta, projector_plan.add_host_ram});
+    return check_memory_admission(live, pre_plan, error);
+  }
+
+  bool activate_projector(const rdna4::ProjectorConfig& projector, const rdna4::AdmissionRequest& plan,
+                          std::string& error) {
+    using namespace rdna4;
+    if (!engine.weights().is_gguf || !engine.weights().embed.is_bf16) {
+      error = "Image projection requires a compatible GGUF decoder";
+      return false;
+    }
+    const auto pre_activate_mem = query_mem_stats();
+    if (!check_post_load_residency(pre_activate_mem, plan, error) ||
+        !check_memory_admission(pre_activate_mem, plan, error) || !vision_->activate(error) ||
+        !check_hip(hipDeviceSynchronize(), "hipDeviceSynchronize after projector activation", error) ||
+        !check_post_load_residency(query_mem_stats(), plan, error)) return false;
+    const auto& info = vision_->info();
+    auto mib = [](const VisionMemoryEstimate& m) {
+      return (static_cast<double>(m.vram_local) + m.host_ram) / 1048576.0;
+    };
+    std::printf("[VISION] loaded %s (arch=%s, device=%s, out_dim=%u, weights=%.1f MiB, peak=%.1f MiB)\n",
+                projector.path.c_str(), info.projector_name.c_str(), plan.device_label.c_str(),
+                info.output_width, mib(info.weights), mib(info.total_peak));
+    return true;
+  }
+
+  struct Projection {
+    std::vector<uint32_t> chunk_rows;
+    std::shared_ptr<const rdna4::ProjectedImage> image;
+    size_t bytes() const { return image->raw_bytes.size() + image->fp32.size() * sizeof(float); }
+  };
+  std::shared_ptr<const rdna4::ProjectedImage> project_image(
+      const std::vector<uint8_t>& bytes, const std::vector<uint32_t>& indices,
+      const rdna4::VisionPreparedPrompt& prepared, std::string& error);
+
+  std::unique_ptr<rdna4::VisionSession> vision_;
+  std::list<Projection> projections_;
+  size_t projection_bytes_ = 0;
   bool engine_started_ = false;
 };
+
+std::shared_ptr<const rdna4::ProjectedImage> EngineSession::project_image(
+    const std::vector<uint8_t>& bytes, const std::vector<uint32_t>& indices,
+    const rdna4::VisionPreparedPrompt& prepared, std::string& error) {
+  using namespace rdna4;
+  uint64_t digest = 14695981039346656037ull;
+  for (uint8_t byte : bytes) digest = (digest ^ byte) * 1099511628211ull;
+  std::vector<uint32_t> chunk_rows;
+  int rows = 0;
+  for (uint32_t ci : indices) {
+    chunk_rows.push_back(prepared.chunks[ci].rows);
+    rows += static_cast<int>(prepared.chunks[ci].rows);
+  }
+  for (auto it = projections_.begin(); it != projections_.end(); ++it) {
+    if (it->image->digest == digest && it->chunk_rows == chunk_rows && it->image->raw_bytes == bytes) {
+      projections_.splice(projections_.begin(), projections_, it);
+      return projections_.front().image;
+    }
+  }
+
+  // Each tile borrows the DLL's output until the next encode. Give all tiles
+  // one immutable owner, so the source row uniquely identifies the tile too.
+  auto image = std::make_shared<ProjectedImage>();
+  image->digest = digest;
+  image->raw_bytes = bytes;
+  image->width = H;
+  image->rows = rows;
+  image->fp32.reserve(size_t(rows) * H);
+  for (uint32_t ci : indices) {
+    std::span<const float> values;
+    if (!vision_->encode(ci, values, error)) return {};
+    if (!values.data() || values.size() != size_t(prepared.chunks[ci].rows) * H ||
+        !std::all_of(values.begin(), values.end(), [](float x) { return std::isfinite(x); })) {
+      error = "Invalid projector output size or non-finite image embedding";
+      return {};
+    }
+    image->fp32.insert(image->fp32.end(), values.begin(), values.end());
+  }
+  // Limit retained host storage independently of the model's image resolution.
+  // Oversized projections still work and remain pinned by their request and KV spans.
+  constexpr size_t cache_limit = 256ull << 20;
+  Projection entry{std::move(chunk_rows), image};
+  if (entry.bytes() <= cache_limit) {
+    while (projections_.size() >= 8 || projection_bytes_ > cache_limit - entry.bytes()) {
+      projection_bytes_ -= projections_.back().bytes();
+      projections_.pop_back();
+    }
+    projections_.push_front(std::move(entry));
+    projection_bytes_ += projections_.front().bytes();
+  }
+  return image;
+}
+
+bool EngineSession::prepare_multimodal(const rdna4::RenderedPrompt& prompt,
+                                       const std::vector<rdna4::MultimodalImageInput>& images,
+                                       rdna4::EncodedPrompt& out, std::string& error, bool& is_client_error) {
+  using namespace rdna4;
+  out = {};
+  error.clear();
+  is_client_error = false;
+  if (!vision_) return ModelSession::prepare_multimodal(prompt, images, out, error, is_client_error);
+  struct ClearRequest {
+    VisionSession& session;
+    ~ClearRequest() { session.clear_request(); }
+  } guard{*vision_};
+  auto fail = [&](const char* message, bool client = false) {
+    error = message;
+    is_client_error = client;
+    return false;
+  };
+  if (images.empty() || prompt.sites.size() != images.size())
+    return fail("Number of rendered image sites does not match input images", true);
+
+  const std::string_view text = prompt.text;
+  std::vector<VisionInputPart> parts;
+  size_t cursor = 0;
+  for (size_t i = 0; i < prompt.sites.size(); ++i) {
+    const auto& site = prompt.sites[i];
+    if (site.image_index != i || site.byte_begin < cursor || site.byte_end <= site.byte_begin ||
+        site.byte_end > text.size()) return fail("Invalid rendered image site", true);
+    if (site.byte_begin > cursor) parts.push_back(VisionInputPart::text(text.substr(cursor, site.byte_begin - cursor)));
+    parts.push_back(VisionInputPart::image(images[site.image_index].bytes));
+    cursor = site.byte_end;
+  }
+  if (cursor < text.size()) parts.push_back(VisionInputPart::text(text.substr(cursor)));
+
+  VisionPreparedPrompt prepared;
+  if (!vision_->prepare(parts, prepared, error)) {
+    is_client_error = invalid_image_error(error);
+    return false;
+  }
+  // The ABI tokenizes without implicit BOS/EOS. Reserve the same single BOS as encode(prompt, true).
+  if (prepared.rows >= static_cast<uint64_t>(engine.max_ctx() - 1)) return fail("context full", true);
+  struct Layout {
+    std::vector<uint32_t> indices;
+    std::shared_ptr<const ProjectedImage> image;
+    uint32_t row0 = 0;
+  };
+  std::vector<Layout> layouts(images.size());
+  for (uint32_t ci = 0; ci < prepared.chunks.size(); ++ci) {
+    const auto& chunk = prepared.chunks[ci];
+    if (chunk.flags || !chunk.rows || chunk.position_advance != chunk.rows)
+      return fail("Unsupported projector chunk capabilities or position advance");
+    if (chunk.kind == VisionChunk::Kind::Text) {
+      if (chunk.token_ids.size() != chunk.rows ||
+          !std::all_of(chunk.token_ids.begin(), chunk.token_ids.end(), [](int id) { return id >= 0 && id < VOCAB; }))
+        return fail("Invalid projector text chunk or token ID");
+    } else if (chunk.kind == VisionChunk::Kind::Image && chunk.image_index < layouts.size()) {
+      layouts[chunk.image_index].indices.push_back(ci);
+    } else {
+      return fail("Invalid projector chunk kind or image index");
+    }
+  }
+  for (const auto& layout : layouts)
+    if (layout.indices.empty()) return fail("Projector omitted an input image");
+
+  EncodedPrompt encoded;
+  encoded.ids.reserve(prepared.rows + 1);
+  encoded.ids.push_back(tokenizer.bos_id());
+  for (const auto& chunk : prepared.chunks) {
+    if (chunk.kind == VisionChunk::Kind::Text) {
+      encoded.ids.insert(encoded.ids.end(), chunk.token_ids.begin(), chunk.token_ids.end());
+      continue;
+    }
+    auto& layout = layouts[chunk.image_index];
+    if (!layout.image) {
+      layout.image = project_image(images[chunk.image_index].bytes, layout.indices, prepared, error);
+      if (!layout.image) {
+        is_client_error = invalid_image_error(error);
+        return false;
+      }
+    }
+    encoded.image_spans.push_back({static_cast<uint32_t>(encoded.ids.size()), chunk.rows, layout.row0, layout.image});
+    encoded.ids.insert(encoded.ids.end(), chunk.rows, kImageRow);
+    layout.row0 += chunk.rows;
+  }
+  out = std::move(encoded);
+  return true;
+}
 
 uint64_t fnv64_ids(const std::vector<int>& v) {
   uint64_t h = 14695981039346656037ull;
@@ -149,22 +429,35 @@ void write_f32_file(const std::string& path, const float* data, size_t n) {
   }
   f.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(n * sizeof(float)));
 }
-} // namespace
 
-int main(int argc, char** argv) {
-  rdna4::EngineConfig cfg;
-  std::string exe_path = argv[0];
-  size_t slash = exe_path.find_last_of("\\/");
-  if (slash != std::string::npos) {
-    cfg.hsaco_path = exe_path.substr(0, slash + 1) + "rdna4_kernels.hsaco";
+std::vector<rdna4::MultimodalImageInput> read_images(const std::vector<std::string>& paths,
+                                                    const rdna4::ModelEntryConfig& model) {
+  if (!model.projector) throw std::invalid_argument("selected model has no image projector configured");
+  if (paths.size() > size_t(model.projector->max_images)) throw std::invalid_argument("too many --image files");
+  std::vector<rdna4::MultimodalImageInput> images;
+  for (const auto& path : paths) {
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file) throw std::runtime_error("Cannot open image: " + path);
+    const auto size = static_cast<std::streamoff>(file.tellg());
+    if (size <= 0 || static_cast<uint64_t>(size) > model.projector->max_image_bytes)
+      throw std::invalid_argument("Image is empty or exceeds max_image_bytes: " + path);
+    auto& bytes = images.emplace_back().bytes;
+    bytes.resize(static_cast<size_t>(size));
+    if (!file.seekg(0).read(reinterpret_cast<char*>(bytes.data()), size))
+      throw std::runtime_error("Cannot read image: " + path);
   }
+  return images;
+}
 
+struct CommandLine {
+  rdna4::EngineConfig cfg;
   std::string ids_str;
   std::string prompt_str;
   std::string tokenizer_path;
   std::optional<std::string> models_config_path;
   std::optional<std::string> model_id;
-  bool explicit_model_path = false;
+  std::optional<rdna4::ProjectorConfig> projector;
+  std::vector<std::string> image_paths;
   std::string dump_logits_path;
   std::string needles_str = "16,80";
   int max_new = 0;
@@ -182,6 +475,18 @@ int main(int argc, char** argv) {
   bool gate_no_basic = false;
   bool gate_no_tools = false;
 
+  std::optional<int> parse(int argc, char** argv);
+  int run();
+};
+
+std::optional<int> CommandLine::parse(int argc, char** argv) {
+  std::string exe_path = argv[0];
+  size_t slash = exe_path.find_last_of("\\/");
+  if (slash != std::string::npos) {
+    cfg.hsaco_path = exe_path.substr(0, slash + 1) + "rdna4_kernels.hsaco";
+  }
+  bool explicit_model_path = false;
+  bool explicit_device = false;
   for (int i = 1; i < argc; i++) {
     std::string a = argv[i];
     auto next = [&]() -> const char* {
@@ -193,6 +498,33 @@ int main(int argc, char** argv) {
       explicit_model_path = true;
     } else if (a == "--model-id") model_id = next();
     else if (a == "--models-config") models_config_path = next();
+    else if (a == "--image") image_paths.emplace_back(next());
+    else if (a == "--mmproj" || a == "--mmproj-device" || a == "--mmproj-threads" ||
+             a == "--image-min-tokens" || a == "--image-max-tokens") {
+      if (!projector) projector.emplace();
+      std::string_view value = next();
+      if (a == "--mmproj") {
+        projector->path = value;
+      } else if (a == "--mmproj-device") {
+        if (value == "cpu") projector->device = rdna4::ProjectorDevice::CPU;
+        else if (value == "gpu") projector->device = rdna4::ProjectorDevice::GPU;
+        else {
+          std::fprintf(stderr, "--mmproj-device must be cpu or gpu\n");
+          return 1;
+        }
+        explicit_device = true;
+      } else {
+        int n = 0;
+        auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), n);
+        if (ec != std::errc{} || end != value.data() + value.size() || n <= 0) {
+          std::fprintf(stderr, "%s requires a positive integer\n", a.c_str());
+          return 1;
+        }
+        if (a == "--mmproj-threads") projector->threads = n;
+        else if (a == "--image-min-tokens") projector->image_min_tokens = n;
+        else projector->image_max_tokens = n;
+      }
+    }
     else if (a == "--tokenizer") tokenizer_path = next();
     else if (a == "--hsaco") cfg.hsaco_path = next();
     else if (a == "--draft") cfg.draft_path = next();
@@ -206,6 +538,16 @@ int main(int argc, char** argv) {
     else if (a == "--no-spec") cfg.use_spec = false;
     else if (a == "--max-ctx") cfg.max_ctx = std::atoi(next());
     else if (a == "--init-kv") cfg.initial_kv_tokens = std::atoi(next());
+    else if (a == "--context-cache-mib") {
+      std::string_view value = next();
+      int mib = 0;
+      auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), mib);
+      if (ec != std::errc{} || end != value.data() + value.size() || mib < 0) {
+        std::fprintf(stderr, "--context-cache-mib requires a nonnegative integer\n");
+        return 1;
+      }
+      cfg.context_cache_mib = mib;
+    }
     else if (a == "--fp32-scales") cfg.fp32_q4_scales = true;
     else if (a == "--no-graphs") cfg.use_graphs = false;
     else if (a == "--ids") ids_str = next();
@@ -236,12 +578,19 @@ int main(int argc, char** argv) {
                   "  --model PATH          (also --model-dir, default %s)\n"
                   "  --model-id NAME       (exact single-model ID, defaults to model path stem)\n"
                   "  --models-config PATH  (JSON registry with per-model overrides)\n"
+                  "  --mmproj PATH         (single-model image projector)\n"
+                  "  --mmproj-device cpu|gpu (required with --mmproj)\n"
+                  "  --mmproj-threads N    (projector threads, default 4)\n"
+                  "  --image-min-tokens N  (minimum projected rows per image)\n"
+                  "  --image-max-tokens N  (maximum projected rows per image)\n"
+                  "  --image PATH          (repeatable, images in order before --prompt TEXT)\n"
                   "  --serve               (start OpenAI-compatible HTTP server)\n"
                   "  --lazy-load           (with --serve, load on first request)\n"
                   "  --hsaco PATH          (default rdna4_kernels.hsaco next to exe)\n"
                   "  --weight-delta FILE   (optional Glimmer GGUF projection or residual sidecar)\n"
                   "  --max-ctx N           (default %d)\n"
                   "  --init-kv N           (default 16384)\n"
+                  "  --context-cache-mib N (inactive chat cache in host RAM, default 2304, 0 disables)\n"
                   "  --fp32-scales         (store ternary/q4 scales in FP32 instead of FP16)\n"
                   "  --ids id0,id1,...     (token IDs for forward/generate)\n"
                   "  --prompt TEXT         (plain chat user prompt using native C++ tokenizer/template)\n"
@@ -263,7 +612,27 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "Use either --models-config or --model/--model-id\n");
     return 1;
   }
+  if (models_config_path && projector) {
+    std::fprintf(stderr, "Use either --models-config or single-model --mmproj options\n");
+    return 1;
+  }
+  if (projector && projector->path.empty()) {
+    std::fprintf(stderr, "Projector options require --mmproj PATH\n");
+    return 1;
+  }
+  if (projector && !explicit_device) {
+    std::fprintf(stderr, "--mmproj requires --mmproj-device cpu|gpu\n");
+    return 1;
+  }
+  if (!image_paths.empty() && prompt_str.empty()) {
+    std::fprintf(stderr, "--image requires --prompt TEXT\n");
+    return 1;
+  }
+  return std::nullopt;
+}
 
+int CommandLine::run() {
+  std::vector<rdna4::MultimodalImageInput> images;
   const bool need_tokenizer = serve_mode || quality_gate || !prompt_str.empty() || verify_spec_exact;
   const bool has_diagnostics = quality_gate || !prompt_str.empty() || !ids_str.empty() ||
                                profile_mode || bench_draft_mode || verify_spec_exact;
@@ -287,14 +656,45 @@ int main(int argc, char** argv) {
       rdna4::json::Value msgs = rdna4::json::Value::array();
       rdna4::json::Value m = rdna4::json::Value::object();
       m.set("role", "user");
-      m.set("content", prompt_str);
+      if (images.empty()) {
+        m.set("content", prompt_str);
+      } else {
+        // The renderer needs only the ordered sites. Supply file bytes directly to the projector.
+        auto content = rdna4::json::Value::array();
+        for (size_t i = 0; i < images.size(); ++i)
+          content.push_back(rdna4::json::Value::object({{"type", "image"}}));
+        content.push_back(rdna4::json::Value::object({{"type", "text"}, {"text", prompt_str}}));
+        m.set("content", std::move(content));
+      }
       msgs.push_back(std::move(m));
       req.set("messages", std::move(msgs));
-      std::string rendered = rdna4::render_plain(req);
-      std::vector<int> ids = tok.encode(rendered, true);
       int n_gen = max_new > 0 ? max_new : 128;
       rdna4::Engine::GenStats st;
-      std::vector<int> out = eng.generate_greedy(ids, n_gen, &st);
+      std::vector<int> out;
+      if (images.empty()) {
+        std::string rendered = rdna4::render_plain(req);
+        std::vector<int> ids = tok.encode(rendered, true);
+        out = eng.generate_greedy(ids, n_gen, &st);
+      } else {
+        auto rendered = rdna4::render_plain_multimodal(req, session.media_marker());
+        rdna4::EncodedPrompt encoded;
+        std::string error;
+        bool client_error = false;
+        if (!session.prepare_multimodal(rendered, images, encoded, error, client_error))
+          throw std::runtime_error(error);
+        rdna4::GenRequest gen;
+        gen.prompt_ids = std::move(encoded.ids);
+        gen.image_spans = std::move(encoded.image_spans);
+        gen.max_new = n_gen;
+        gen.external = false;
+        auto result = session.generate(std::move(gen));
+        out = std::move(result.out_ids);
+        st.cached = result.cached_tokens;
+        st.prompt_tokens = result.prompt_tokens;
+        st.gen_tokens = static_cast<int>(out.size());
+        st.prefill_ms = result.prefill_ms;
+        st.decode_ms = result.decode_ms;
+      }
       std::printf("[GEN] prompt=%d gen=%d prefill=%.1fms (%.0f tok/s) decode=%.1fms (%.2f tok/s)\n",
                   st.prompt_tokens, st.gen_tokens, st.prefill_ms, st.prefill_tps(), st.decode_ms, st.decode_tps());
       std::printf("OUT_TEXT:\n%s\n", tok.decode(out, true).c_str());
@@ -431,6 +831,7 @@ int main(int argc, char** argv) {
     defaults.use_spec = cfg.use_spec;
     defaults.use_graphs = cfg.use_graphs;
     defaults.sampling_defaults = serve_defaults;
+    defaults.projector = projector;
 
     auto registry = [&] {
       if (models_config_path) return rdna4::load_models_config(*models_config_path, defaults);
@@ -438,6 +839,7 @@ int main(int argc, char** argv) {
       defaults.model_path = cfg.model_dir;
       return rdna4::ModelRegistryConfig({defaults});
     }();
+    if (!image_paths.empty()) images = read_images(image_paths, registry.default_model());
     rdna4::ModelManager manager(std::move(registry), [&](const rdna4::ModelEntryConfig& model,
                                                         std::string& error) -> std::unique_ptr<rdna4::ModelSession> {
       auto session = std::make_unique<EngineSession>();
@@ -482,4 +884,12 @@ int main(int argc, char** argv) {
     return 1;
   }
   return rc;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+  CommandLine options;
+  if (auto result = options.parse(argc, argv)) return *result;
+  return options.run();
 }

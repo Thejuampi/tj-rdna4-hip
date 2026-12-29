@@ -1486,6 +1486,15 @@ attention_vt_sk(const float* __restrict__ Q,
   }
 }
 
+namespace r3 {
+// Keep FP32 rounding and prevent reuse across expressions that have
+// different contraction requirements. This emits no GPU instruction.
+__device__ __forceinline__ float keep_f32(float v) {
+  asm("" : "+v"(v));
+  return v;
+}
+} // namespace r3
+
 #include "longctx_attn.hip"
 
 // Multi-query tiled prefill attention (16 queries x 32 keys per wave).
@@ -2104,11 +2113,11 @@ r3_attn_full256_q8(const float* Q, const int8_t* Kb, const int8_t* Vtp,
                                  tok, blockIdx.x & 1, 0, pos + tok, 0, T, prefix);
 }
 
-template<bool Gated>
+template<bool Gated, typename Out>
 __device__ __forceinline__ void merge_gqa(const float* __restrict__ pacc,
                                           const float* __restrict__ pm,
                                           const float* __restrict__ pl,
-                                          float* __restrict__ out, int T, int S,
+                                          Out* __restrict__ out, int T, int S,
                                           const float* __restrict__ gate) {
   __shared__ float sh_w[128], sh_l[128], wave_max[4];
   __shared__ int wave_end[4];
@@ -2117,9 +2126,10 @@ __device__ __forceinline__ void merge_gqa(const float* __restrict__ pacc,
   const int64_t o_base = base * HD + d, o_stride = stride * HD;
 
   auto store = [&](float value) {
-    // Round the attention result before multiplying, as in sigmoid_mul.
+    // Round the attention result before sig_mul_f16's original expression.
+    if constexpr (std::is_same_v<Out, _Float16>) value = r3::keep_f32(value);
     if constexpr (Gated) value *= 1.f / (1.f + expf(-gate[o_base]));
-    out[o_base] = value;
+    out[o_base] = (Out)value;
   };
 
   // The 128 threads cover every split. Each wave reports its first empty
@@ -2173,6 +2183,12 @@ extern "C" __global__ void attention_merge_gqa(const float* pacc, const float* p
 
 extern "C" __global__ void raw_merge_gate(const float* pacc, const float* pm, const float* pl,
                                           float* out, int T, int S, const float* gate) {
+  merge_gqa<true>(pacc, pm, pl, out, T, S, gate);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+ver16_merge_gate(const float* pacc, const float* pm, const float* pl,
+                 _Float16* out, int T, int S, const float* gate) {
   merge_gqa<true>(pacc, pm, pl, out, T, S, gate);
 }
 

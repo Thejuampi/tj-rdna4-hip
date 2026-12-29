@@ -2,7 +2,68 @@
 
 Use the original Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS GGUF with `--model` and `--no-spec`. Omit `--draft`, `--models-config`, and `--weight-delta`. The startup log should show `draft=none, spec=off`. Build the executable and `rdna4_kernels.hsaco` together. An old module expects 256 threads for every matrix-vector product.
 
-## Selecting which weight reads to cache
+## Raw attention projections after v0.7.0
+
+**Raw prose decode rose from 45.052 to 45.591 tok/s (+1.20%).** The candidate won 3 of 3 pairs of fresh CLI launches. All six runs produced the same 256-token passage from a 183-token prompt. Median time per decoded token fell from 22.196 to 21.934 ms across the 255 steps after prefill. The comparison used the v0.7.0 kernels and the same local host changes on both sides, apart from the new launches.
+
+The one-token graph went from **787 to 631 kernel launches** (−19.8%). Each of the 52 layers saves three launches.
+
+- Q runs alongside K and the attention gate runs alongside V. Each workgroup still writes one 128-row tile of one split into the existing buffers. Both projections share an input. The FP32 dot products keep the original lanes and split boundaries.
+- The kernel that normalizes Q and K and writes the cache now reads those partial sums directly. For sliding attention it reproduces the original reduction order in each wave and rounds both rotary products to FP32 separately. Letting the compiler combine a product and an addition changed scores even when the winning token stayed the same.
+
+This path requires unpatched one-token GGUF decode, Q8_0 K and V weights and no draft features. Prefill and verification keep their existing paths. The context capacity is unchanged.
+
+### Decode through 80,000 tokens
+
+Each row uses six pairs of 32 greedy steps with a shared prefilled prefix. The graphs rotated order between rounds. Longer prompts included synthetic logbook entries. Throughput is the reciprocal of the median time per step. Gain compares these throughputs. The paired median compares runs in the same round before taking the median. These measures can differ as clocks and desktop load vary.
+
+| Starting tokens | v0.7.0 tok/s | Updated tok/s | Gain | Median gain per pair | Faster runs |
+|---:|---:|---:|---:|---:|---:|
+| 256 | 45.75 | 46.30 | +1.19% | +0.83% | 4/6 |
+| 2,047 | 45.43 | 45.99 | +1.22% | +1.35% | 6/6 |
+| 2,303 | 44.99 | 45.48 | +1.07% | +1.69% | 5/6 |
+| 16,384 | 44.77 | 45.42 | +1.45% | +1.04% | 5/6 |
+| 40,960 | 43.85 | 44.39 | +1.24% | +1.66% | 5/6 |
+| 79,968 | 41.93 | 42.33 | +0.94% | +0.77% | 6/6 |
+
+A separate screen at 256 and 79,968 tokens used 12 pairs at each position. It measured 45.87 → 46.54 tok/s and 43.46 → 43.92 tok/s, respectively. Including that screen, the combined change won **54 of 60** pairs against v0.7.0. Compared with pairing the projections alone, adding the fused normalization won 41 of 60, with a median incremental gain of 0.24% per pair. The 79,968-token runs stopped at exactly 80,000 tokens.
+
+### Output checks
+
+The six-position sweep matched all 192 IDs and all 202,048 FP32 logits per step. Independent replay matched 538 raw trace steps and 96 attention outputs against the saved reference traces used for v0.7.0. Across these checks, **826 IDs and 166,891,648 scores matched bit for bit**. The 538-step trace matched again with HIP graphs disabled.
+
+The `--optimized` GGML checker now compares all 104 projection pairs before any sums can hide a difference. All **2,396,160 FP32 partials** matched the separate kernels. It also checks Q, gate, keys, values and scales for both attention paths at 12 positions through 79,999. All 13 sampled GGML formats, 12 token-selection cases and six task checks passed. Retrieval prompts contained 16,506 and 79,194 tokens.
+
+### Radeon GPU Profiler comparison
+
+Two captures per build used the same short prompt. Each trace started at dispatch 6,600 and covered one graph's worth of dispatches, which can cross a token boundary. Values are the mean of the two captures per build. Timing ran with profiling disabled.
+
+| AMD hardware counter | v0.7.0 | Updated |
+|---|---:|---:|
+| Memory unit busy | 93.14% | 89.51% |
+| Memory unit stalled | 12.64% | 14.08% |
+| L2 cache hit | 69.35% | 69.36% |
+| Video memory fetched | 10.095 GB | 10.118 GB |
+| Video memory written | 0.078 GB | 0.107 GB |
+
+The profiles show nearly unchanged read traffic and more time stalled on memory. The measured improvement coincides with fewer launches. The counters do not show a bandwidth saving. Both builds reported zero PCIe bytes during these captures. The profiler restored GPU clocks after each capture.
+
+## Capture a hardware profile
+
+On Windows 11, extract the [AMD Radeon Developer Tool Suite](https://gpuopen.com/rgp/) and set `$rdp` to the [Radeon Developer Panel CLI](https://gpuopen.com/manuals/rdp_manual/radeon_developer_panel_cli/) executable. Use the same HIP runtime path as for the engine. Run one model process at a time. Each capture needs a new output name.
+
+```powershell
+$rdp = 'path\to\RadeonDeveloperPanelCLI.exe'
+$model = 'path\to\Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf'
+python tests\profile_raw.py capture --rdp $rdp --model $model --exe build\tj-rdna4-hip.exe --out build\decode.rgp
+python tests\profile_raw.py report build\decode.rgp
+```
+
+Open the `.rgp` file in Radeon GPU Profiler to inspect individual dispatches. The report command accepts multiple traces and runs without a GPU. It reads uncompressed AMD RDF v3 counter chunks produced by RDP CLI 1.0, summing hits and requests or cycle counts before computing each ratio. The adjacent `.rdp.log` records the capture status and clock restoration.
+
+Keep traces local if they contain machine details or private paths. The defaults use the bundled short prompt, with `--no-spec` and no weight patch. For v0.7.0 pass `--count 787`. The new default is 631. Adjust `--start` and `--count` if the graph or the model loading sequence changes. Check the timeline after changing these values. The engine's `--profile` mode synchronizes after each launch and measures a different execution path.
+
+## Selecting which weight reads to cache in v0.7.0
 
 **Raw prose decode improved from 44.917 to 45.973 tok/s (+2.35%)** with the original model and speculation disabled. All three pairs of fresh CLI launches favored the update. The same 183-token prompt produced identical 256-token output on all six runs. The v0.6.0 kernels measured 44.907–45.160 tok/s in this session. The updated kernels measured 45.909–46.074 tok/s. Compare the builds within a session because GPU clocks and desktop load vary.
 
@@ -39,21 +100,6 @@ Two captures per build used the same host executable, prompt and dispatch range.
 | Video memory written | 0.098 GB | 0.078 GB |
 
 Memory busy time includes stalls. Both updated captures reported zero LDS bank conflicts. Because the load hints leave shared-memory access unchanged, we excluded this reading from the comparison. Both pairs showed fewer bytes fetched and fewer cycles stalled on memory with the update. The profiler changes GPU clocks during collection, so the throughput tests run separately with profiling disabled.
-
-### Capture a hardware profile
-
-On Windows 11, extract the [AMD Radeon Developer Tool Suite](https://gpuopen.com/rgp/) and set `$rdp` to the [Radeon Developer Panel CLI](https://gpuopen.com/manuals/rdp_manual/radeon_developer_panel_cli/) executable. Use the same HIP runtime path as for the engine. Run one model process at a time. Each capture needs a new output name.
-
-```powershell
-$rdp = 'path\to\RadeonDeveloperPanelCLI.exe'
-$model = 'path\to\Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf'
-python tests\profile_raw.py capture --rdp $rdp --model $model --exe build\tj-rdna4-hip.exe --out build\decode.rgp
-python tests\profile_raw.py report build\decode.rgp
-```
-
-Open the `.rgp` file in Radeon GPU Profiler to inspect individual dispatches. The report command accepts multiple traces and runs without a GPU. It reads uncompressed AMD RDF v3 counter chunks produced by RDP CLI 1.0, summing hits and requests or cycle counts before computing each ratio. The adjacent `.rdp.log` records the capture status and clock restoration.
-
-Keep traces local if they contain machine details or private paths. The defaults use the bundled short prompt, with `--no-spec` and no weight patch. Adjust `--start` and `--count` if the graph or the model loading sequence changes. Check the timeline after changing these values. The engine's `--profile` mode synchronizes after each launch and measures a different execution path.
 
 ## Streaming weight reads and attention scheduling in v0.6.0
 
@@ -130,8 +176,8 @@ Run from the optimized project root, with `tokenizer.json` beside the model. Poi
 ```powershell
 $model = 'path\to\Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf'
 $dll = 'path\to\ggml-base.dll'
-$base = '.\build\reference-v0.6.0'
-git worktree add --detach $base v0.6.0
+$base = '.\build\reference-v0.7.0'
+git worktree add --detach $base v0.7.0
 $trace = ".\build\raw\trace-$([guid]::NewGuid()).bin"
 & "$base\build.ps1" -OutDir build
 .\build.ps1 -OutDir build\raw
@@ -147,10 +193,10 @@ $new = '.\build\raw\rdna4_kernels.hsaco'
 $attention = "$trace.attention"
 .\build\raw\check_decode.exe $model $old --record $attention --attention
 .\build\raw\check_decode.exe $model $new --compare $attention --attention
-.\build\raw\tj-rdna4-hip.exe --model $model --no-spec --quality-gate --needles 16,80
+.\build\raw\tj-rdna4-hip.exe --model $model --no-spec --quality-gate --needles 16,77
 .\tests\bench_raw.ps1 -Model $model -Reference "$base\build\tj-rdna4-hip.exe" -Candidate '.\build\raw\tj-rdna4-hip.exe' -Pairs 3
 ```
 
 The CLI benchmark runs one process at a time, reversing the order each pair. It rejects loop recovery, early termination and changed text. The full-logit test copies scores to the host on every step and is intentionally separate from timing.
 
-These commands compare a clean v0.6.0 checkout with the current build. The seven-position sweeps used a separate experimental harness with both graphs resident on one GPU.
+These commands compare a clean v0.7.0 checkout with the current build. The context sweeps used a separate experimental harness with the graphs resident on one GPU. Needle depths are approximate. The 77K setting leaves room for the prompt wrapper below 80,000 tokens.

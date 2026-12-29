@@ -4,6 +4,7 @@
 #include <cctype>
 #include <charconv>
 #include <ctime>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string_view>
@@ -97,24 +98,69 @@ bool is_truthy(const json::Value* v) {
   return false;
 }
 
-std::string render_content(const json::Value* content) {
-  if (!content || content->is_null()) return "";
-  if (content->is_string()) return esc(content->as_string());
+bool is_image_part(const json::Value& part) {
+  const auto* type = part.get("type");
+  if (!type || !type->is_string()) return false;
+  const auto& name = type->as_string();
+  return name == "image_url" || name == "input_image" || name == "image";
+}
+
+size_t count_images(const json::Value& content) {
+  if (!content.is_array()) return is_image_part(content) ? 1 : 0;
+  size_t count = 0;
+  for (const auto& part : content.as_array()) count += count_images(part);
+  return count;
+}
+
+// Keep markers out of all text transformations, including those on the first
+// system message. Each run is flattened before escaping, as in the text API.
+RenderedPrompt render_content(const json::Value* content, std::optional<std::string_view> marker,
+                              bool* has_strength = nullptr) {
+  RenderedPrompt body;
+  if (!content || content->is_null()) return body;
+  auto append_text = [&](const std::string& raw) {
+    std::string text = esc(raw);
+    if (has_strength) {
+      text = replace_all(std::move(text), "Reasoning effort", "Reasoning strength");
+      text = replace_all(std::move(text), "Reasoning Effort", "Reasoning Strength");
+      text = replace_all(std::move(text), "reasoning effort", "reasoning strength");
+      text = replace_all(std::move(text), "REASONING EFFORT", "REASONING STRENGTH");
+      if (ascii_lower(text).find("reasoning strength:") != std::string::npos) *has_strength = true;
+    }
+    body.text.append(text);
+  };
   if (content->is_array()) {
-    std::string out;
+    std::string run;
     for (const auto& part : content->as_array()) {
-      std::string pt = part.get_str("type", "");
-      if (pt == "image" || pt == "input_image" || pt == "image_url") {
-        out.append("<|patch|>");
-      } else if (pt == "video" || pt == "input_video" || pt == "video_url") {
-        out.append("<|video|>");
-      } else if (pt == "text" || pt == "input_text" || pt == "output_text") {
-        out.append(esc(part.get_str("text", "")));
+      if (marker && is_image_part(part)) {
+        append_text(run);
+        run.clear();
+        const auto begin = body.text.size();
+        body.text.append(*marker);
+        body.sites.push_back({begin, body.text.size(), body.sites.size()});
+      } else if (const auto* text = part.get("text"); text && text->is_string()) {
+        run.append(text->as_string());
       }
     }
-    return out;
+    append_text(run);
+  } else if (content->is_string()) {
+    append_text(content->as_string());
+  } else {
+    if (marker && is_image_part(*content)) {
+      throw std::invalid_argument("Image parts must be inside a message content array");
+    }
+    append_text(value_to_jinja_str(*content));
   }
-  return esc(value_to_jinja_str(*content));
+  return body;
+}
+
+void append_body(RenderedPrompt& prompt, const RenderedPrompt& body) {
+  const auto offset = prompt.text.size();
+  const auto first_image = prompt.sites.size();
+  prompt.text.append(body.text);
+  for (const auto& site : body.sites) {
+    prompt.sites.push_back({offset + site.byte_begin, offset + site.byte_end, first_image + site.image_index});
+  }
 }
 
 std::string render_atem(const json::Value& tc) {
@@ -309,45 +355,26 @@ std::string render_valid_recipients(const json::Value::Array* tools) {
   return trim_ws(out);
 }
 
-// Preprocess messages matching local_chat.py::render_plain and muse_tools.py::render:
-// - flatten list content to "".join(i.get("text", "") for i in content)
-// - parse JSON string tool_calls[k].function.arguments into JSON objects
-json::Value::Array preprocess_messages(const json::Value& req) {
-  const json::Value* msgs_v = req.get("messages");
-  if (!msgs_v || !msgs_v->is_array()) {
-    throw std::runtime_error("Request missing 'messages' array");
-  }
-  json::Value::Array out;
-  out.reserve(msgs_v->as_array().size());
-  for (const auto& orig : msgs_v->as_array()) {
-    json::Value m = orig;
-    if (const json::Value* c = m.get("content"); c && c->is_array()) {
-      std::string flat;
-      for (const auto& item : c->as_array()) {
-        if (item.is_object()) {
-          flat.append(item.get_str("text", ""));
-        }
-      }
-      m.set("content", json::Value(std::move(flat)));
-    }
-    if (json::Value* tcs = m.get("tool_calls"); tcs && tcs->is_array()) {
-      for (auto& call : tcs->as_array()) {
-        if (json::Value* fn = call.get("function"); fn && fn->is_object()) {
-          if (const json::Value* args = fn->get("arguments"); args && args->is_string()) {
-            fn->set("arguments", json::parse(args->as_string()));
-          }
+// Only tool arguments need a mutable copy. Keep large image payloads borrowed.
+json::Value::Array preprocess_tool_calls(const json::Value::Array& messages) {
+  json::Value::Array out(messages.size());
+  for (size_t i = 0; i < messages.size(); ++i) {
+    const auto* tcs = messages[i].get("tool_calls");
+    if (!tcs || !tcs->is_array()) continue;
+    out[i] = *tcs;
+    for (auto& call : out[i].as_array()) {
+      if (json::Value* fn = call.get("function"); fn && fn->is_object()) {
+        if (const json::Value* args = fn->get("arguments"); args && args->is_string()) {
+          fn->set("arguments", json::parse(args->as_string()));
         }
       }
     }
-    out.push_back(std::move(m));
   }
   return out;
 }
 
-std::string render_template_core(const json::Value& req,
-                                 const json::Value* tools_ptr,
-                                 bool add_generation_prompt,
-                                 bool include_local_date) {
+RenderedPrompt render_template_core(const json::Value& req, bool with_tools, bool include_local_date,
+                                    std::optional<std::string_view> marker = std::nullopt) {
   std::string eff = effort(req);
   int strength = 0;
   if (eff == "low") strength = 8;
@@ -372,49 +399,39 @@ std::string render_template_core(const json::Value& req,
   }
 
   std::string deferred_render_mode = "tool_name_and_description";
-  json::Value::Array messages = preprocess_messages(req);
+  const auto* msgs = req.get("messages");
+  if (!msgs || !msgs->is_array()) throw std::runtime_error("Request missing 'messages' array");
+  const auto& messages = msgs->as_array();
+  const auto tool_calls = preprocess_tool_calls(messages);
 
+  const auto* tools_ptr = with_tools ? req.get("tools") : nullptr;
   const json::Value::Array* tools_arr = (tools_ptr && tools_ptr->is_array() && !tools_ptr->empty())
                                             ? &tools_ptr->as_array()
                                             : nullptr;
 
+  RenderedPrompt prompt;
+  auto& out = prompt.text;
+  out = "<|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs";
+  out.append("\n\nKnowledge cutoff: ").append(cutoff_date).append(".");
+  if (!current_date.empty()) out.append("\n\nCurrent date: ").append(current_date).append(".");
+
   bool has_sys_first = false;
-  std::string instructions;
+  bool has_strength = false;
   if (!messages.empty()) {
     std::string r0 = messages[0].get_str("role", "");
     if (r0 == "system" || r0 == "developer") {
       has_sys_first = true;
-      instructions = render_content(messages[0].get("content"));
-      instructions = replace_all(std::move(instructions), "Reasoning effort", "Reasoning strength");
-      instructions = replace_all(std::move(instructions), "Reasoning Effort", "Reasoning Strength");
-      instructions = replace_all(std::move(instructions), "reasoning effort", "reasoning strength");
-      instructions = replace_all(std::move(instructions), "REASONING EFFORT", "REASONING STRENGTH");
+      auto instructions = render_content(messages[0].get("content"), marker, &has_strength);
+      if (!instructions.text.empty() || !instructions.sites.empty()) {
+        out.append("\n\n");
+        append_body(prompt, instructions);
+      }
     }
   }
 
-  std::vector<std::string> sys_parts;
-  sys_parts.emplace_back("You are an open source large language model trained by Meta Superintelligence Labs");
-  sys_parts.emplace_back("Knowledge cutoff: " + cutoff_date + ".");
-  if (!current_date.empty()) {
-    sys_parts.emplace_back("Current date: " + current_date + ".");
-  }
-  if (!instructions.empty()) {
-    sys_parts.push_back(instructions);
-  }
-  if (tools_arr) {
-    sys_parts.push_back(render_tool_defs(*tools_arr, deferred_render_mode));
-  }
-  if (ascii_lower(instructions).find("reasoning strength:") == std::string::npos) {
-    sys_parts.emplace_back("Reasoning strength: " + std::to_string(strength) + ".");
-  }
-  sys_parts.push_back(render_valid_recipients(tools_arr));
-
-  std::string out = "<|start|>system<|message|>";
-  for (size_t i = 0; i < sys_parts.size(); ++i) {
-    if (i > 0) out.append("\n\n");
-    out.append(sys_parts[i]);
-  }
-  out.append("<|eot|>");
+  if (tools_arr) out.append("\n\n").append(render_tool_defs(*tools_arr, deferred_render_mode));
+  if (!has_strength) out.append("\n\nReasoning strength: ").append(std::to_string(strength)).append(".");
+  out.append("\n\n").append(render_valid_recipients(tools_arr)).append("<|eot|>");
 
   const size_t rest_start = has_sys_first ? 1 : 0;
   for (size_t i = rest_start; i < messages.size(); ++i) {
@@ -425,7 +442,7 @@ std::string render_template_core(const json::Value& req,
 
     if (role == "system" || role == "developer") {
       out.append("<|start|>").append(role).append("<|message|>");
-      out.append(render_content(msg.get("content")));
+      append_body(prompt, render_content(msg.get("content"), marker));
       out.append("<|eot|>");
     } else if (role == "user") {
       out.append("<|start|>user<|message|>");
@@ -437,7 +454,7 @@ std::string render_template_core(const json::Value& req,
           out.append("] ");
         }
       }
-      out.append(render_content(msg.get("content")));
+      append_body(prompt, render_content(msg.get("content"), marker));
       out.append("<|eot|>");
     } else if (role == "tool") {
       std::string tname = msg.get_str("name", "");
@@ -458,11 +475,15 @@ std::string render_template_core(const json::Value& req,
         }
       }
       if (tname.empty()) {
+        const auto* content = msg.get("content");
+        if (marker && content && count_images(*content)) {
+          throw std::invalid_argument("Cannot render images in a tool message without a name or matching tool_call_id");
+        }
         throw std::runtime_error("tool message has no name and no matching tool_call_id");
       }
       out.append("<|start|>tool ").append(esc_header(tname))
          .append("<|message|><tool_output name=\"").append(esc_attr(tname)).append("\">\n");
-      out.append(render_content(msg.get("content")));
+      append_body(prompt, render_content(msg.get("content"), marker));
       out.append("\n</tool_output><|eot|>");
     } else if (role == "assistant") {
       std::string reasoning;
@@ -477,13 +498,16 @@ std::string render_template_core(const json::Value& req,
         out.append("<|eom|>");
       }
 
-      std::string body = render_content(msg.get("content"));
-      const json::Value* tcs = msg.get("tool_calls");
-      if (is_truthy(tcs) && tcs->is_array()) {
-        if (!body.empty()) {
-          out.append("<|start|>assistant to=commentary<|message|>").append(body).append("<|eom|>");
+      const auto body = render_content(msg.get("content"), marker);
+      const bool have_body = !body.text.empty() || !body.sites.empty();
+      const auto& tcs = tool_calls[i];
+      if (tcs.is_array() && !tcs.empty()) {
+        if (have_body) {
+          out.append("<|start|>assistant to=commentary<|message|>");
+          append_body(prompt, body);
+          out.append("<|eom|>");
         }
-        const auto& arr = tcs->as_array();
+        const auto& arr = tcs.as_array();
         for (size_t k = 0; k < arr.size(); ++k) {
           const auto& tc = arr[k];
           const json::Value* fn = tc.get("function");
@@ -492,7 +516,7 @@ std::string render_template_core(const json::Value& req,
           out.append(render_atem(tc));
           out.append((k + 1 == arr.size()) ? end_token : "<|eom|>");
         }
-      } else if (!body.empty() || reasoning.empty()) {
+      } else if (have_body || reasoning.empty()) {
         std::string recipient = msg.get_str("recipient", "");
         if (recipient.empty()) recipient = "user";
         bool end_turn = false;
@@ -504,16 +528,24 @@ std::string render_template_core(const json::Value& req,
           end_turn = is_truthy(et);
         }
         out.append("<|start|>assistant to=").append(esc_header(recipient)).append("<|message|>");
-        out.append(body);
+        append_body(prompt, body);
         out.append(end_turn ? "<|eot|>" : "<|eom|>");
       }
     }
   }
 
-  if (add_generation_prompt) {
-    out.append("<|start|>assistant");
+  if (marker) {
+    size_t expected = 0;
+    for (const auto& msg : messages) {
+      if (const auto* content = msg.get("content")) expected += count_images(*content);
+    }
+    if (expected != prompt.sites.size()) {
+      throw std::invalid_argument("Cannot render all image parts: unsupported message role or content position (expected " +
+                                  std::to_string(expected) + ", rendered " + std::to_string(prompt.sites.size()) + ")");
+    }
   }
-  return out;
+  out.append("<|start|>assistant").append(with_tools ? " to" : " to=user<|message|>");
+  return prompt;
 }
 
 void append_utf8_cp(std::string& out, uint32_t cp) {
@@ -629,12 +661,28 @@ std::string effort(const json::Value& req) {
 }
 
 std::string render_plain(const json::Value& req, bool include_local_date) {
-  return render_template_core(req, nullptr, true, include_local_date) + " to=user<|message|>";
+  return render_template_core(req, false, include_local_date).text;
 }
 
 std::string render_tools(const json::Value& req, bool include_local_date) {
-  const json::Value* tools = req.get("tools");
-  return render_template_core(req, tools, true, include_local_date) + " to";
+  return render_template_core(req, true, include_local_date).text;
+}
+
+RenderedPrompt render_plain_multimodal(const json::Value& req, std::string_view marker, bool include_local_date) {
+  return render_template_core(req, false, include_local_date, marker);
+}
+
+RenderedPrompt render_tools_multimodal(const json::Value& req, std::string_view marker, bool include_local_date) {
+  return render_template_core(req, true, include_local_date, marker);
+}
+
+bool request_has_images(const json::Value& req) {
+  const auto* messages = req.get("messages");
+  if (!messages || !messages->is_array()) return false;
+  for (const auto& msg : messages->as_array()) {
+    if (const auto* content = msg.get("content"); content && count_images(*content)) return true;
+  }
+  return false;
 }
 
 std::pair<std::string, std::string> split_recipient(const std::string& text) {

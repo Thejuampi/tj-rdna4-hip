@@ -1,0 +1,299 @@
+#include "memory_admission.h"
+
+#include "gguf_reader.h"
+#include "weights.h"
+#ifdef RDNA4_HAS_NPZ_READER
+#include "npz_reader.h"
+#endif
+
+#include <algorithm>
+#include <fstream>
+#include <iomanip>
+#include <sstream>
+#include <stdexcept>
+#include <string_view>
+
+namespace rdna4 {
+namespace {
+
+constexpr uint64_t checked_add(uint64_t a, uint64_t b) {
+  if (b > UINT64_MAX - a) throw std::overflow_error("VRAM estimate exceeds uint64_t");
+  return a + b;
+}
+
+constexpr uint64_t checked_mul(uint64_t a, uint64_t b) {
+  if (a && b > UINT64_MAX / a) throw std::overflow_error("VRAM estimate exceeds uint64_t");
+  return a * b;
+}
+
+uint64_t round_up(uint64_t n, uint64_t alignment) {
+  return checked_add(n, alignment - 1) / alignment * alignment;
+}
+
+// Payload sizes are known. Budget one extra page per HIP allocation for
+// allocator bookkeeping, independently of the global WDDM safety reserve.
+uint64_t allocation_bytes(uint64_t n) {
+  constexpr uint64_t page = 4096;
+  return checked_add(round_up(n, page), page);
+}
+
+GgufFile open_gguf(const std::string& path) {
+  GgufFile file;
+  std::string error;
+  if (!file.open(path, &error)) throw std::runtime_error(error);
+  if (file.tensors().empty()) throw std::invalid_argument("GGUF contains no tensors: " + path);
+  return file;
+}
+
+// The reader reports zero for unknown GGML types. Also reject truncated
+// blocks or wrapped dimensions before using nbytes in an admission plan.
+uint64_t tensor_bytes(const GgufTensor& t) {
+  const auto type = ggml_type_info(t.type);
+  if (!t.nbytes || t.dims.empty() || !type.block_elems || t.dims[0] % type.block_elems != 0) {
+    throw std::invalid_argument("Unknown or invalid GGUF tensor size: " + t.name);
+  }
+  uint64_t bytes = type.block_bytes;
+  for (size_t i = 0; i < t.dims.size(); ++i) {
+    if (t.dims[i] <= 0) throw std::invalid_argument("Invalid GGUF dimension: " + t.name);
+    bytes = checked_mul(bytes, i == 0 ? t.dims[i] / type.block_elems : t.dims[i]);
+  }
+  if (bytes != t.nbytes) throw std::invalid_argument("Inconsistent GGUF tensor size: " + t.name);
+  return t.nbytes;
+}
+
+struct DeviceAllocations {
+  uint64_t total = 0;
+
+  void add(uint64_t bytes, uint64_t count = 1) {
+    total = checked_add(total, checked_mul(count, allocation_bytes(bytes)));
+  }
+};
+
+// Mirrors DFlashDraft::load. The GGUF loader borrows d_feats for staging.
+// Host-pinned positions and ProposalStaging are not device allocations.
+void add_draft_workspace(DeviceAllocations& plan, uint64_t max_t, bool gguf) {
+  constexpr uint64_t layers = 5, block = 16, kv_width = 8 * HD;
+  constexpr uint64_t feature_width = layers * H;
+  auto fp32 = [&](uint64_t rows, uint64_t width, uint64_t count = 1) {
+    plan.add(checked_mul(checked_mul(rows, width), sizeof(float)), count);
+  };
+
+  fp32(block, H);  // expanded mask
+  plan.add((WIN + block) * kv_width * sizeof(_Float16), 2 * layers);
+  fp32(1, HD / 2);  // inverse frequencies
+  fp32(max_t, feature_width);
+  if (gguf) {
+    plan.add(checked_mul(max_t, feature_width * sizeof(_Float16)));
+  } else {
+    for (uint64_t width : {uint64_t(Q_DIM), uint64_t(H), uint64_t(INTER), feature_width}) {
+      plan.add(checked_mul(max_t, width));
+      fp32(max_t, width / 128);
+    }
+    fp32(block, Q_DIM);
+    fp32(block, H, 2);
+    fp32(block, kv_width, 3);
+    fp32(block, INTER, 2);
+  }
+  fp32(block, H, 4);  // dx, du, dout, dz
+  fp32(block, H / 4);  // dd
+  fp32(block, Q_DIM);
+  fp32(block, INTER);
+  fp32(max_t, H, 2);
+  fp32(max_t, kv_width, 3);
+  if (gguf) fp32(1, std::max(8 * block * H, checked_mul(4 * kv_width, max_t)));
+  else fp32(39 * block, H);
+  plan.add(16);  // d_pos
+}
+
+} // namespace
+
+uint64_t estimate_kv_vram_bytes(int max_ctx) {
+  if (max_ctx <= 0) throw std::invalid_argument("max_ctx must be positive");
+  constexpr uint64_t sliding = 2ull * SLIDE_LAYERS * WINP * KV_DIM * sizeof(_Float16);
+  constexpr uint64_t per_page = KVPool::bytes_per_page_all() + FULL_LAYERS * sizeof(int32_t);
+  const auto pages = (static_cast<uint64_t>(max_ctx) + PAGE_TOKENS - 1) / PAGE_TOKENS;
+  return checked_add(sliding, checked_mul(pages, per_page));
+}
+
+uint64_t estimate_gguf_weights_vram_bytes(const std::string& path, uint64_t* load_peak_bytes) {
+  const auto file = open_gguf(path);
+  uint64_t resident = 0, head = 0, final_norm = 0, scratch = 0;
+  for (const auto& [name, tensor] : file.tensors()) {
+    if (name == "token_embd.weight") continue;  // HostEmbed is memory-mapped.
+    uint64_t bytes = tensor_bytes(tensor);
+    const bool norm = name.ends_with("norm.weight");
+    const bool matrix = !norm && tensor.dims.size() >= 2;
+    if (matrix) {
+      // ModelWeights::load_gguf repacks groups of 16 rows with a 16-byte tail.
+      const auto rows = static_cast<uint64_t>(tensor.dims[1]);
+      bytes = checked_add(checked_mul(bytes / rows, round_up(rows, 16)), 16);
+    } else if (norm) {
+      bytes = std::max(bytes, checked_mul(tensor.dims[0], sizeof(float)));
+    }
+    const auto charge = allocation_bytes(bytes);
+    resident = checked_add(resident, charge);
+    if (name == "output.weight") head = charge;
+    else if (name == "output_norm.weight") final_norm = charge;
+    else if (matrix) scratch = std::max(scratch, charge);
+  }
+  if (!resident) throw std::invalid_argument("GGUF contains no device weights: " + path);
+  // The head's scratch is freed before loading the layers. Layer scratch is
+  // released before the final norm and generated inverse frequencies.
+  const auto invf = allocation_bytes(HD / 2 * sizeof(float));
+  const auto total = checked_add(resident, invf);
+  if (load_peak_bytes) {
+    *load_peak_bytes = std::max({total, checked_mul(2, head), checked_add(resident - final_norm, scratch)});
+  }
+  return total;
+}
+
+uint64_t estimate_draft_vram_bytes(const std::string& path, int max_t) {
+  if (max_t < 16) throw std::invalid_argument("DFlash max_t must accommodate a 16-token proposal");
+  char magic[4];
+  if (!std::ifstream(path, std::ios::binary).read(magic, sizeof(magic))) {
+    throw std::runtime_error("Cannot read draft header: " + path);
+  }
+  const bool gguf = std::string_view(magic, sizeof(magic)) == "GGUF";
+  DeviceAllocations plan;
+  if (gguf) {
+    const auto file = open_gguf(path);
+    const auto* arch = file.get_str("general.architecture");
+    if (!arch || *arch != "dflash") throw std::invalid_argument("Expected a DFlash GGUF: " + path);
+    for (const auto& [name, tensor] : file.tensors()) {
+      // The loader uses the teacher head instead of the optional shortlist.
+      if (name == "selector_hidden.weight" || name == "selector_predecessor.weight" ||
+          name == "selector_successor.weight") continue;
+      plan.add(tensor_bytes(tensor));
+    }
+  } else {
+#ifdef RDNA4_HAS_NPZ_READER
+    NpzFile file;
+    std::string error;
+    if (!file.open(path, &error)) throw std::runtime_error(error);
+    // NPZ entries may be compressed. Read one at a time for the payload size.
+    for (const auto& key : file.keys()) {
+      if (key == "mask_row") continue;
+      NpyArray array;
+      if (!file.read_array(key, array, &error)) throw std::runtime_error(error);
+      plan.add(checked_add(array.data.size(), key.ends_with("__q") ? 16 : 0));
+    }
+#else
+    throw std::invalid_argument("Non-GGUF draft requires NPZ reader support: " + path);
+#endif
+  }
+  if (!plan.total) throw std::invalid_argument("Draft contains no device weights: " + path);
+  add_draft_workspace(plan, max_t, gguf);
+  return plan.total;
+}
+
+namespace {
+
+const char* draft_label(const AdmissionRequest& req) {
+  return req.has_draft ? "required" : "none";
+}
+
+void print_bytes(std::ostream& out, uint64_t bytes) {
+  out << bytes << " (" << std::fixed << std::setprecision(3)
+      << bytes / 1048576.0 << " MiB, " << bytes / 1073741824.0 << " GiB)";
+}
+
+struct AdmissionCheck {
+  const AdmissionRequest& req;
+  std::string_view phase;
+  const char* draft;
+  std::string& error;
+
+  bool fits(const char* resource, bool known, uint64_t usage, uint64_t budget,
+            uint64_t additional, uint64_t reserve) const {
+    // Compare by subtraction so even UINT64_MAX requests cannot wrap to fit.
+    // Report the two operands of the failing comparison, including the case
+    // where existing usage alone is already outside the allowed budget.
+    uint64_t required = additional, available = 0;
+    const char* reason;
+    if (!known) {
+      reason = "telemetry_unavailable";
+    } else if (usage > budget) {
+      required = usage;
+      available = budget;
+      reason = "current_usage_exceeds_limit";
+    } else if (reserve > budget - usage) {
+      required = reserve;
+      available = budget - usage;
+      reason = "insufficient_safety_reserve";
+    } else {
+      available = budget - usage - reserve;
+      if (additional <= available) return true;
+      reason = "insufficient_headroom";
+    }
+
+    std::ostringstream out;
+    out << "MEMORY_ADMISSION_FAILED model=" << std::quoted(req.model_id)
+        << " phase=" << phase << " device=" << req.device_label << " resource=" << resource
+        << " reason=" << reason << " required_bytes=";
+    print_bytes(out, required);
+    out << " available_bytes=";
+    if (known) {
+      print_bytes(out, available);
+      out << " deficit_bytes=" << required - available
+          << " usage_bytes=" << usage << " budget_bytes=" << budget;
+    } else {
+      out << "unknown";
+    }
+    out << " reserve_bytes=" << reserve << " additional_bytes=" << additional
+        << " max_ctx=" << req.max_ctx << " draft=" << draft
+        << " fallback=" << (req.allow_fallback ? "not_used" : "disabled")
+        << ". No silent context shrink or fallback was performed. "
+        << (known ? "Free memory or explicitly change the configuration and retry."
+                  : "Restore memory telemetry before retrying.");
+    error = out.str();
+    return false;
+  }
+};
+
+bool check_residency(const MemStats& live, const AdmissionRequest& req, const char* draft,
+                     std::string& error) {
+  error.clear();
+  const AdmissionCheck check{req, "post_load", draft, error};
+  return check.fits("DXGI_LOCAL", live.dxgi_ok, live.vram_local_usage, live.vram_local_budget, 0, 0) &&
+         check.fits("DXGI_NON_LOCAL", live.dxgi_ok, live.vram_nonlocal_usage, kMaxNonLocalVramBytes, 0, 0);
+}
+
+} // namespace
+
+bool check_memory_admission(const MemStats& live, const AdmissionRequest& req, std::string& error_out) {
+  error_out.clear();
+  const AdmissionCheck check{req, req.phase_name, draft_label(req), error_out};
+  if (req.add_vram_local &&
+      !check.fits("DXGI_LOCAL", live.dxgi_ok, live.vram_local_usage, live.vram_local_budget,
+                  req.add_vram_local, kVramSafetyReserveBytes)) return false;
+
+  // Enforce the absolute cap even with no new non-local allocations. Only a
+  // purely host-side phase can proceed without any DXGI target to measure.
+  if (live.dxgi_ok || req.device_label != "cpu" || req.add_vram_local || req.add_vram_nonlocal) {
+    const auto limit = std::min(live.vram_nonlocal_budget, kMaxNonLocalVramBytes);
+    if (!check.fits("DXGI_NON_LOCAL", live.dxgi_ok, live.vram_nonlocal_usage, limit,
+                    req.add_vram_nonlocal, 0)) return false;
+  }
+  if (req.add_host_ram || (req.device_label == "cpu" && !live.ram_ok)) {
+    if (!check.fits("RAM_PHYSICAL", live.ram_ok, 0, live.ram_avail_phys_bytes,
+                    req.add_host_ram, kRamSafetyReserveBytes)) return false;
+    if (!check.fits("RAM_COMMIT", live.ram_ok, 0, live.ram_avail_commit_bytes,
+                    req.add_host_ram, kRamSafetyReserveBytes)) return false;
+  }
+  return true;
+}
+
+bool check_post_load_residency(const MemStats& live, const std::string& model_id,
+                               const std::string& device_label, int max_ctx, std::string& error_out) {
+  AdmissionRequest req;
+  req.model_id = model_id;
+  req.device_label = device_label;
+  req.max_ctx = max_ctx;
+  return check_residency(live, req, "unknown", error_out);
+}
+
+bool check_post_load_residency(const MemStats& live, const AdmissionRequest& req, std::string& error_out) {
+  return check_residency(live, req, draft_label(req), error_out);
+}
+
+} // namespace rdna4

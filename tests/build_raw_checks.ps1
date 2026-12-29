@@ -1,4 +1,5 @@
 param(
+  [switch]$ChatSwitch,
   [string]$SourceRoot = (Split-Path -Parent $PSScriptRoot),
   [string]$OutDir = 'build',
   [string]$Rocm = (Join-Path $env:LOCALAPPDATA 'Programs\Python\Python315\Lib\site-packages\_rocm_sdk_core')
@@ -15,13 +16,18 @@ $flags = @(
   '-I', (Join-Path $root 'src'), '-I', (Join-Path $Rocm 'include')
 )
 $library = Join-Path $Rocm 'lib\amdhip64.lib'
-& $compiler @flags (Join-Path $PSScriptRoot 'check_ggml.cpp') (Join-Path $root 'src\gguf_reader.cpp') $library -o (Join-Path $dest 'check_ggml.exe')
-if ($LASTEXITCODE) { throw 'GGML checker build failed' }
+if (!$ChatSwitch) {
+  & $compiler @flags (Join-Path $PSScriptRoot 'check_ggml.cpp') (Join-Path $root 'src\gguf_reader.cpp') $library -o (Join-Path $dest 'check_ggml.exe')
+  if ($LASTEXITCODE) { throw 'GGML checker build failed' }
+}
 
 # Match the engine's loader configuration. The vision build includes weights.cpp
 # and draft.cpp inside engine.cpp. Older snapshots build them individually.
 $sources = @('common', 'engine', 'gguf_reader', 'safetensors', 'weight_delta',
              'npz_reader', 'tokenizer', 'chat_template', 'sampler')
+if (Test-Path -LiteralPath (Join-Path $root 'src\suffix_draft.cpp')) {
+  $sources += 'suffix_draft'
+}
 if (Test-Path -LiteralPath (Join-Path $root 'src\vision_session.cpp')) {
   $flags += @('-DRDNA4_HAS_VISION_SESSION=1','-DRDNA4_HAS_DRAFT=1')
   $sources += 'memory_admission'
@@ -29,6 +35,7 @@ if (Test-Path -LiteralPath (Join-Path $root 'src\vision_session.cpp')) {
   $sources += @('weights', 'draft')
 }
 $files = $sources | ForEach-Object { Join-Path $root "src\$_.cpp" }
-& $compiler @flags (Join-Path $PSScriptRoot 'check_decode.cpp') @files $library -ldxgi -ld3d11 -lpsapi -lws2_32 -o (Join-Path $dest 'check_decode.exe')
-if ($LASTEXITCODE) { throw 'Decode checker build failed' }
-Write-Output "Built both checks in $dest"
+$check = if ($ChatSwitch) { 'check_chat_switch' } else { 'check_decode' }
+& $compiler @flags (Join-Path $PSScriptRoot "$check.cpp") @files $library -ldxgi -ld3d11 -lpsapi -lws2_32 -o (Join-Path $dest "$check.exe")
+if ($LASTEXITCODE) { throw "$check build failed" }
+Write-Output "Built $check in $dest"

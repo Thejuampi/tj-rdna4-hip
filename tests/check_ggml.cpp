@@ -11,6 +11,7 @@
 #include <cstring>
 #include <filesystem>
 #include <initializer_list>
+#include <iterator>
 #include <map>
 #include <stdexcept>
 #include <vector>
@@ -31,7 +32,7 @@ struct Fixture {
   int k, splits;
   size_t bytes;
   const uint8_t* raw;
-  bool lanes;
+  uint32_t qt;
   std::vector<float> expected, dense;
 
   // Choose columns spanning the whole tensor, one per intra-256 index.
@@ -47,9 +48,7 @@ struct Fixture {
     const size_t stride = ggml_row_bytes(t.type, k);
     bytes = rows * stride;
     raw = t.data + (t.dims[1] / 2 - rows / 2) * stride;
-    lanes = t.type == GGML_TYPE_Q3_K || t.type == GGML_TYPE_Q2_K ||
-            t.type == GGML_TYPE_IQ3_S || t.type == GGML_TYPE_IQ3_XXS ||
-            t.type == GGML_TYPE_IQ2_S || t.type == GGML_TYPE_Q8_0;
+    qt = t.type;
     std::string suffix(type.name);
     for (char& c : suffix) if (c != 'K') c = char(std::tolower(c));
     auto name = symbol<const char* (*)(int)>(dll, "ggml_type_name");
@@ -107,17 +106,27 @@ void launch(hipFunction_t fn, int gx, int gy, void** args, int threads = 256) {
   CK_HIP(hipModuleLaunchKernel(fn, gx, gy, 1, threads, 1, 1, 0, nullptr, args, nullptr));
 }
 
-std::vector<float> run(hipModule_t mod, const Fixture& f, int threads) {
-  int n = rows, k = f.k, nsb = k / 256, splits = f.splits;
-  int n16 = int(f.bytes / (2 * n * nsb));
-  Buffer raw(f.bytes + 16), packed(f.bytes + 16);
-  CK_HIP(hipMemcpy(raw.ptr, f.raw, f.bytes, hipMemcpyHostToDevice));
+void pack(hipModule_t mod, uint32_t qt, const uint8_t* data, int n, int k, Buffer& packed) {
+  size_t bytes = ggml_row_bytes(qt, k) * n;
+  int nsb = k / 256, n16 = int(bytes / (2 * n * nsb));
+  Buffer raw(bytes + 16);
+  CK_HIP(hipMemcpy(raw.ptr, data, bytes, hipMemcpyHostToDevice));
   void* pack_args[] = {&raw.ptr, &packed.ptr, &n, &nsb, &n16};
-  if (f.lanes) {
-    launch(lookup(mod, std::string("repack_ggml_r16_") + f.type.name), (n / 16 * nsb + 3) / 4, 1, pack_args);
+  bool lanes = qt == GGML_TYPE_Q3_K || qt == GGML_TYPE_Q2_K ||
+               qt == GGML_TYPE_IQ3_S || qt == GGML_TYPE_IQ3_XXS ||
+               qt == GGML_TYPE_IQ2_S || qt == GGML_TYPE_Q8_0;
+  if (lanes) {
+    auto fn = lookup(mod, std::string("repack_ggml_r16_") + ggml_type_info(qt).name);
+    launch(fn, (n / 16 * nsb + 3) / 4, 1, pack_args);
   } else {
     launch(lookup(mod, "repack_ggml_r16"), (n * nsb * n16 + 255) / 256, 1, pack_args);
   }
+}
+
+std::vector<float> run(hipModule_t mod, const Fixture& f, int threads) {
+  int n = rows, k = f.k, splits = f.splits;
+  Buffer packed(f.bytes + 16);
+  pack(mod, f.qt, f.raw, n, k, packed);
   auto gemv = lookup(mod, std::string("ggml_gemv_sk_") + f.type.name);
   auto reduce = lookup(mod, "sum_partials");
   // Four pairs of rows contain one unit each. Offset the pointer in multiples
@@ -145,6 +154,119 @@ std::vector<float> run(hipModule_t mod, const Fixture& f, int threads) {
   }
   CK_HIP(hipMemcpy(y.data(), outputs.ptr, y.size() * sizeof(float), hipMemcpyDeviceToHost));
   return y;
+}
+
+// Compare before the split reduction, so cancellation cannot hide a bad row.
+// Use both real projection pairs in every layer of the original Glimmer GGUF.
+void check_pairs(hipModule_t mod, hipModule_t ref, const GgufFile& file) {
+  constexpr int wide = Q_DIM * 4, count = wide + KV_DIM * 26;
+  constexpr size_t bytes = count * sizeof(float);
+  Buffer input(H * sizeof(float)), expected(bytes), actual(bytes);
+  std::vector<float> x(H), before(count), after(count);
+  uint32_t rng = 0x9070;
+  auto test = [&](const GgufTensor& w, const GgufTensor& kv) {
+    if (w.dims != std::vector<int64_t>{H, Q_DIM} || kv.dims != std::vector<int64_t>{H, KV_DIM} ||
+        kv.type != GGML_TYPE_Q8_0 || !ggml_type_info(w.type).block_elems)
+      throw std::runtime_error("Unexpected projection pair: " + w.name + ", " + kv.name);
+    Buffer a(w.nbytes + 16), b(kv.nbytes + 16);
+    pack(mod, w.type, w.data, Q_DIM, H, a);
+    pack(mod, kv.type, kv.data, KV_DIM, H, b);
+    for (float& v : x) {
+      rng = 1664525u * rng + 1013904223u;
+      v = (int(rng >> 16) - 32768) / 32768.f;
+    }
+    CK_HIP(hipMemcpy(input.ptr, x.data(), H * sizeof(float), hipMemcpyHostToDevice));
+    CK_HIP(hipMemset(expected.ptr, 0xff, bytes));
+    CK_HIP(hipMemset(actual.ptr, 0xff, bytes));
+    auto single = [&](uint32_t qt, Buffer& weight, int n, int splits, int offset) {
+      int k = H;
+      auto* dst = static_cast<float*>(expected.ptr) + offset;
+      void* args[] = {&input.ptr, &weight.ptr, &dst, &n, &k, &splits};
+      auto fn = lookup(ref ? ref : mod, std::string("ggml_gemv_sk_") + ggml_type_info(qt).name);
+      launch(fn, n / 128, splits, args);
+    };
+    single(w.type, a, Q_DIM, 4, 0);
+    single(kv.type, b, KV_DIM, 26, wide);
+    auto* dst8 = static_cast<float*>(actual.ptr) + wide;
+    void* args[] = {&input.ptr, &a.ptr, &b.ptr, &actual.ptr, &dst8};
+    launch(lookup(mod, std::string("raw_pair_") + ggml_type_info(w.type).name), count / 128, 1, args);
+    CK_HIP(hipMemcpy(before.data(), expected.ptr, bytes, hipMemcpyDeviceToHost));
+    CK_HIP(hipMemcpy(after.data(), actual.ptr, bytes, hipMemcpyDeviceToHost));
+    for (int i = 0; i < count; ++i)
+      if (!std::isfinite(before[i]) || std::bit_cast<uint32_t>(before[i]) != std::bit_cast<uint32_t>(after[i]))
+        throw std::runtime_error("Bad partial in " + (i < wide ? w.name : kv.name) +
+                                 " at " + std::to_string(i < wide ? i : i - wide));
+  };
+  for (int i = 0; i < LAYERS; ++i) {
+    auto p = "blk." + std::to_string(i) + ".attn_";
+    test(file.require(p + "q.weight"), file.require(p + "k.weight"));
+    test(file.require(p + "gate.weight"), file.require(p + "v.weight"));
+  }
+  std::printf("[RAW PAIR] %d projection pairs matched %d FP32 partials bitwise\n",
+              2 * LAYERS, 2 * LAYERS * count);
+}
+
+// Check both the attention inputs and the actual bytes left for future tokens.
+// A token may still win argmax when a fused RoPE product changes rounding.
+void check_attention_inputs(hipModule_t mod, hipModule_t ref) {
+  if (!ref) ref = mod;
+  constexpr int positions[] = {0, 1, 255, 256, 2047, 2048, 2303, 2304, 16383, 16384, 40959, 79999};
+  constexpr size_t kv_bytes = WINP * KV_DIM * sizeof(uint16_t);  // also fits two Q8 pages
+  constexpr size_t scale_bytes = 2 * PAGE_TOKENS * KVH * sizeof(uint16_t);
+  constexpr size_t bytes = 2 * (Q_DIM * sizeof(float) + kv_bytes + scale_bytes);
+  std::vector<uint8_t> expected(bytes), actual(bytes);
+  std::vector<float> splits(2 * (4 * Q_DIM + 26 * KV_DIM));
+  Buffer part(splits.size() * sizeof(float)), out(bytes), sums(2 * KV_DIM * sizeof(float));
+  constexpr int pages = positions[std::size(positions) - 1] / PAGE_TOKENS + 1;
+  Buffer pos(sizeof(int)), freq(HD / 2 * sizeof(float)), table(pages * sizeof(int));
+  float angles[HD / 2];
+  for (int i = 0; i < HD / 2; ++i) angles[i] = float(std::pow(double(ROPE_THETA), -double(2 * i) / HD));
+  CK_HIP(hipMemcpy(freq.ptr, angles, sizeof(angles), hipMemcpyHostToDevice));
+  auto* pq = static_cast<float*>(part.ptr);
+  auto* pk = pq + 4 * Q_DIM;
+  auto* pv = pk + 26 * KV_DIM;
+  auto* pg = pv + 26 * KV_DIM;
+  auto* k = static_cast<float*>(sums.ptr);
+  auto* v = k + KV_DIM;
+  auto* q = static_cast<float*>(out.ptr);
+  auto* gate = q + Q_DIM;
+  auto* keys = reinterpret_cast<uint8_t*>(gate + Q_DIM);
+  auto* values = keys + kv_bytes;
+  auto* ks = values + kv_bytes;
+  auto* vs = ks + scale_bytes;
+  float qs = Q_SCALE;
+  int win = WINP, mode = 2;
+  uint32_t rng = 0x1201;
+  for (int p : positions) {
+    for (float& x : splits) {
+      rng = 1664525u * rng + 1013904223u;
+      x = (int(rng >> 16) - 32768) / 32768.f;
+    }
+    int page = 1 - ((p / PAGE_TOKENS) & 1);
+    CK_HIP(hipMemcpy(static_cast<int*>(table.ptr) + p / PAGE_TOKENS, &page, sizeof(page), hipMemcpyHostToDevice));
+    CK_HIP(hipMemcpy(pos.ptr, &p, sizeof(p), hipMemcpyHostToDevice));
+    CK_HIP(hipMemcpy(part.ptr, splits.data(), splits.size() * sizeof(float), hipMemcpyHostToDevice));
+    for (bool full : {false, true}) {
+      CK_HIP(hipMemset(out.ptr, 0x55, bytes));
+      void* sum[] = {&pq, &pk, &pv, &pg, &q, &k, &v, &gate};
+      launch(lookup(ref, "ggml_sum_qkvg"), (KV_DIM + Q_DIM / 4) / 64, 2, sum, 64);
+      void* paged[] = {&q, &k, &v, &keys, &values, &ks, &vs, &table.ptr, &pos.ptr, &qs};
+      void* ring[] = {&q, &k, &v, &keys, &values, &table.ptr, &freq.ptr, &pos.ptr, &win, &mode, &qs};
+      launch(lookup(ref, full ? "qk_norm_rope_kv_write_q8" : "qk_norm_rope_kv_write"),
+             HEADS + KVH, 1, full ? paged : ring, HD);
+      CK_HIP(hipMemcpy(expected.data(), out.ptr, bytes, hipMemcpyDeviceToHost));
+      CK_HIP(hipMemset(out.ptr, 0x55, bytes));
+      void* a[] = {&pq, &q, &gate, &keys, &values, &ks, &vs, &table.ptr, &pos.ptr, &qs};
+      void* b[] = {&pq, &q, &gate, &keys, &values, &freq.ptr, &pos.ptr, &qs};
+      const char* name = full ? "raw_input_full" : "raw_input_slide";
+      launch(lookup(mod, name), HEADS + KVH + Q_DIM / (4 * HD), 1, full ? a : b, HD);
+      CK_HIP(hipMemcpy(actual.data(), out.ptr, bytes, hipMemcpyDeviceToHost));
+      if (actual != expected)
+        throw std::runtime_error(std::string(name) + " output mismatch at position " + std::to_string(p));
+    }
+  }
+  std::printf("[RAW INPUT] Q, gate, KV and scales matched bitwise at %zu positions, sliding and full\n",
+              std::size(positions));
 }
 
 void check_pick(hipModule_t mod, hipModule_t ref) {
@@ -270,7 +392,11 @@ int check(int argc, char** argv) {
   for (const auto& [_, t] : half_groups) half_passed += test(t, 128);
   std::printf("[%s] %d/13 formats at 256 threads, %d/%zu at 128, %d one-hot columns + 1 dense vector, %d sampled rows\n",
               cpu ? "CPU FIXTURES ONLY" : "GGML RAW GEMV", passed, half_passed, half_groups.size(), taps, rows);
-  if (optimized && !cpu) check_pick(mod, ref);
+  if (optimized && !cpu) {
+    check_attention_inputs(mod, ref);
+    check_pairs(mod, ref, gguf);
+    check_pick(mod, ref);
+  }
   if (ref) CK_HIP(hipModuleUnload(ref));
   if (mod) CK_HIP(hipModuleUnload(mod));
   FreeLibrary(dll);

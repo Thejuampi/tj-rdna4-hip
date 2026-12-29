@@ -139,7 +139,8 @@ def main():
     record.add_argument("--model", type=Path, required=True)
     record.add_argument("--out", type=Path, required=True)
     record.add_argument("--start", type=int, default=6600)
-    record.add_argument("--count", type=int, default=787)
+    record.add_argument("--count", type=int, default=631,
+                        help="Dispatches to capture (631 for raw Glimmer decode, 787 for v0.7.0)")
     read = commands.add_parser("report", help="Summarize existing AMD RGP counter traces")
     read.add_argument("traces", type=Path, nargs="+")
     args = parser.parse_args()

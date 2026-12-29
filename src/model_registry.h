@@ -3,10 +3,24 @@
 #include "server.h"
 
 #include <atomic>
+#include <cstdint>
 #include <mutex>
 #include <optional>
 
 namespace rdna4 {
+
+enum class ProjectorDevice { CPU, GPU };
+
+struct ProjectorConfig {
+  std::string path;
+  ProjectorDevice device = ProjectorDevice::CPU;
+  int image_min_tokens = -1;
+  int image_max_tokens = -1;
+  int threads = 4;
+  int max_images = 8;
+  uint64_t max_image_pixels = 16777216;
+  uint64_t max_image_bytes = 16777216;
+};
 
 struct ModelEntryConfig {
   ModelEntryConfig();
@@ -22,6 +36,7 @@ struct ModelEntryConfig {
   bool use_spec = true;
   bool use_graphs = true;
   SamplerParams sampling_defaults;
+  std::optional<ProjectorConfig> projector;
 };
 
 class ModelRegistryConfig {

@@ -1,15 +1,126 @@
 #include "engine.h"
 #include "draft.h"
+#include "npz_reader.h"
 #include "sampler.h"
 #include "weight_delta.h"
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <filesystem>
+#include <fstream>
 #include <stdexcept>
+#include <unordered_set>
 
 namespace rdna4 {
+static const char* ggml_kernel_suffix(uint32_t type);
+
 namespace {
+
+// Only strict activation changes the legacy HIP failure policy. Track temporary
+// loader allocations too (repack scratch and KV planes not yet in their owners).
+struct StrictLoad {
+  static inline thread_local StrictLoad* current = nullptr;
+  Engine& engine;
+  std::unordered_set<void*> allocations;
+  bool committed = false;
+
+  explicit StrictLoad(Engine& e) : engine(e) { current = this; }
+  ~StrictLoad() {
+    if (!committed) {
+      if (engine.stream()) {
+        hipStreamCaptureStatus capture{};
+        if (hipStreamIsCapturing(engine.stream(), &capture) == hipSuccess && capture != hipStreamCaptureStatusNone) {
+          hipGraph_t graph = nullptr;
+          (void)hipStreamEndCapture(engine.stream(), &graph);
+          if (graph) (void)hipGraphDestroy(graph);
+        }
+        (void)hipStreamSynchronize(engine.stream());
+      }
+      engine.shutdown();
+      for (auto* ptr : allocations) (void)hipFree(ptr);
+    }
+    current = nullptr;
+  }
+};
+
+// Keep the normal hot path a single HIP status check. Only the failure branch
+// consults the loading transaction, which is local to the activating thread.
+[[noreturn]] void hip_failure(hipError_t result, const char* file, int line, const char* expression) {
+  if (StrictLoad::current)
+    throw std::runtime_error(std::string(expression) + ": " + hipGetErrorString(result));
+  std::fprintf(stderr, "[HIP ERROR] %d (%s) at %s:%d: %s\n",
+               (int)result, hipGetErrorString(result), file, line, expression);
+  std::exit(1);
+}
+
+#undef CK_HIP
+#define CK_HIP(expr) do { \
+  const hipError_t status_ = (expr); \
+  if (status_ != hipSuccess) hip_failure(status_, __FILE__, __LINE__, #expr); \
+} while (0)
+
+// The legacy loaders assume required tensors exist. Validate them before
+// materialization so malformed files cannot reach their fatal require() paths.
+void validate_decoder_layout(const GgufFile& file) {
+  auto tensor = [&](const std::string& name, int width, int rows = 1) -> const GgufTensor& {
+    const auto* t = file.find(name);
+    if (!t || t->dims.empty() || t->dims[0] != width ||
+        (t->dims.size() >= 2 ? t->dims[1] : 1) != rows ||
+        (t->dims.size() > 2 && !std::all_of(t->dims.begin() + 2, t->dims.end(), [](int64_t d) { return d == 1; })))
+      throw std::runtime_error("Missing or incompatible decoder tensor: " + name);
+    return *t;
+  };
+  auto norm = [&](const std::string& name) {
+    auto type = tensor(name, H).type;
+    if (type != GGML_TYPE_F32 && type != GGML_TYPE_F16 && type != GGML_TYPE_BF16)
+      throw std::runtime_error("Unsupported normalization tensor: " + name);
+  };
+  auto matrix = [&](const std::string& name, int width, int rows) {
+    (void)ggml_kernel_suffix(tensor(name, width, rows).type);
+  };
+  if (tensor("token_embd.weight", H, VOCAB).type != GGML_TYPE_BF16)
+    throw std::runtime_error("Expected BF16 decoder token embeddings");
+  matrix("output.weight", H, VOCAB);
+  norm("output_norm.weight");
+  for (int i = 0; i < LAYERS; ++i) {
+    const std::string p = "blk." + std::to_string(i) + ".";
+    matrix(p + "attn_q.weight", H, Q_DIM);
+    matrix(p + "attn_k.weight", H, KV_DIM);
+    matrix(p + "attn_v.weight", H, KV_DIM);
+    matrix(p + "attn_gate.weight", H, Q_DIM);
+    matrix(p + "attn_output.weight", Q_DIM, H);
+    matrix(p + "ffn_gate.weight", H, INTER);
+    matrix(p + "ffn_up.weight", H, INTER);
+    matrix(p + "ffn_down.weight", INTER, H);
+    for (auto suffix : {"attn_norm.weight", "post_attention_norm.weight", "ffn_norm.weight", "post_ffw_norm.weight"})
+      norm(p + suffix);
+  }
+}
+
+void validate_draft_keys(const std::string& path) {
+  char magic[4];
+  if (!std::ifstream(path, std::ios::binary).read(magic, sizeof(magic)))
+    throw std::runtime_error("Cannot read draft header: " + path);
+  if (!std::memcmp(magic, "GGUF", 4)) return; // DFlash already validates every GGUF binding.
+  NpzFile npz;
+  std::string error;
+  if (!npz.open(path, &error)) throw std::runtime_error(error);
+  auto require = [&](const std::string& key) {
+    if (!npz.has(key)) throw std::runtime_error("Missing draft array: " + key);
+  };
+  auto quant = [&](const std::string& key) { require(key + "__q"); require(key + "__s"); };
+  quant("fc");
+  for (auto key : {"enc.output_norm", "output_norm", "mask_row"}) require(key);
+  for (int i = 0; i < 5; ++i) {
+    const std::string p = "blk." + std::to_string(i) + ".";
+    for (auto suffix : {"attn_norm", "ffn_norm", "attn_q_norm", "attn_k_norm", "attn_conv_base", "ffn_conv_base"})
+      require(p + suffix);
+    for (auto suffix : {"attn_conv_proj", "ffn_conv_proj", "attn_q", "attn_k", "attn_v", "attn_output",
+                        "ffn_gate", "ffn_up", "ffn_down"}) quant(p + suffix);
+  }
+}
 
 struct PrefillEvent {
   hipEvent_t handle = nullptr;
@@ -17,6 +128,88 @@ struct PrefillEvent {
     if (handle) (void)hipEventDestroy(handle);
   }
 };
+
+void validate_image_spans(const std::vector<int>& ids, const std::vector<ImageSpan>& spans) {
+  std::unordered_set<const ProjectedImage*> checked;
+  size_t cursor = 0;
+  auto check_text = [&](size_t end) {
+    while (cursor < end) {
+      const int id = ids[cursor++];
+      if (id < 0 || id >= VOCAB) throw std::invalid_argument("Invalid token or uncovered image row");
+    }
+  };
+  for (const auto& span : spans) {
+    const size_t end = size_t(span.begin) + span.count;
+    const size_t rows = size_t(span.row0) + span.count;
+    if (!span.count || span.begin < cursor || end > ids.size() || !span.image ||
+        span.image->width != H || span.image->rows <= 0 || rows > size_t(span.image->rows) ||
+        rows > span.image->fp32.size() / H)
+      throw std::invalid_argument("Invalid image span or projection dimensions");
+    check_text(span.begin);
+    while (cursor < end) {
+      if (ids[cursor++] != kImageRow) throw std::invalid_argument("Text token inside an image span");
+    }
+    if (checked.insert(span.image.get()).second &&
+        !std::all_of(span.image->fp32.begin(), span.image->fp32.end(), [](float x) { return std::isfinite(x); }))
+      throw std::invalid_argument("Non-finite projected image embedding");
+  }
+  check_text(ids.size());
+}
+
+std::vector<ImageSpan> clip_spans(const std::vector<ImageSpan>& spans, int new_len) {
+  std::vector<ImageSpan> result;
+  if (new_len <= 0) return result;
+  for (const auto& span : spans) {
+    if (span.begin >= static_cast<uint32_t>(new_len)) break;
+    result.push_back(span);
+    result.back().count = std::min(span.count, static_cast<uint32_t>(new_len) - span.begin);
+  }
+  return result;
+}
+
+const ImageSpan* image_at(const std::vector<ImageSpan>& spans, uint32_t pos) {
+  auto it = std::upper_bound(spans.begin(), spans.end(), pos,
+                             [](uint32_t p, const ImageSpan& s) { return p < s.begin; });
+  if (it == spans.begin()) return nullptr;
+  --it;
+  return pos - it->begin < it->count ? &*it : nullptr;
+}
+
+bool mixed_pos_equal(const std::vector<int>& a_ids, const std::vector<ImageSpan>& a_spans,
+                     const std::vector<int>& b_ids, const std::vector<ImageSpan>& b_spans, int pos) {
+  if (a_ids[pos] != b_ids[pos]) return false;
+  if (a_ids[pos] >= 0) return true;
+  const auto* a = image_at(a_spans, pos);
+  const auto* b = image_at(b_spans, pos);
+  return a && b && a->image && b->image &&
+         a->row0 + (pos - a->begin) == b->row0 + (pos - b->begin) &&
+         (a->image == b->image || (a->image->digest == b->image->digest &&
+                                   a->image->raw_bytes == b->image->raw_bytes));
+}
+
+int mixed_lcp(const std::vector<int>& a_ids, const std::vector<ImageSpan>& a_spans,
+              const std::vector<int>& b_ids, const std::vector<ImageSpan>& b_spans, int limit) {
+  int pos = 0;
+  while (pos < limit && mixed_pos_equal(a_ids, a_spans, b_ids, b_spans, pos)) {
+    if (a_ids[pos] >= 0) {
+      ++pos;
+    } else {
+      // Both validated spans advance one source row per position. Compare bytes once per run.
+      const auto* a = image_at(a_spans, pos);
+      const auto* b = image_at(b_spans, pos);
+      pos = std::min(limit, static_cast<int>(std::min(a->begin + a->count, b->begin + b->count)));
+    }
+  }
+  return pos;
+}
+
+bool checkpoint_matches(const PrefixSnapshot& ckpt, const std::vector<int>& ids,
+                        const std::vector<ImageSpan>& spans) {
+  if (ckpt.prefix_ids.size() != size_t(ckpt.aligned_pos) || ckpt.prefix_ids.size() > ids.size()) return false;
+  if (ckpt.image_spans.empty() && spans.empty())
+    return std::equal(ckpt.prefix_ids.begin(), ckpt.prefix_ids.end(), ids.begin());
+  return mixed_lcp(ckpt.prefix_ids, ckpt.image_spans, ids, spans, ckpt.aligned_pos) == ckpt.aligned_pos;
+}
 
 // Identical split boundaries for decode GEMV and the small-batch WMMA path.
 constexpr int gguf_splits(int rows, int K) {
@@ -76,6 +269,24 @@ Engine::~Engine() { shutdown(); }
 
 bool Engine::init(const EngineConfig& cfg, std::string* err) {
   cfg_ = cfg;
+  if (!cfg_.strict_memory) return init_resources(err);
+  try {
+    StrictLoad load(*this);
+    if (cfg_.max_ctx <= 0 || cfg_.max_ctx > INT_MAX - PAGE_TOKENS)
+      throw std::invalid_argument("Invalid configured KV capacity");
+    GgufFile target;
+    if (!target.open(cfg_.model_dir, err)) return false;
+    validate_decoder_layout(target);
+    if (!cfg_.draft_path.empty()) validate_draft_keys(cfg_.draft_path);
+    load.committed = init_resources(err);
+    return load.committed;
+  } catch (const std::exception& e) {
+    if (err) *err = e.what();
+    return false;
+  }
+}
+
+bool Engine::init_resources(std::string* err) {
   CK_HIP(hipInit(0));
   CK_HIP(hipSetDevice(0));
   CK_HIP(hipStreamCreate(&stream_));
@@ -88,16 +299,18 @@ bool Engine::init(const EngineConfig& cfg, std::string* err) {
   }
 
   if (!weights_.load(cfg_.model_dir, mod_, cfg_.fp32_q4_scales, err)) {
+    if (err && err->empty()) *err = "Failed to load model weights";
     return false;
   }
   if (!cfg_.weight_delta_path.empty() && !load_weight_delta(err)) return false;
 
   alloc_workspace();
-  kv_.init(cfg_.max_ctx, cfg_.initial_kv_tokens);
+  kv_.init(cfg_.max_ctx, cfg_.strict_memory ? cfg_.max_ctx : cfg_.initial_kv_tokens);
   reset();
   if (!cfg_.draft_path.empty()) {
     draft_ = std::make_unique<DFlashDraft>();
     if (!draft_->load(*this, cfg_.draft_path, err)) {
+      if (err && err->empty()) *err = "Failed to load configured draft";
       draft_.reset();
       return false;
     }
@@ -113,8 +326,10 @@ void Engine::shutdown() {
   destroy_graphs();
   d_draft_feats_ = nullptr;
   draft_.reset();
+  draft_reload_after_ms_ = 0;
   delta_.reset();
   graphs_warmed_ = false;
+  reset();
   clear_prefix_ckpt();
   kv_.free_all();
   free_workspace();
@@ -125,9 +340,7 @@ void Engine::shutdown() {
   if (stream_) { (void)hipStreamDestroy(stream_); stream_ = nullptr; }
 }
 
-void Engine::alloc_workspace() {
-  const int M = cfg_.max_t;
-  const bool gguf = weights_.is_gguf;
+size_t Engine::workspace_layout(int M, bool gguf, bool allocate) {
   const int S_ATTN = 32;
   const int S_GEMM = 8;
 
@@ -173,6 +386,7 @@ void Engine::alloc_workspace() {
   size_t o_pid      = reserve(16 * 4);
   size_t o_pval     = reserve(16 * 4);
 
+  if (!allocate) return off;
   arena_bytes_ = off;
   CK_HIP(hipMalloc(reinterpret_cast<void**>(&d_arena_), arena_bytes_));
   auto ptr = [&](size_t o) { return d_arena_ + o; };
@@ -213,6 +427,7 @@ void Engine::alloc_workspace() {
   }
   CK_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_pick_ids_), 16 * sizeof(int), hipHostMallocDefault));
   std::printf("[ARENA] unified GPU workspace = %.1f MiB (MAXT=%d)\n", arena_bytes_ / (1024.0 * 1024.0), M);
+  return arena_bytes_;
 }
 
 void Engine::free_workspace() {
@@ -256,8 +471,105 @@ void Engine::launch_timed(int bucket, const char* name, int gx, int gy, int gz, 
 void Engine::reset() {
   pos_ = 0;
   resident_ids_.clear();
-  ngram4_.clear();
-  ngram_indexed_ = 0;
+  resident_spans_.clear();
+  target_writes_ = draft_writes_ = {};
+}
+
+size_t PrefixSnapshot::host_bytes() const {
+  size_t bytes = full_bytes() + prefix_ids.capacity() * sizeof(int);
+  bytes += (slide_k.capacity() + slide_v.capacity()) * sizeof(uint16_t);
+  for (const auto& k : draft_k) bytes += k.capacity() * sizeof(uint16_t);
+  for (const auto& v : draft_v) bytes += v.capacity() * sizeof(uint16_t);
+  return bytes;
+}
+
+void Engine::forget_live_checkpoint() {
+  ckpt_ = {};
+  replay_anchor_ = {};
+}
+
+void Engine::clear_prefix_ckpt() {
+  forget_live_checkpoint();
+  inactive_.clear();
+}
+
+size_t Engine::inactive_bytes() const {
+  size_t used = 0;
+  for (const auto& item : inactive_) used += item.host_bytes();
+  return used;
+}
+
+// Full attention uses identity-mapped 256-token pages. Even transposed V and
+// its scales are contiguous up to a complete page boundary. Copy their native
+// representation without requantizing or changing the graph's device pointers.
+bool Engine::transfer_full_prefix(PrefixSnapshot& s, bool restore) {
+  const int n = s.aligned_pos;
+  if (!s.full || n <= 0 || n % PAGE_TOKENS || n / PAGE_TOKENS > kv_.cap_pages) return false;
+  CK_HIP(hipStreamSynchronize(stream_));
+  uint8_t* cursor = s.full.get();
+  auto plane = [&](auto* device, size_t width) {
+    size_t bytes = size_t(n) * width * sizeof(*device);
+    hipError_t rc = restore ? hipMemcpy(device, cursor, bytes, hipMemcpyHostToDevice)
+                            : hipMemcpy(cursor, device, bytes, hipMemcpyDeviceToHost);
+    cursor += bytes;
+    if (rc == hipSuccess) return true;
+    std::fprintf(stderr, "[CHAT] %s failed, discarding snapshot: %s\n",
+                 restore ? "restore" : "save", hipGetErrorString(rc));
+    return false;
+  };
+  for (int i = 0; i < FULL_LAYERS; ++i) {
+    if (!plane(kv_.full_k[i], KV_DIM) || !plane(kv_.full_v[i], KV_DIM) ||
+        !plane(kv_.full_ks[i], KVH) || !plane(kv_.full_vs[i], KVH)) return false;
+  }
+  return size_t(cursor - s.full.get()) == s.full_bytes();
+}
+
+PrefixSnapshot Engine::take_prefix(const std::vector<int>& prompt, int longer_than, bool need_draft) {
+  auto best = inactive_.end();
+  for (auto it = inactive_.begin(); it != inactive_.end(); ++it) {
+    if (it->aligned_pos <= longer_than || size_t(it->aligned_pos) >= prompt.size()) continue;
+    if (need_draft && (it->draft_k.empty() || it->draft_v.empty())) continue;
+    if (!checkpoint_matches(*it, prompt, {})) continue;
+    best = it;
+    longer_than = it->aligned_pos;
+  }
+  if (best == inactive_.end()) return {};
+  auto result = std::move(*best);
+  inactive_.erase(best);
+  return result;
+}
+
+// Called just before a different prompt can overwrite the live full KV.
+// The sliding and draft rings were captured at exactly the same boundary.
+void Engine::archive_prefix() {
+  auto& s = ckpt_.replayable ? ckpt_ : replay_anchor_;
+  if (!s.replayable || !s.image_spans.empty() || !resident_spans_.empty() ||
+      !checkpoint_matches(s, resident_ids_, {})) return;
+  const size_t budget = size_t(cfg_.context_cache_mib) << 20;
+  const size_t bytes = s.host_bytes();
+  if (bytes > budget) return;
+  size_t used = inactive_bytes();
+  while (used > budget - bytes) {
+    used -= inactive_.back().host_bytes();
+    inactive_.pop_back();
+  }
+  try {
+    if (!s.full) {
+      const auto mem = query_mem_stats();
+      // File-backed model pages can be reclaimed. Bound private allocations
+      // by system commit as well as the per-engine cache budget.
+      if (mem.ram_ok && mem.ram_avail_commit_bytes < bytes + (512ull << 20)) return;
+      s.full = std::make_unique_for_overwrite<uint8_t[]>(s.full_bytes());
+      if (!transfer_full_prefix(s, false)) {
+        s.full.reset();
+        return;
+      }
+    }
+    inactive_.push_front(std::move(s));
+  } catch (const std::bad_alloc&) {
+    // A cache miss is preferable to failing a request under memory pressure.
+    s.full.reset();
+  }
 }
 
 void Engine::set_draft_feats(float* d_feats_buf) {
@@ -316,13 +628,20 @@ void Engine::ensure_graphs() {
   auto capture = [&](auto fn) -> hipGraphExec_t {
     hipGraph_t g = nullptr;
     hipGraphExec_t exec = nullptr;
-    stream_ = cap_stream_;
     CK_HIP(hipStreamBeginCapture(cap_stream_, hipStreamCaptureModeRelaxed));
-    fn();
-    CK_HIP(hipStreamEndCapture(cap_stream_, &g));
+    stream_ = cap_stream_;
+    try {
+      fn();
+    } catch (...) {
+      stream_ = saved;
+      if (hipStreamEndCapture(cap_stream_, &g) == hipSuccess && g) (void)hipGraphDestroy(g);
+      throw;
+    }
     stream_ = saved;
-    CK_HIP(hipGraphInstantiate(&exec, g, nullptr, nullptr, 0));
-    CK_HIP(hipGraphDestroy(g));
+    CK_HIP(hipStreamEndCapture(cap_stream_, &g));
+    const auto status = hipGraphInstantiate(&exec, g, nullptr, nullptr, 0);
+    (void)hipGraphDestroy(g);
+    CK_HIP(status);
     return exec;
   };
 
@@ -512,6 +831,8 @@ static const char* ggml_kernel_suffix(uint32_t type) {
     case GGML_TYPE_IQ1_M:   return "IQ1_M";
     case GGML_TYPE_IQ4_XS:  return "IQ4_XS";
     default:
+      if (StrictLoad::current)
+        throw std::runtime_error("Unsupported decoder GGML quant type " + std::to_string(type));
       std::fprintf(stderr, "Unsupported GGML quant type %u in kernel dispatch\n", type);
       std::exit(1);
   }
@@ -571,7 +892,10 @@ void Engine::launch_gguf_splitk(const GgufWeight& w, float* xin, float* dst, int
     else
       launch_timed(bucket, kname, gx, nsk, 1, 256, ag);
   } else {
-    std::snprintf(kname, sizeof(kname), "ggml_gemm_v16_sk_%s", suf);
+    // The 202048-row head ends in a half block. Short batches also need
+    // the zero-padded activation loads and guarded stores.
+    const bool full_tile = T == 16 && rows % 128 == 0;
+    std::snprintf(kname, sizeof(kname), full_tile ? "ggml_gemm_v16_full_%s" : "ggml_gemm_v16_sk_%s", suf);
     void* ag[] = {&d_zh_, const_cast<uint8_t**>(&w.data), &dst, &T, &rows, &K, &nsk};
     launch_timed(bucket, kname, gx, 1, nsk, 256, ag);
   }
@@ -668,18 +992,21 @@ void Engine::run_forward_impl(int T, bool with_head) {
         return shape(L.g_q, Q_DIM) && shape(L.g_k, KV_DIM) && shape(L.g_v, KV_DIM) &&
                shape(L.g_gate, Q_DIM) && shape(L.g_mlp_gate, INTER) && shape(L.g_mlp_up, INTER);
       });
-  // The base model's one-token graph can carry the next normalized input
-  // in d_h_. Keep prefill tails, verification, and the patch path separate.
+  // Carry the next normalized input across layer boundaries in d_h_ (raw)
+  // or d_zh_ (verify). Feature taps only read the updated FP32 residual.
   static_assert(gguf_splits(H, Q_DIM) == 4 && gguf_splits(H, INTER) == 4);
-  const bool raw = grouped && T == 1 && !d_draft_feats_ &&
+  const bool chain = grouped && (T == 16 || !d_draft_feats_) &&
       std::all_of(weights_.layers.begin(), weights_.layers.end(), [](const LayerWeights& L) {
         return L.g_o.rows == H && L.g_o.K == Q_DIM && L.g_mlp_down.rows == H && L.g_mlp_down.K == INTER;
       });
+  const bool raw = chain && T == 1;
+  const bool verify = chain && T == 16;
   auto finish_projection = [&](const GgufWeight& w, float* x, const float* post, const float* pre) {
     // Both partial producers from this branch have finished before d_part_ is reused.
-    launch_gguf_splitk(w, x, d_part_, 1, 4, 2);
-    void* args[] = {&d_x_, &d_part_, &post, &pre, &d_h_};
-    launch_timed(0, "raw_norm_split4", 1, 1, 1, 256, args);
+    launch_gguf_splitk(w, x, d_part_, T, 4, 2);
+    void* out = verify ? static_cast<void*>(d_zh_) : static_cast<void*>(d_h_);
+    void* args[] = {&d_x_, &d_part_, &post, &pre, &out};
+    launch_timed(0, verify ? "ver16_norm_split4" : "raw_norm_split4", T, 1, 1, 256, args);
   };
   // Set false for the norm-only A/B. Only the original K/V need plain FP16.
   constexpr bool pair_q8_kv = true;
@@ -717,23 +1044,43 @@ void Engine::run_forward_impl(int T, bool with_head) {
       run_gguf_linear(w, x, y, T, T > 1, 2, packed);
       if constexpr (Patched) apply_weight_delta(li, branch, T, y, x, packed);
     };
-    if (!packed_chain && (!raw || li == 0)) {
+    if (!packed_chain && (!chain || li == 0)) {
       void* an1[] = {&d_x_, const_cast<float**>(&L.input_ln), &d_h_, &hdim, &eps, &mode0};
       launch_timed(0, "rms_norm", T, 1, 1, 256, an1);
     }
 
+    const bool raw_pair = raw && L.g_k.type == GGML_TYPE_Q8_0 && L.g_v.type == GGML_TYPE_Q8_0;
     if (grouped) {
-      prepare_gguf_input(d_h_, T, H, {&L.g_q, &L.g_k, &L.g_v, &L.g_gate});
+      if (!verify || li == 0) prepare_gguf_input(d_h_, T, H, {&L.g_q, &L.g_k, &L.g_v, &L.g_gate});
       float* q = d_part_;
       float* k = q + Q_SPLITS * T * Q_DIM;
       float* v = k + KV_SPLITS * T * KV_DIM;
       float* gate = v + KV_SPLITS * T * KV_DIM;
-      launch_gguf_splitk(L.g_q, d_h_, q, T, Q_SPLITS, 2);
-      launch_gguf_splitk(L.g_k, d_h_, k, T, KV_SPLITS, 3);
-      launch_gguf_splitk(L.g_v, d_h_, v, T, KV_SPLITS, 3);
-      launch_gguf_splitk(L.g_gate, d_h_, gate, T, Q_SPLITS, 2);
-      void* args[] = {&q, &k, &v, &gate, &d_qbuf_, &d_kbuf_, &d_vbuf_, &d_gatebuf_};
-      launch_timed(8, "ggml_sum_qkvg", (KV_DIM + Q_DIM / 4) / 64, 2, T, 64, args);
+      if (raw_pair) {
+        // Schedule each short K/V projection alongside a larger one. The
+        // following sum still consumes the four original partial buffers.
+        static_assert(Q_DIM == 4096 && KV_DIM == 256 && H == 6656);
+        constexpr int groups = (Q_DIM * Q_SPLITS + KV_DIM * KV_SPLITS) / 128;
+        auto pair = [&](const GgufWeight& w, const GgufWeight& kv, float* y, float* y8) {
+          char name[64];
+          std::snprintf(name, sizeof(name), "raw_pair_%s", ggml_kernel_suffix(w.type));
+          auto* weight = w.data;
+          auto* weight8 = kv.data;
+          void* args[] = {&d_h_, &weight, &weight8, &y, &y8};
+          launch_timed(2, name, groups, 1, 1, 256, args);
+        };
+        pair(L.g_q, L.g_k, q, k);
+        pair(L.g_gate, L.g_v, gate, v);
+      } else {
+        launch_gguf_splitk(L.g_q, d_h_, q, T, Q_SPLITS, 2);
+        launch_gguf_splitk(L.g_k, d_h_, k, T, KV_SPLITS, 3);
+        launch_gguf_splitk(L.g_v, d_h_, v, T, KV_SPLITS, 3);
+        launch_gguf_splitk(L.g_gate, d_h_, gate, T, Q_SPLITS, 2);
+        if (!verify) {
+          void* args[] = {&q, &k, &v, &gate, &d_qbuf_, &d_kbuf_, &d_vbuf_, &d_gatebuf_};
+          launch_timed(8, "ggml_sum_qkvg", (KV_DIM + Q_DIM / 4) / 64, 2, T, 64, args);
+        }
+      }
     } else if (weights_.is_gguf) {
       const auto* packed = packed_chain ? attn_packed :
           prepare_gguf_input(d_h_, T, H, {&L.g_q, &L.g_k, &L.g_v, &L.g_gate});
@@ -784,6 +1131,9 @@ void Engine::run_forward_impl(int T, bool with_head) {
       run_linear(L.gate_proj, d_h_, d_gatebuf_, T);
     }
 
+    // One group per Q/K head plus one group per 128 gate float4s.
+    static_assert(HD == 128 && WINP == 2304);
+    constexpr int input_groups = HEADS + KVH + Q_DIM / (4 * HD);
     bool full = is_full_layer(li);
     int S = (T == 1 && full) ? 128 : 32;
     if (full) {
@@ -793,7 +1143,13 @@ void Engine::run_forward_impl(int T, bool with_head) {
       auto* ks = kv_.full_ks[fi];
       auto* vs = kv_.full_vs[fi];
       int* ptable = kv_.d_ptable[fi];
-      if (paired_kv) {
+      if (raw_pair) {
+        void* aqr[] = {&d_part_, &d_qbuf_, &d_gatebuf_, &kb, &vb, &ks, &vs, &ptable, &d_pos_, &qs};
+        launch_timed(4, "raw_input_full", input_groups, 1, 1, HD, aqr);
+      } else if (verify) {
+        void* aqr[] = {&d_part_, &d_qbuf_, &d_gatebuf_, &kb, &vb, &ks, &vs, &ptable, &d_pos_, &qs};
+        launch_timed(4, "ver16_qk_write_q8", T * 34, 1, 1, 128, aqr);
+      } else if (paired_kv) {
         void* aqr[] = {&d_qbuf_, &d_h_, &kb, &vb, &ks, &vs, &ptable, &d_pos_, &qs};
         launch_timed(4, "r3_qk_write256_q8", T * 34, 1, 1, 128, aqr);
       } else {
@@ -808,7 +1164,7 @@ void Engine::run_forward_impl(int T, bool with_head) {
           launch_timed(6, "attention_vt_pre16_q8", ((T + 15) >> 4) * 4, 1, 1, 256, aa);
       } else if (weights_.is_gguf && T == 16) {
         void* aa[] = {&d_qbuf_, &kb, &vb, &ks, &vs, &ptable, &d_attn_acc_, &d_attn_m_, &d_attn_l_, &d_pos_};
-        launch_timed(6, "lc_attn_ver16_q8", 2 * S * 2, 1, 1, 256, aa);
+        launch_timed(6, "lc_attn_ver16_q8", KVH * S, 1, 1, 512, aa);
       } else {
         void* aa[] = {&d_qbuf_, &kb, &vb, &ks, &vs, &ptable, &d_attn_acc_, &d_attn_m_, &d_attn_l_, &d_pos_, &T, &S};
         launch_timed(6, "attention_vt_sk_q8", (T * 2 * S + 7) / 8, 1, 1, 256, aa);
@@ -818,7 +1174,13 @@ void Engine::run_forward_impl(int T, bool with_head) {
       auto* kb = kv_.slide_k[slide_layer_idx(li)];
       auto* vb = kv_.slide_v[slide_layer_idx(li)];
       int* ptable = nullptr;
-      if (paired_kv) {
+      if (raw_pair) {
+        void* aqr[] = {&d_part_, &d_qbuf_, &d_gatebuf_, &kb, &vb, &weights_.invf, &d_pos_, &qs};
+        launch_timed(4, "raw_input_slide", input_groups, 1, 1, HD, aqr);
+      } else if (verify) {
+        void* aqr[] = {&d_part_, &d_qbuf_, &d_gatebuf_, &kb, &vb, &weights_.invf, &d_pos_, &wphys, &qs};
+        launch_timed(4, "ver16_qk_write", T * 34, 1, 1, 128, aqr);
+      } else if (paired_kv) {
         void* aqr[] = {&d_qbuf_, &d_h_, &kb, &vb, &ptable, &weights_.invf, &d_pos_, &wphys, &qs};
         launch_timed(4, "r3_qk_write256", T * 34, 1, 1, 128, aqr);
       } else {
@@ -836,16 +1198,17 @@ void Engine::run_forward_impl(int T, bool with_head) {
         launch_timed(5, "attention_vt_sk", (T * 2 * S + 7) / 8, 1, 1, 256, aa);
       }
     }
-    if (raw) {
-      void* am[] = {&d_attn_acc_, &d_attn_m_, &d_attn_l_, &d_gatedbuf_, &T, &S, &d_gatebuf_};
-      launch_timed(7, "raw_merge_gate", HEADS, 1, 1, 128, am);
+    if (chain) {
+      void* out = verify ? static_cast<void*>(d_zh_) : static_cast<void*>(d_gatedbuf_);
+      void* am[] = {&d_attn_acc_, &d_attn_m_, &d_attn_l_, &out, &T, &S, &d_gatebuf_};
+      launch_timed(7, verify ? "ver16_merge_gate" : "raw_merge_gate", T * HEADS, 1, 1, 128, am);
     } else if (T <= 16) {
       void* am[] = {&d_attn_acc_, &d_attn_m_, &d_attn_l_, &d_attnbuf_, &T, &S};
       launch_timed(7, "attention_merge_gqa", T * HEADS, 1, 1, 128, am);
     }
 
-    if (raw) {
-      finish_projection(L.g_o, d_gatedbuf_, L.post_attn_ln, L.pre_ffn_ln);
+    if (chain) {
+      finish_projection(L.g_o, raw ? d_gatedbuf_ : nullptr, L.post_attn_ln, L.pre_ffn_ln);
     } else if (weights_.is_gguf) {
       int nq = T * Q_DIM;
       if (T == 1) {
@@ -868,14 +1231,14 @@ void Engine::run_forward_impl(int T, bool with_head) {
     }
     if (packed_chain) {
       add_norm_pack(d_obuf_, L.post_attn_ln, L.pre_ffn_ln, d_zh_, nullptr);
-    } else if (!raw) {
+    } else if (!chain) {
       void* apa[] = {&d_x_, &d_obuf_, const_cast<float**>(&L.post_attn_ln), &hdim, &peps};
       launch_timed(0, "rms_norm_add", T, 1, 1, 256, apa);
       void* an2[] = {&d_x_, const_cast<float**>(&L.pre_ffn_ln), &d_h_, &hdim, &eps, &mode0};
       launch_timed(0, "rms_norm", T, 1, 1, 256, an2);
     }
     if (grouped) {
-      prepare_gguf_input(d_h_, T, H, {&L.g_mlp_gate, &L.g_mlp_up});
+      if (!verify) prepare_gguf_input(d_h_, T, H, {&L.g_mlp_gate, &L.g_mlp_up});
       float* up = d_part_ + FFN_SPLITS * T * INTER;
       launch_gguf_splitk(L.g_mlp_gate, d_h_, d_part_, T, FFN_SPLITS, 2);
       launch_gguf_splitk(L.g_mlp_up, d_h_, up, T, FFN_SPLITS, 2);
@@ -884,8 +1247,8 @@ void Engine::run_forward_impl(int T, bool with_head) {
       void* args[] = {&d_part_, &act};
       launch_timed(1, T == 1 ? "ggml_sum_silu_f32" : "ggml_sum_silu_f16",
                    T * INTER / 256, 1, 1, 256, args);
-      if (raw && li + 1 < LAYERS)
-        finish_projection(L.g_mlp_down, d_act_, L.post_ffn_ln, weights_.layers[li + 1].input_ln);
+      if (chain && li + 1 < LAYERS)
+        finish_projection(L.g_mlp_down, raw ? d_act_ : nullptr, L.post_ffn_ln, weights_.layers[li + 1].input_ln);
       else
         project(1, L.g_mlp_down, T == 1 ? d_act_ : nullptr, d_downbuf_);
     } else if (weights_.is_gguf) {
@@ -936,7 +1299,7 @@ void Engine::run_forward_impl(int T, bool with_head) {
     if (packed_chain && li + 1 < LAYERS) {
       add_norm_pack(d_downbuf_, L.post_ffn_ln, weights_.layers[li + 1].input_ln,
                     attn_packed, attn_plain);
-    } else if (!raw || li + 1 == LAYERS) {
+    } else if (!chain || li + 1 == LAYERS) {
       void* apf[] = {&d_x_, &d_downbuf_, const_cast<float**>(&L.post_ffn_ln), &hdim, &peps};
       launch_timed(0, "rms_norm_add", T, 1, 1, 256, apf);
     }
@@ -1011,8 +1374,43 @@ void Engine::forward_tokens(const int* ids, int T, int pos0) {
   h2d_slot_ ^= 1;
   wait_h2d(slot);
   weights_.embed.embed_rows(ids, T, h_eraw_[slot]);
-  *h_pos_[slot] = pos0;
-  CK_HIP(hipMemcpyAsync(d_pos_, h_pos_[slot], sizeof(int), hipMemcpyHostToDevice, stream_));
+  submit_prefill(slot, pos0, T);
+}
+
+void Engine::forward_prompt_slice(const int* ids, const std::vector<ImageSpan>& spans, int pos0, int T) {
+  if (spans.empty()) return forward_tokens(ids + pos0, T, pos0);
+  bool grew = kv_.ensure_tokens(pos0 + T);
+  if (cfg_.use_graphs && (grew || !graph_dec1_ || !graph_ver16_ || !graph_pre256_)) ensure_graphs();
+  int slot = h2d_slot_ & 1;
+  h2d_slot_ ^= 1;
+  wait_h2d(slot);
+  for (int p = pos0, end = pos0 + T; p < end;) {
+    float* dst = h_eraw_[slot] + size_t(p - pos0) * H;
+    if (ids[p] != kImageRow) {
+      const int begin = p;
+      do {
+        if (ids[p] < 0 || ids[p] >= VOCAB) throw std::invalid_argument("Invalid prompt token ID");
+        ++p;
+      } while (p < end && ids[p] != kImageRow);
+      weights_.embed.embed_rows(ids + begin, p - begin, dst);
+      continue;
+    }
+    const auto* span = image_at(spans, p);
+    if (!span || !span->image || span->image->width != H)
+      throw std::invalid_argument("Uncovered image row or incompatible embedding width");
+    const size_t offset = p - span->begin;
+    const size_t row = size_t(span->row0) + offset;
+    const size_t count = std::min<size_t>(span->count - offset, end - p);
+    if (row + count > span->image->fp32.size() / H)
+      throw std::invalid_argument("Image slice exceeds projected rows");
+    std::memcpy(dst, span->image->fp32.data() + row * H, count * H * sizeof(float));
+    p += static_cast<int>(count);
+  }
+  submit_prefill(slot, pos0, T);
+}
+
+void Engine::submit_prefill(int slot, int pos0, int T) {
+  upload_pos(pos0, slot);
   CK_HIP(hipMemcpyAsync(d_eraw_, h_eraw_[slot], (size_t)T * H * 4, hipMemcpyHostToDevice, stream_));
   record_h2d(slot);
 
@@ -1150,56 +1548,6 @@ int Engine::argmax_last(int T) {
   return h_pick_ids_[0];
 }
 
-uint64_t Engine::hash4(int a, int b, int c, int d) {
-  uint64_t h = 0x9e3779b97f4a7c15ull;
-  auto mix = [&](uint64_t v) {
-    h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
-  };
-  mix(static_cast<uint64_t>(a));
-  mix(static_cast<uint64_t>(b));
-  mix(static_cast<uint64_t>(c));
-  mix(static_cast<uint64_t>(d));
-  return h;
-}
-
-void Engine::index_ngrams_up_to(int len) {
-  // Index all 4-grams starting at i where i + 3 < len (all strictly inside resident_ids_).
-  while (ngram_indexed_ + 3 < len) {
-    int i = ngram_indexed_;
-    ngram4_[hash4(resident_ids_[i], resident_ids_[i + 1], resident_ids_[i + 2], resident_ids_[i + 3])] = i;
-    ngram_indexed_++;
-  }
-}
-
-bool Engine::lookup_draft(int anchor, int out15[15], int min_match) {
-  const int N = static_cast<int>(resident_ids_.size());
-  if (N < 3) return false;
-  index_ngrams_up_to(N);
-  auto hist = [&](int idx) -> int { return idx < N ? resident_ids_[idx] : anchor; };
-  uint64_t h = hash4(hist(N - 3), hist(N - 2), hist(N - 1), anchor);
-  auto it = ngram4_.find(h);
-  if (it == ngram4_.end()) return false;
-  int m0 = it->second;
-  if (m0 < 0 || m0 + 4 > N) return false;
-  if (hist(m0) != hist(N - 3) || hist(m0 + 1) != hist(N - 2) ||
-      hist(m0 + 2) != hist(N - 1) || hist(m0 + 3) != anchor) {
-    return false;
-  }
-  int mlen = 4;
-  while (mlen < 16 && m0 - (mlen - 3) >= 0 && N - mlen >= 0 &&
-         hist(m0 - (mlen - 3)) == hist(N - mlen)) {
-    mlen++;
-  }
-  if (mlen < min_match) return false;
-  int src = m0 + 4;
-  int span = (N + 1) - src;
-  if (span <= 0) return false;
-  for (int j = 0; j < 15; j++) {
-    out15[j] = hist(src + (j % span));
-  }
-  return true;
-}
-
 void Engine::bench_draft(int pos0) {
   if (!draft_ || !draft_->ready()) {
     std::printf("[BENCH-DRAFT] no draft loaded\n");
@@ -1247,54 +1595,96 @@ void Engine::bench_draft(int pos0) {
   std::fflush(stdout);
 }
 
-void Engine::check_vram_pressure(int needed_tokens) {
-  if (!draft_ || !draft_->ready()) return;
-  int new_pages = kv_.grow_target_pages(needed_tokens);
-  bool will_grow = new_pages > kv_.cap_pages;
-  size_t extra_bytes = will_grow ? static_cast<size_t>(new_pages - kv_.cap_pages) * KVPool::bytes_per_page_all() : 0;
-  MemStats ms = query_mem_stats();
-  if (!ms.dxgi_ok) return;
-  int64_t headroom = static_cast<int64_t>(ms.vram_local_budget) - static_cast<int64_t>(ms.vram_local_usage);
-  bool spilling = ms.vram_nonlocal_usage > (160ull << 20);
-  bool tight = headroom < static_cast<int64_t>(extra_bytes + (640ull << 20));
-  if (!spilling && !tight) return;
-  CK_HIP(hipStreamSynchronize(stream_));
+namespace {
+constexpr double kGiB = 1073741824.0;
+constexpr double kDraftCooldownMs = 30000.0;
+
+constexpr int64_t local_headroom(const MemStats& ms) {
+  return static_cast<int64_t>(ms.vram_local_budget) - static_cast<int64_t>(ms.vram_local_usage);
+}
+
+constexpr bool draft_pressure(const MemStats& ms, size_t need) {
+  return ms.dxgi_ok && (local_headroom(ms) < need + (need ? 0.32 : 0.30) * kGiB ||
+                        ms.vram_nonlocal_usage >= (need ? 0.10 : 0.12) * kGiB);
+}
+
+constexpr bool draft_fits(const MemStats& ms) {
+  return ms.dxgi_ok && local_headroom(ms) >= 2.25 * kGiB && ms.vram_nonlocal_usage < 0.10 * kGiB;
+}
+
+void trim_default_pool() {
+  hipMemPool_t pool = nullptr;
+  if (hipDeviceGetDefaultMemPool(&pool, 0) == hipSuccess && pool) (void)hipMemPoolTrimTo(pool, 0);
+}
+
+MemStats trim_and_query_vram(hipStream_t stream) {
+  CK_HIP(hipStreamSynchronize(stream));
+  trim_default_pool();
+  return query_mem_stats();
+}
+} // namespace
+
+void Engine::shed_draft() {
+  // The caller drained the stream. Invalidate graphs before freeing their feature buffer.
   set_draft_feats(nullptr);
   draft_.reset();
   ckpt_.draft_k.clear();
   ckpt_.draft_v.clear();
-  {
-    hipMemPool_t pool = nullptr;
-    if (hipDeviceGetDefaultMemPool(&pool, 0) == hipSuccess && pool) (void)hipMemPoolTrimTo(pool, 0);
-  }
-  if (cfg_.use_graphs) ensure_graphs();
+  trim_default_pool();
+  draft_reload_after_ms_ = now_ms() + kDraftCooldownMs;
+}
+
+void Engine::check_vram_pressure(int needed_tokens) {
+  if (cfg_.strict_memory || !draft_ || !draft_->ready()) return;
+  const int pages = kv_.grow_target_pages(needed_tokens) - kv_.cap_pages;
+  const size_t extra_bytes = pages * KVPool::bytes_per_page_all();
+  MemStats ms = query_mem_stats();
+  // Reclaim at 0.10 GiB even in the post-growth hysteresis band.
+  if (!ms.dxgi_ok || (!draft_pressure(ms, extra_bytes) && ms.vram_nonlocal_usage < 0.10 * kGiB)) return;
+  ms = trim_and_query_vram(stream_);
+  if (!draft_pressure(ms, extra_bytes)) return;
+  shed_draft();
   std::printf("[VRAM-GUARD] shed DFlashDraft to avoid WDDM PCIe spill (ctx=%d, headroom=%.2f GiB, nonlocal=%.2f GiB, need=%.2f GiB); prompt-lookup stays active\n",
-              needed_tokens, headroom / 1073741824.0, ms.vram_nonlocal_usage / 1073741824.0, extra_bytes / 1073741824.0);
+              needed_tokens, local_headroom(ms) / kGiB, ms.vram_nonlocal_usage / kGiB, extra_bytes / kGiB);
   print_mem_stats("after-shed-draft");
 }
 
-void Engine::maybe_reload_draft(int prompt_tokens) {
-  if (cfg_.draft_path.empty() || draft_ || prompt_tokens >= 48000) return;
-  MemStats ms = query_mem_stats();
-  if (!ms.dxgi_ok) return;
-  int64_t headroom = static_cast<int64_t>(ms.vram_local_budget) - static_cast<int64_t>(ms.vram_local_usage);
-  if (ms.vram_nonlocal_usage >= (256ull << 20) || headroom < (2700ll << 20)) return;
+void Engine::maybe_reload_draft() {
+  if (cfg_.strict_memory || cfg_.draft_path.empty() || draft_ || now_ms() < draft_reload_after_ms_) return;
+  if (!draft_fits(query_mem_stats())) return;
   draft_ = std::make_unique<DFlashDraft>();
   std::string err;
   if (!draft_->load(*this, cfg_.draft_path, &err)) {
     std::fprintf(stderr, "[VRAM-GUARD] draft reload failed: %s\n", err.c_str());
     set_draft_feats(nullptr);
     draft_.reset();
-    if (cfg_.use_graphs) ensure_graphs();
+    draft_reload_after_ms_ = now_ms() + kDraftCooldownMs;
     return;
   }
   std::printf("[VRAM-GUARD] reloaded DFlashDraft\n");
   std::fflush(stdout);
 }
 
+void Engine::prepare_kv(int needed_tokens, bool allow_reload) {
+  if (needed_tokens > kv_.cap_pages * PAGE_TOKENS) {
+    check_vram_pressure(needed_tokens);
+    if (kv_.ensure_tokens(needed_tokens)) destroy_graphs();
+  }
+  // Measure reload eligibility against the final allocation. Loading can capture graphs itself.
+  if (allow_reload) maybe_reload_draft();
+  check_vram_pressure(needed_tokens);
+  ensure_graphs();  // Generation-checked, after both KV and draft pointers have settled.
+}
+
 GenResult Engine::generate(const GenRequest& req) {
   GenResult res;
   const std::vector<int>& prompt = req.prompt_ids;
+  const bool mixed = !req.image_spans.empty();
+  if (mixed) {
+    validate_image_spans(prompt, req.image_spans);
+  } else if (std::find(prompt.begin(), prompt.end(), kImageRow) != prompt.end()) {
+    throw std::invalid_argument("Image row without a projection");
+  }
   const int P = static_cast<int>(prompt.size());
   res.prompt_tokens = P;
   if (P <= 0 || req.max_new <= 0) return res;
@@ -1302,54 +1692,105 @@ GenResult Engine::generate(const GenRequest& req) {
   if (max_new <= 0) return res;
 
   bool draft_on = (draft_ && draft_->ready());
-  const int max_rewind = draft_on ? 16 : (WINP - WIN);
+  constexpr int draft_ring = WIN + 16;
+  const int max_rewind = (draft_on ? draft_ring : WINP) - WIN;
+  const double prepare_start = now_ms();
+  const bool chat_cache = cfg_.context_cache_mib > 0 && !cfg_.strict_memory &&
+                          cfg_.max_t == PAGE_TOKENS && !mixed;
 
   // Level 1: Hot resident KV reuse (exact within ring slack)
   int lcp = 0;
   int lcp_lim = std::min<int>(static_cast<int>(resident_ids_.size()), std::max(0, P - 1));
-  while (lcp < lcp_lim && resident_ids_[lcp] == prompt[lcp]) lcp++;
+  const bool mixed_cache = mixed || !resident_spans_.empty();
+  // Never reuse a prefix after an exception interrupted a KV write.
+  struct InvalidateOnError {
+    Engine& engine;
+    int exceptions;
+    ~InvalidateOnError() {
+      if (std::uncaught_exceptions() > exceptions) {
+        engine.reset();
+        engine.forget_live_checkpoint();
+      }
+    }
+  } cache_guard{*this, std::uncaught_exceptions()};
+  if (mixed_cache) {
+    lcp = mixed_lcp(resident_ids_, resident_spans_, prompt, req.image_spans, lcp_lim);
+  } else {
+    while (lcp < lcp_lim && resident_ids_[lcp] == prompt[lcp]) lcp++;
+  }
+  bool hot = lcp > 0 && static_cast<int>(resident_ids_.size()) - lcp <= max_rewind &&
+      target_writes_.retains(lcp, WIN, WINP) &&
+      (!draft_on || draft_writes_.retains(lcp, WIN, draft_ring));
+  bool use_live = !hot && ckpt_.aligned_pos > 0 && ckpt_.aligned_pos < P &&
+      (!draft_on || (!ckpt_.draft_k.empty() && !ckpt_.draft_v.empty())) &&
+      checkpoint_matches(ckpt_, prompt, req.image_spans);
+  PrefixSnapshot incoming;
+  if (chat_cache && req.external && !inactive_.empty()) {
+    const int local = hot ? lcp : (use_live ? ckpt_.aligned_pos : 0);
+    incoming = take_prefix(prompt, local, draft_on);
+    if (incoming.full) hot = use_live = false;
+  }
 
   int cached = 0;
-  if (lcp > 0 && static_cast<int>(resident_ids_.size()) - lcp <= max_rewind) {
+  if (hot) {
     cached = lcp;
+    if (lcp < ckpt_.aligned_pos) {
+      if (chat_cache && lcp < (ckpt_.replayable ? ckpt_.aligned_pos : replay_anchor_.aligned_pos))
+        archive_prefix();
+      ckpt_ = {};
+      if (lcp < replay_anchor_.aligned_pos) replay_anchor_ = {};
+    }
     resident_ids_.resize(lcp);
     pos_ = lcp;
-    if (lcp < ngram_indexed_) { ngram4_.clear(); ngram_indexed_ = 0; }
-  } else if (ckpt_.aligned_pos > 0 && ckpt_.aligned_pos < P &&
-             ckpt_.prefix_ids.size() == static_cast<size_t>(ckpt_.aligned_pos) &&
-             std::equal(ckpt_.prefix_ids.begin(), ckpt_.prefix_ids.end(), prompt.begin())) {
-    // Level 2: Aligned 256-token prefix snapshot in host RAM
-    kv_.restore_sliding_from_host(ckpt_.slide_k, ckpt_.slide_v);
-    if (draft_on && !ckpt_.draft_k.empty()) draft_->restore_kv_from_host(ckpt_.draft_k, ckpt_.draft_v);
-    resident_ids_ = ckpt_.prefix_ids;
-    pos_ = ckpt_.aligned_pos;
-    cached = pos_;
-    ngram4_.clear();
-    ngram_indexed_ = 0;
-  } else {
+  } else if (!use_live) {
+    // Save before shrinking, reusing, or overwriting any page of the outgoing chat.
+    if (chat_cache) archive_prefix();
     reset();
-    // Full KV [0, P) is about to be overwritten: any older snapshot is no longer valid.
-    ckpt_ = PrefixSnapshot{};
-    if (P <= cfg_.initial_kv_tokens && kv_.shrink_to(cfg_.initial_kv_tokens)) {
-      if (cfg_.use_graphs) ensure_graphs();
-    }
-    maybe_reload_draft(P);
+    forget_live_checkpoint();
+    if (!cfg_.strict_memory && P <= cfg_.initial_kv_tokens && kv_.shrink_to(cfg_.initial_kv_tokens))
+      destroy_graphs();
+  }
+
+  prepare_kv(P + std::min(max_new, 1024), !draft_on);
+  // A newly loaded draft has no resident ring. Rebuild it if the prefix lacks draft KV.
+  if (!draft_on && draft_ && (hot || (use_live && (ckpt_.draft_k.empty() || ckpt_.draft_v.empty())))) {
+    hot = use_live = false;
+    cached = 0;
+    reset();
+    forget_live_checkpoint();
+  }
+  if (mixed_cache) resident_spans_ = req.image_spans;
+  draft_on = (draft_ && draft_->ready());
+
+  // Growth can move every full-attention pointer, and the draft may have
+  // reloaded since selection. Never restore an incomplete draft window.
+  if (incoming.full && (!draft_on || (!incoming.draft_k.empty() && !incoming.draft_v.empty())) &&
+      transfer_full_prefix(incoming, true)) {
+    // Keep a host mirror only if it fits alongside inactive chats. Repeated
+    // switches then need just an upload, without re-reading the outgoing KV.
+    if (inactive_bytes() + incoming.host_bytes() > (size_t(cfg_.context_cache_mib) << 20))
+      incoming.full.reset();
+    ckpt_ = std::move(incoming);
+    use_live = true;
+  }
+  incoming = {};
+  if (use_live) {
+    CK_HIP(hipStreamSynchronize(stream_));
+    kv_.restore_sliding_from_host(ckpt_.slide_k, ckpt_.slide_v);
+    if (draft_on) draft_->restore_kv_from_host(ckpt_.draft_k, ckpt_.draft_v);
+    resident_ids_ = ckpt_.prefix_ids;
+    cached = pos_ = ckpt_.aligned_pos;
+    // Only the window ending at the snapshot is guaranteed valid.
+    target_writes_ = {pos_ + (WINP - WIN)};
+    draft_writes_ = {pos_ + (draft_ring - WIN)};
   }
   res.cached_tokens = cached;
-
-  // Never let KV growth push weights/KV into WDDM shared memory (PCIe): shed the draft first.
-  const int pre_need = P + std::min(max_new, 1024);
-  check_vram_pressure(pre_need);
-  // Pre-grow full KV in one jump to avoid stepped HIP allocator fragmentation & mid-prefill recaptures.
-  if (kv_.ensure_tokens(pre_need) && cfg_.use_graphs) ensure_graphs();
-  check_vram_pressure(pre_need);
-  draft_on = (draft_ && draft_->ready());
+  const bool replayable = chat_cache && (cached == 0 || (use_live && ckpt_.replayable));
 
   // Aligned checkpoint boundary for external requests (multi-turn Pi tool loops!)
   const int C = ((P - 1) / PAGE_TOKENS) * PAGE_TOKENS;
   bool need_ckpt = req.external && C > 0 &&
-                   (C != ckpt_.aligned_pos || ckpt_.prefix_ids.size() != static_cast<size_t>(C) ||
-                    !std::equal(ckpt_.prefix_ids.begin(), ckpt_.prefix_ids.end(), prompt.begin()));
+                   (C != ckpt_.aligned_pos || !checkpoint_matches(ckpt_, prompt, req.image_spans));
 
   const auto* streaming = req.on_token.target<GenStreamCallbacks>();
   const auto* on_prefill = streaming && streaming->on_prefill ? &streaming->on_prefill : nullptr;
@@ -1363,28 +1804,42 @@ GenResult Engine::generate(const GenRequest& req) {
     if (on_prefill && !(*on_prefill)(pos_, P, cached, 0, 0.0)) {
       // Cache selection may have rewound the resident prefix without rewriting its sliding window.
       reset();
+      forget_live_checkpoint();
       return res;
     }
-    const double t_pre0 = now_ms();
+    const double t_pre0 = (!hot && chat_cache) ? prepare_start : now_ms();
 
     bool cancelled = false;
     while (pos_ < P) {
       int end = (need_ckpt && pos_ < C) ? C : P;
       int seg = std::min(cfg_.max_t, end - pos_);
-      forward_tokens(prompt.data() + pos_, seg, pos_);
+      forward_prompt_slice(prompt.data(), req.image_spans, pos_, seg);
       // The next snapshot or proposal needs the full ring, including 16 rewind slots.
-      constexpr int draft_ring = 2064;
-      if (draft_on && pos_ + seg > end - draft_ring)
+      target_writes_.record(pos_ + seg);
+      if (draft_on && pos_ + seg > end - draft_ring) {
         draft_->inject(*this, pos_, seg);
+        draft_writes_.record(pos_ + seg);
+      }
       resident_ids_.insert(resident_ids_.end(), prompt.begin() + pos_, prompt.begin() + pos_ + seg);
       pos_ += seg;
       last_T = seg;
       if (need_ckpt && pos_ == C) {
         CK_HIP(hipStreamSynchronize(stream_));
+        // A hot continuation may include decode1/verify16 or a short prompt
+        // tail. Its KV is valid locally but differs from a fresh page prefill.
+        // Retain the older cold-equivalent boundary for a future chat switch.
+        if (!replayable && ckpt_.replayable &&
+            ckpt_.host_bytes() <= (size_t(cfg_.context_cache_mib) << 20))
+          replay_anchor_ = std::move(ckpt_);
+        if (replayable) replay_anchor_ = {};
+        ckpt_.full.reset();
+        ckpt_.replayable = replayable;
         ckpt_.aligned_pos = C;
         ckpt_.prefix_ids.assign(prompt.begin(), prompt.begin() + C);
+        ckpt_.image_spans = clip_spans(req.image_spans, C);
         kv_.save_sliding_to_host(ckpt_.slide_k, ckpt_.slide_v);
         if (draft_on) draft_->save_kv_to_host(ckpt_.draft_k, ckpt_.draft_v);
+        else { ckpt_.draft_k.clear(); ckpt_.draft_v.clear(); }
         need_ckpt = false;
       }
       if (!on_prefill) continue;
@@ -1415,12 +1870,32 @@ GenResult Engine::generate(const GenRequest& req) {
     if (cancelled) {
       // An interrupted prefill may have overwritten a checkpoint or skipped draft KV rows.
       reset();
-      clear_prefix_ckpt();
+      forget_live_checkpoint();
       return res;
     }
-    if (on_prefill && !(*on_prefill)(P, P, cached, P - cached, res.prefill_ms)) return res;
+    if (on_prefill && !(*on_prefill)(P, P, cached, P - cached, res.prefill_ms)) {
+      if (mixed) {
+        reset();
+        forget_live_checkpoint();
+      }
+      return res;
+    }
   }
 
+  // Keep a compact penalty window. Rebuild it from the retained prefix on a rewind.
+  std::vector<int> real_history;
+  auto rebuild_history = [&] {
+    real_history.clear();
+    for (auto it = resident_ids_.rbegin(); it != resident_ids_.rend() && real_history.size() < 2048; ++it)
+      if (*it >= 0) real_history.push_back(*it);
+    std::reverse(real_history.begin(), real_history.end());
+  };
+  auto append_history = [&](int id) {
+    if (real_history.size() >= 4096) real_history.erase(real_history.begin(), real_history.begin() + 2048);
+    real_history.push_back(id);
+  };
+  if (mixed) rebuild_history();
+  const auto& history = mixed ? real_history : resident_ids_;
   Sampler sampler(req.sampler);
   const bool sampler_active = req.sampler.active();
   std::vector<float> logits_buf;
@@ -1439,10 +1914,33 @@ GenResult Engine::generate(const GenRequest& req) {
     tok = argmax_last(last_T);
   } else {
     compute_logits_last(last_T, logits_buf.data(), false);
-    tok = sampler.pick(logits_buf.data(), VOCAB, resident_ids_, allowed0);
+    tok = sampler.pick(logits_buf.data(), VOCAB, history, allowed0);
   }
 
-  auto emit_one = [&](int em) -> bool {
+  SuffixDraft suffix;
+  SpeculationGate gate(P);
+  const bool use_spec = cfg_.use_spec && !sampler_active && max_new >= 3 && P + 16 < cfg_.max_ctx;
+  // Tool requests first generate a constrained recipient header. Include it
+  // in SAM history, but align edits and identifiers to the answer body.
+  size_t route_tokens = 0, indexed = 0;
+  auto propose_local = [&]() -> DraftProposal {
+    if (res.out_ids.size() <= route_tokens) return {};
+    if (!indexed) {
+      // resident_ids_ includes all committed inputs except the pending anchor.
+      // Image placeholders are opaque to SAM and must never reach the tokenizer.
+      const auto context = std::span<const int>(resident_ids_).first(P + route_tokens);
+      suffix.reset(context, max_new - static_cast<int>(route_tokens), mixed ? nullptr : cfg_.tokenizer);
+      indexed = route_tokens;
+    }
+    while (indexed < res.out_ids.size()) suffix.append(res.out_ids[indexed++]);
+    DraftProposal candidate = suffix.propose();
+    // As with the old lookup, never pass an image row to the token-only verifier.
+    if (std::any_of(candidate.ids.begin(), candidate.ids.begin() + candidate.size,
+                    [](int id) { return id < 0 || id >= VOCAB; })) return {};
+    return candidate;
+  };
+  auto emit_one = [&](int em, bool constrained = false) -> bool {
+    if (constrained && route_tokens == res.out_ids.size()) ++route_tokens;
     res.out_ids.push_back(em);
     if (req.on_token) {
       if (!req.on_token(em)) {
@@ -1453,39 +1951,45 @@ GenResult Engine::generate(const GenRequest& req) {
     return true;
   };
 
-  bool cont = emit_one(tok);
+  bool cont = emit_one(tok, allowed0 != nullptr);
   bool draft_disabled = false;
   int escape_steps = 0;
   std::unique_ptr<Sampler> escape_sampler;
   constexpr int kMaxEscapes = 8;
-  int cooldown = 0;
-  int zero_streak = 0;
   int slow_steps = 0;
-  int cand[15];
   int picks[16];
 
   auto check_wddm_thrash = [&](double step_ms, double limit_ms) {
-    if (!draft_on || !draft_) return;
+    if (cfg_.strict_memory || !draft_on || !draft_) return;
     if (step_ms > limit_ms) {
       if (++slow_steps >= 2) {
-        CK_HIP(hipStreamSynchronize(stream_));
-        set_draft_feats(nullptr);
-        draft_.reset();
-        ckpt_.draft_k.clear();
-        ckpt_.draft_v.clear();
-        {
-          hipMemPool_t pool = nullptr;
-          if (hipDeviceGetDefaultMemPool(&pool, 0) == hipSuccess && pool) (void)hipMemPoolTrimTo(pool, 0);
-        }
-        if (cfg_.use_graphs) ensure_graphs();
+        // Two slow steps override even a healthy or unavailable DXGI reading.
+        const auto ms = trim_and_query_vram(stream_);
+        shed_draft();
         draft_on = false;
         slow_steps = 0;
-        std::printf("[VRAM-GUARD] WDDM paging detected (step=%.1f ms > %.0f ms @ pos=%d); shed DFlashDraft to recover decode speed\n",
-                    step_ms, limit_ms, pos_);
+        std::printf("[VRAM-GUARD] WDDM paging detected (step=%.1f ms > %.0f ms @ pos=%d, nonlocal=%.2f GiB); shed DFlashDraft to recover decode speed\n",
+                    step_ms, limit_ms, pos_, ms.dxgi_ok ? ms.vram_nonlocal_usage / kGiB : -1.0);
         print_mem_stats("after-thrash-shed");
       }
     } else {
       slow_steps = 0;
+    }
+  };
+
+  // Decode can outgrow the initial 1024-token reservation. Never reload mid-request.
+  auto guard_decode_growth = [&](int rows) {
+    if (draft_on && pos_ + rows > kv_.cap_pages * PAGE_TOKENS) {
+      prepare_kv(pos_ + rows, false);
+      draft_on = draft_ && draft_->ready();
+    }
+  };
+
+  auto commit_rows = [&](int rows) {
+    target_writes_.record(pos_ + rows);
+    if (draft_on && !draft_disabled) {
+      draft_->inject(*this, pos_, rows);
+      draft_writes_.record(pos_ + rows);
     }
   };
 
@@ -1509,25 +2013,31 @@ GenResult Engine::generate(const GenRequest& req) {
       res.out_ids.resize(keep);
       pos_ = new_pos;
       resident_ids_.resize(static_cast<size_t>(pos_));
-      if (pos_ < ngram_indexed_ + 3) { ngram4_.clear(); ngram_indexed_ = 0; }
-      if (rewound > 16) draft_disabled = true;
+      if (mixed) {
+        resident_spans_ = clip_spans(resident_spans_, pos_);
+        rebuild_history();
+      }
+      // Lazily rebuild with only the kept tokens if speculation resumes.
+      route_tokens = std::min(route_tokens, keep);
+      indexed = 0;
+      if (rewound > 16 || !draft_writes_.retains(pos_, WIN, draft_ring)) draft_disabled = true;
       if (req.on_rewind) req.on_rewind(keep);
 
       // verify16 may have written another 15 rows beyond the committed prefix.
       // If the sliding ring wrapped, resizing the token history cannot restore it.
-      if (rewound + 15 > WINP - WIN && new_pos + rewound + 15 > WINP) {
+      if (!target_writes_.retains(new_pos, WIN, WINP)) {
         int from = 0;
         if (ckpt_.aligned_pos > 0 && ckpt_.aligned_pos <= new_pos &&
-            ckpt_.prefix_ids.size() == static_cast<size_t>(ckpt_.aligned_pos) &&
-            std::equal(ckpt_.prefix_ids.begin(), ckpt_.prefix_ids.end(), resident_ids_.begin())) {
+            checkpoint_matches(ckpt_, resident_ids_, resident_spans_)) {
           kv_.restore_sliding_from_host(ckpt_.slide_k, ckpt_.slide_v);
           from = ckpt_.aligned_pos;
         } else {
-          clear_prefix_ckpt();
+          forget_live_checkpoint();
         }
+        target_writes_ = {std::max(new_pos, from + (WINP - WIN))};
         while (from < new_pos) {
           const int seg = std::min(cfg_.max_t, new_pos - from);
-          forward_tokens(resident_ids_.data() + from, seg, from);
+          forward_prompt_slice(resident_ids_.data(), resident_spans_, from, seg);
           from += seg;
         }
       }
@@ -1553,11 +2063,12 @@ GenResult Engine::generate(const GenRequest& req) {
       apply_softcap(logits_buf.data());
       const std::vector<int>* alw = req.allowed_fn ? req.allowed_fn(res.out_ids) : nullptr;
       resident_ids_.push_back(anchor);
-      int next_tok = escape_sampler->pick(logits_buf.data(), VOCAB, resident_ids_, alw, avoid_tok);
-      if (draft_on && !draft_disabled) draft_->inject(*this, pos_, 1);
+      if (mixed) append_history(anchor);
+      int next_tok = escape_sampler->pick(logits_buf.data(), VOCAB, history, alw, avoid_tok);
+      commit_rows(1);
       pos_ += 1;
       tok = next_tok;
-      cont = emit_one(tok);
+      cont = emit_one(tok, alw != nullptr);
       continue;
     }
 
@@ -1565,53 +2076,63 @@ GenResult Engine::generate(const GenRequest& req) {
     const std::vector<int>* allowed = req.allowed_fn ? req.allowed_fn(res.out_ids) : nullptr;
     int rem = max_new - static_cast<int>(res.out_ids.size());
     const bool escaping = (escape_steps > 0 && escape_sampler != nullptr);
-    bool can_spec = cfg_.use_spec && !sampler_active && !escaping && !allowed && rem >= 2 && (pos_ + 16 < cfg_.max_ctx);
+    const bool can_spec = use_spec && !escaping && !allowed && rem >= 2 && (pos_ + 16 < cfg_.max_ctx);
 
     if (can_spec) {
-      bool used_lookup = lookup_draft(anchor, cand, (draft_on && !draft_disabled) ? 6 : 4);
-      bool used_draft = false;
-      if (!used_lookup && draft_on && !draft_disabled && cooldown == 0) {
-        draft_->propose(*this, anchor, pos_, cand);
-        used_draft = true;
+      DraftProposal candidate = propose_local();
+      auto route = gate.choose(candidate, draft_on && !draft_disabled, rem);
+      double proposal_ms = 0;
+      if (route == DraftRoute::DFlash) {
+        candidate = {};
+        candidate.route = route;
+        candidate.size = 15;
+        const double start = now_ms();
+        draft_->propose(*this, anchor, pos_, candidate.ids.data());
+        proposal_ms = now_ms() - start;
+        // propose() writes the draft ring even if the gate declines verification.
+        draft_writes_.record(pos_ + 16);
+        // A predicted stop caps the expected payoff. Draft time is sunk.
+        const auto stop = std::find_if(candidate.ids.begin(), candidate.ids.end(), is_stop_token);
+        const int horizon = std::min(rem, 1 + static_cast<int>(stop - candidate.ids.begin()));
+        if (gate.expected_tps(candidate, horizon, true) <= gate.expected_tps({}, horizon))
+          route = DraftRoute::None;
       }
-      if (used_lookup || used_draft) {
+      if (route != DraftRoute::None) {
         int ids16[16];
         ids16[0] = anchor;
-        std::memcpy(ids16 + 1, cand, 15 * sizeof(int));
-        double t_st = now_ms();
+        std::copy(candidate.ids.begin(), candidate.ids.end(), ids16 + 1);
+        const double t_st = now_ms();
+        guard_decode_growth(16);
         verify16(ids16, pos_, picks);
-        check_wddm_thrash(now_ms() - t_st, 68.0);
-        int acc = 0;
-        while (acc < 15 && picks[acc] == cand[acc]) acc++;
-
-        int committed = 0;
-        for (int j = 0; j <= acc; j++) {
-          committed = j + 1;
-          int em = (j < acc) ? cand[j] : picks[acc];
+        target_writes_.record(pos_ + 16);
+        const double verify_ms = now_ms() - t_st;
+        check_wddm_thrash(verify_ms, 68.0);
+        const int committed = commit_verified(candidate, picks, [&](int em) {
           tok = em;
           cont = emit_one(em);
-          if (!cont) break;
-        }
-        if (draft_on && !draft_disabled) draft_->inject(*this, pos_, committed);
+          // Stop at the same logical boundary as sequential decoding. The
+          // outer loop handles a rewind or a newly constrained route.
+          return cont && !detect_cycle(res.out_ids) && !detect_ngram_loop(res.out_ids)
+                      && !(req.allowed_fn && req.allowed_fn(res.out_ids));
+        });
+        const double inject = now_ms();
+        commit_rows(committed);
+        gate.observe_verify(candidate, committed, verify_ms + (now_ms() - inject), proposal_ms);
         resident_ids_.insert(resident_ids_.end(), ids16, ids16 + committed);
-        pos_ += committed;
-        res.spec_accepted += (committed > 0 ? committed - 1 : 0);
-        if (used_draft) {
-          if (acc == 0) {
-            zero_streak++;
-            if (zero_streak >= 2) { cooldown = 6; zero_streak = 0; }
-          } else {
-            zero_streak = 0;
-          }
+        if (mixed) {
+          for (int j = 0; j < committed; ++j) append_history(ids16[j]);
         }
+        pos_ += committed;
+        res.spec_accepted += committed - 1;
         continue;
       }
-      if (cooldown > 0) cooldown--;
     }
 
-    // Exact plain decode1 path (sampled, escaping, constrained, cooldown, or --no-spec)
+    // Exact plain decode1 path (including unprofitable speculative steps).
     int next_tok;
     double t_st = now_ms();
+    guard_decode_growth(1);
+    if (mixed) append_history(anchor);
     if (!sampler_active && !escaping && !allowed) {
       next_tok = decode1(anchor, pos_);
     } else {
@@ -1620,19 +2141,20 @@ GenResult Engine::generate(const GenRequest& req) {
       apply_softcap(logits_buf.data());
       resident_ids_.push_back(anchor);
       if (escaping) {
-        next_tok = escape_sampler->pick(logits_buf.data(), VOCAB, resident_ids_, allowed);
+        next_tok = escape_sampler->pick(logits_buf.data(), VOCAB, history, allowed);
         escape_steps--;
       } else {
-        next_tok = sampler.pick(logits_buf.data(), VOCAB, resident_ids_, allowed);
+        next_tok = sampler.pick(logits_buf.data(), VOCAB, history, allowed);
       }
       resident_ids_.pop_back();
     }
     check_wddm_thrash(now_ms() - t_st, 52.0);
-    if (draft_on && !draft_disabled) draft_->inject(*this, pos_, 1);
+    commit_rows(1);
+    if (can_spec) gate.observe_decode(now_ms() - t_st);
     resident_ids_.push_back(anchor);
     pos_ += 1;
     tok = next_tok;
-    cont = emit_one(tok);
+    cont = emit_one(tok, allowed != nullptr);
   }
 
   res.decode_ms = now_ms() - t_dec0;
@@ -1659,3 +2181,34 @@ std::vector<int> Engine::generate_greedy(const std::vector<int>& prompt, int max
 }
 
 } // namespace rdna4
+
+#ifdef RDNA4_HAS_VISION_SESSION
+// Build the loaders in this translation unit so CK_HIP can unwind strict
+// activation without changing the error policy in common.h or other modules.
+namespace rdna4 {
+namespace {
+hipError_t hipMalloc(void** ptr, size_t bytes) {
+  auto status = ::hipMalloc(ptr, bytes);
+  if (status == hipSuccess && StrictLoad::current) {
+    try {
+      StrictLoad::current->allocations.insert(*ptr);
+    } catch (...) {
+      (void)::hipFree(*ptr);
+      *ptr = nullptr;
+      throw;
+    }
+  }
+  return status;
+}
+
+hipError_t hipFree(void* ptr) {
+  if (StrictLoad::current) StrictLoad::current->allocations.erase(ptr);
+  return ::hipFree(ptr);
+}
+} // namespace
+} // namespace rdna4
+#include "weights.cpp"
+#ifdef RDNA4_HAS_DRAFT
+#include "draft.cpp"
+#endif
+#endif

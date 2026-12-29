@@ -1,0 +1,100 @@
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace rdna4 {
+
+class Tokenizer;
+enum class DraftRoute { None, Suffix, Bytes, Edit, DFlash };
+
+// The physical ring may have been written beyond the committed prefix.
+// Keep that high water mark across short rewinds until a full restore.
+struct RingWrites {
+  int end = 0;
+  void record(int exclusive_end) { if (end < exclusive_end) end = exclusive_end; }
+  bool retains(int position, int window, int capacity) const {
+    return end <= capacity || end - position <= capacity - window;
+  }
+};
+
+struct DraftProposal {
+  // Unused rows are valid input padding for the fixed width target. They
+  // are never compared or committed, even when a target pick is zero.
+  std::array<int, 15> ids{};
+  int size = 0;
+  DraftRoute route = DraftRoute::None;
+  int match = 0;     // length of the longest previously seen token suffix
+  int support = 0;   // occurrences of the winning next token
+  int total = 0;     // occurrences with a continuation
+};
+
+// Row i is valid only if all earlier input hypotheses matched. This loop is
+// shared by the engine and CPU replay. Always emit the TARGET pick, including
+// the first mismatch or the bonus row after the last real hypothesis.
+template<class Emit>
+int commit_verified(const DraftProposal& draft, const int (&picks)[16], Emit emit) {
+  for (int i = 0; ; ++i) {
+    if (!emit(picks[i]) || i == draft.size || picks[i] != draft.ids[i]) return i + 1;
+  }
+}
+
+// One index per request. Append only target output, including the pending
+// anchor. On a rewind, reset with the original prompt and replay the kept IDs.
+class SuffixDraft {
+public:
+  static constexpr int max_tokens = 300 * 1024;
+  void reset(std::span<const int> prompt, int max_new, const Tokenizer* tokenizer = nullptr);
+  void append(int token);
+  DraftProposal propose() const;
+  size_t reserved_bytes() const;
+  size_t peak_index_bytes() const { return peak_bytes_; }
+  int longest_match() const;
+
+private:
+  // The SAM has at most 2N states and 3N transitions. A flat hash index
+  // handles large fan-out, while adjacency links allow enumeration/cloning.
+  struct State { int length, link, head, count, end, degree; };
+  struct Edge { int from, token, to, next; };
+  std::vector<State> states_;
+  std::vector<Edge> edges_;
+  std::vector<int> slots_;
+  int last_ = 0, limit_ = 0, generated_ = 0;
+  size_t peak_bytes_ = 0;
+  int& slot(int from, int token);
+  int find_edge(int from, int token);
+  void add_edge(int from, int token, int to);
+  void extend(int token, bool online);
+  void count_prompt();
+
+  const Tokenizer* tokenizer_ = nullptr;  // borrowed from the active session
+  std::vector<int> edit_;
+  std::string identifiers_, prefix_;
+  std::array<int, 8> prefix_ids_{};
+  void prepare_text(std::span<const int> prompt);
+  DraftProposal aligned() const;
+};
+
+// Latencies in ms. Priors come from the archived 0K/142K timings and are
+// updated from this request's synchronized calls. No extra device events.
+class SpeculationGate {
+public:
+  explicit SpeculationGate(int context);
+  DraftRoute choose(const DraftProposal& cpu, bool dflash, int remaining) const;
+  double expected_tps(const DraftProposal& draft, int remaining, bool paid = false) const;
+  void observe_decode(double ms);
+  void observe_verify(const DraftProposal& draft, int committed, double verify_ms,
+                      double proposal_ms = 0);
+
+private:
+  enum Band { Short, Long, Rare, Edit, Neural, Bands };
+  static Band band(const DraftProposal& draft);
+  static constexpr std::array<double, Bands> prior_ = {0.52, 0.84, 0.90, 0.97, 0.68};
+  std::array<double, Bands> acceptance_ = prior_;
+  double decode_ms_, verify_ms_, draft_ms_ = 5.0;
+};
+
+} // namespace rdna4

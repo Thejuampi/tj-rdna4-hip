@@ -8,6 +8,7 @@
 #include <random>
 #include <stdexcept>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -15,13 +16,18 @@ namespace rdna4 {
 namespace {
 
 std::string replace_all(std::string s, std::string_view from, std::string_view to) {
-  if (from.empty()) return s;
-  size_t pos = 0;
-  while ((pos = s.find(from, pos)) != std::string::npos) {
-    s.replace(pos, from.size(), to);
-    pos += to.size();
-  }
-  return s;
+  size_t pos = s.find(from);
+  if (pos == s.npos || from.empty()) return s;
+  std::string out;
+  out.reserve(s.size());
+  size_t start = 0;
+  do {
+    out.append(s, start, pos - start).append(to);
+    start = pos + from.size();
+    pos = s.find(from, start);
+  } while (pos != s.npos);
+  out.append(s, start, s.npos);
+  return out;
 }
 
 std::string trim_ws(std::string_view sv) {
@@ -139,6 +145,10 @@ RenderedPrompt render_content(const json::Value* content, std::optional<std::str
         body.sites.push_back({begin, body.text.size(), body.sites.size()});
       } else if (const auto* text = part.get("text"); text && text->is_string()) {
         run.append(text->as_string());
+      } else if (part.is_string()) {
+        run.append(part.as_string());
+      } else {
+        throw std::invalid_argument("Unsupported or malformed message content part");
       }
     }
     append_text(run);
@@ -270,7 +280,7 @@ std::vector<ToolFunction> advertised_functions(const json::Value::Array& tools) 
   return result;
 }
 
-std::string render_tool_defs(const json::Value::Array& tools) {
+std::string render_tool_defs(const json::Value::Array& tools, bool parallel) {
   std::string out;
   out.append("In this environment you have access to a set of tools you can use to answer the user's question.\n\n");
   out.append("You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n");
@@ -310,6 +320,10 @@ std::string render_tool_defs(const json::Value::Array& tools) {
     out.append(fn_line(fn.name, *fn.schema, fn.deferred, kDeferredMode));
   }
   out.append("\n\n");
+  if (!parallel) {
+    out.append("Invoke at most one tool in this assistant turn. Wait for its result before calling another tool.");
+    return out;
+  }
   out.append("Here are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n");
   out.append("(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\n");
   out.append("to=example_tool_name_1.example_function_name_1\n\n");
@@ -373,10 +387,13 @@ json::Value::Array preprocess_tool_calls(const json::Value::Array& messages) {
   json::Value::Array out(messages.size());
   for (size_t i = 0; i < messages.size(); ++i) {
     const auto* tcs = messages[i].get("tool_calls");
-    if (!tcs || !tcs->is_array()) continue;
+    if (!tcs || tcs->is_null()) continue;
+    if (!tcs->is_array() || messages[i].get_str("role") != "assistant")
+      throw std::invalid_argument("Expected assistant tool_calls array");
     out[i] = *tcs;
     for (auto& call : out[i].as_array()) {
       if (json::Value* fn = call.get("function"); fn && fn->is_object()) {
+        if (fn->get_str("name").empty()) throw std::invalid_argument("Missing tool call name");
         if (const json::Value* args = fn->get("arguments"); args && args->is_string()) {
           fn->set("arguments", json::parse(args->as_string()));
         }
@@ -414,9 +431,10 @@ RenderedPrompt render_template_core(const json::Value& req, bool with_tools, boo
   const auto* msgs = req.get("messages");
   if (!msgs || !msgs->is_array()) throw std::runtime_error("Request missing 'messages' array");
   const auto& messages = msgs->as_array();
+  if (messages.empty()) throw std::invalid_argument("Expected at least one message");
   const auto tool_calls = preprocess_tool_calls(messages);
 
-  const auto* tools_ptr = with_tools ? req.get("tools") : nullptr;
+  const auto* tools_ptr = with_tools && req.get_str("tool_choice") != "none" ? req.get("tools") : nullptr;
   const json::Value::Array* tools_arr = (tools_ptr && tools_ptr->is_array() && !tools_ptr->empty())
                                             ? &tools_ptr->as_array()
                                             : nullptr;
@@ -424,8 +442,8 @@ RenderedPrompt render_template_core(const json::Value& req, bool with_tools, boo
   RenderedPrompt prompt;
   auto& out = prompt.text;
   out = "<|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs";
-  out.append("\n\nKnowledge cutoff: ").append(cutoff_date).append(".");
-  if (!current_date.empty()) out.append("\n\nCurrent date: ").append(current_date).append(".");
+  out.append("\n\nKnowledge cutoff: ").append(esc_header(cutoff_date)).append(".");
+  if (!current_date.empty()) out.append("\n\nCurrent date: ").append(esc_header(current_date)).append(".");
 
   bool has_sys_first = false;
   bool has_strength = false;
@@ -441,7 +459,7 @@ RenderedPrompt render_template_core(const json::Value& req, bool with_tools, boo
     }
   }
 
-  if (tools_arr) out.append("\n\n").append(render_tool_defs(*tools_arr));
+  if (tools_arr) out.append("\n\n").append(render_tool_defs(*tools_arr, req.get_bool("parallel_tool_calls", true)));
   if (const auto* format = req.get("response_format"); format && format->is_object()) {
     const auto type = format->get_str("type");
     const auto* spec = format->get("json_schema");
@@ -456,6 +474,7 @@ RenderedPrompt render_template_core(const json::Value& req, bool with_tools, boo
   out.append("\n\n").append(render_valid_recipients(tools_arr)).append("<|eot|>");
 
   const size_t rest_start = has_sys_first ? 1 : 0;
+  std::unordered_map<std::string, std::string> prior_calls;
   for (size_t i = rest_start; i < messages.size(); ++i) {
     const auto& msg = messages[i];
     std::string role = msg.get_str("role", "");
@@ -481,20 +500,10 @@ RenderedPrompt render_template_core(const json::Value& req, bool with_tools, boo
     } else if (role == "tool") {
       std::string tname = msg.get_str("name", "");
       if (tname.empty()) {
-        std::string tcid = msg.get_str("tool_call_id", "");
-        tname = tcid;
-        for (const auto& m : messages) {
-          const json::Value* tcs = m.get("tool_calls");
-          if (!tcs || !tcs->is_array()) continue;
-          for (const auto& tc : tcs->as_array()) {
-            const json::Value* idv = tc.get("id");
-            if (!tcid.empty() && idv && idv->is_string() && idv->as_string() == tcid) {
-              if (const json::Value* fn = tc.get("function")) {
-                tname = fn->get_str("name", "");
-              }
-            }
-          }
-        }
+        const auto id = msg.get_str("tool_call_id");
+        const auto it = prior_calls.find(id);
+        // A compacted history can start with a result whose call was removed.
+        tname = it == prior_calls.end() ? id : it->second;
       }
       if (tname.empty()) {
         const auto* content = msg.get("content");
@@ -534,6 +543,7 @@ RenderedPrompt render_template_core(const json::Value& req, bool with_tools, boo
           const auto& tc = arr[k];
           const json::Value* fn = tc.get("function");
           std::string fn_name = fn ? fn->get_str("name", "") : "";
+          if (auto id = tc.get_str("id"); !id.empty()) prior_calls[std::move(id)] = fn_name;
           out.append("<|start|>assistant to=").append(esc_header(fn_name)).append("<|message|>");
           out.append(render_atem(tc));
           out.append((k + 1 == arr.size()) ? end_token : "<|eom|>");
@@ -553,6 +563,8 @@ RenderedPrompt render_template_core(const json::Value& req, bool with_tools, boo
         append_body(prompt, body);
         out.append(end_turn ? "<|eot|>" : "<|eom|>");
       }
+    } else {
+      throw std::invalid_argument("Missing or unsupported message role");
     }
   }
 
@@ -598,11 +610,12 @@ std::string html_unescape(std::string_view sv) {
       out.push_back(sv[i]);
       continue;
     }
-    size_t semi = sv.find(';', i + 1);
-    if (semi == std::string_view::npos || semi - i > 12) {
+    size_t semi = sv.substr(i, 13).find(';');
+    if (semi == std::string_view::npos) {
       out.push_back('&');
       continue;
     }
+    semi += i;
     std::string_view ent = sv.substr(i + 1, semi - (i + 1));
     if (ent == "amp") { out.push_back('&'); i = semi; }
     else if (ent == "lt") { out.push_back('<'); i = semi; }
@@ -620,6 +633,7 @@ std::string html_unescape(std::string_view sv) {
         auto r = std::from_chars(ent.data() + 1, ent.data() + ent.size(), cp, 10);
         ok = (r.ec == std::errc{} && r.ptr == ent.data() + ent.size());
       }
+      if (ok && cp >= 0xd800 && cp <= 0xdfff) throw std::runtime_error("Invalid Unicode entity");
       if (ok && cp > 0 && cp <= 0x10FFFFu) {
         append_utf8_cp(out, cp);
         i = semi;
@@ -802,10 +816,8 @@ json::Value parse_tool_call(const std::string& name, const std::string& body, co
   }
   sv.remove_prefix(q + 2);
 
-  const json::Value* fields = nullptr;
-  if (const json::Value* params = schema->get("parameters"); params && params->is_object()) {
-    fields = params->get("properties");
-  }
+  const auto* params = schema->get("parameters");
+  const auto* fields = params ? params->get("properties") : nullptr;
 
   json::Value args = json::Value::object();
   std::unordered_set<std::string> seen;
@@ -837,17 +849,32 @@ json::Value parse_tool_call(const std::string& name, const std::string& body, co
     rest.remove_prefix(pend + kCloseParam.size());
     rest = ltrim(rest);
 
-    std::string ptype;
-    if (fields && fields->is_object()) {
-      if (const json::Value* f = fields->get(key); f && f->is_object()) {
-        ptype = f->get_str("type", "");
-      }
-    }
-    if (ptype == "number" || ptype == "integer" || ptype == "array" || ptype == "object" || ptype == "boolean") {
-      args.set(std::move(key), json::parse(raw_val));
+    const auto* field = fields ? fields->get(key) : nullptr;
+    if (!field && params && !params->get_bool("additionalProperties", true))
+      throw std::runtime_error("Undeclared tool parameter");
+    const auto* type = field ? field->get("type") : nullptr;
+    auto accepts = [&](std::string_view kind) {
+      auto is = [&](const json::Value& t) { return t.is_string() && t.as_string() == kind; };
+      return type && (is(*type) || (type->is_array() &&
+          std::any_of(type->as_array().begin(), type->as_array().end(), is)));
+    };
+    // ATEM string values are literal, including whitespace and backslashes.
+    // Only typed non-strings are JSON. A nullable string may also send null.
+    json::Value value;
+    if (!type || (accepts("string") && !(accepts("null") && trim_ws(raw_val) == "null"))) {
+      value = raw_val;
     } else {
-      args.set(std::move(key), json::Value(std::string(raw_val)));
+      value = json::parse(raw_val);
+      if (!((value.is_int() && accepts("integer")) || (value.is_number() && accepts("number")) ||
+            (value.is_object() && accepts("object")) || (value.is_array() && accepts("array")) ||
+            (value.is_bool() && accepts("boolean")) || (value.is_null() && accepts("null"))))
+        throw std::runtime_error("Incorrect tool parameter type");
     }
+    args.as_object().emplace_back(std::move(key), std::move(value));
+  }
+  if (const auto* required = params ? params->get("required") : nullptr; required && required->is_array()) {
+    for (const auto& key : required->as_array())
+      if (key.is_string() && !seen.contains(key.as_string())) throw std::runtime_error("Missing tool parameter");
   }
 
   json::Value fn_obj = json::Value::object();

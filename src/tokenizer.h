@@ -7,6 +7,10 @@
 
 namespace rdna4 {
 
+inline constexpr int kGlimmerVocabSize = 202048;
+inline constexpr int kStartToken = 200022;
+inline constexpr int kMessageToken = 200023;
+
 // Byte-level BPE pieces can end mid-codepoint. Consume complete UTF-8,
 // retaining at most three bytes in pending for the next piece. Drop any
 // remaining fragment at the end of a message, never across recipients.

@@ -17,15 +17,6 @@ namespace rdna4 {
 
 class DFlashDraft;
 
-// A streaming GenRequest can store both callbacks in its on_token callable.
-struct GenStreamCallbacks {
-  std::function<bool(int)> on_token;
-  // loaded includes cached; computed counts completed uncached positions. False stops generation.
-  std::function<bool(int loaded, int total, int cached, int computed, double elapsed_ms)> on_prefill;
-
-  bool operator()(int token) const { return !on_token || on_token(token); }
-};
-
 struct EngineConfig {
   std::string model_dir = R"(G:\models\Muse-Glimmer-1.5-30B)";
   std::string hsaco_path = "rdna4_kernels.hsaco";
@@ -37,6 +28,7 @@ struct EngineConfig {
   bool fp32_q4_scales = false;
   bool use_graphs = true;
   bool use_spec = true;
+  bool spec_sample = true; // --spec-sample=off keeps greedy speculation enabled
   const Tokenizer* tokenizer = nullptr; // Borrowed from the owning model session.
   bool strict_memory = false;
   int context_cache_mib = 2304; // host memory for inactive text conversations, 0 disables
@@ -165,6 +157,9 @@ private:
                           const _Float16* packed);
   void run_head_t1(int T);
   void run_head_t16();
+  void submit_verify16(const int* ids16, int pos0);
+  const topk::Batch* read_top128();
+  float* read_logit_rows(int first, int count);
 
   void run_linear(const TernaryWeight& w, float* xin, float* out, int T);
   void run_linear_q(const QuantWeight& w, float* xin, float* out, int T);
@@ -242,6 +237,9 @@ private:
   hipEvent_t ev_h2d_[2] = {nullptr, nullptr};
   int h2d_slot_ = 0;
   int* h_pick_ids_ = nullptr;       // [16]
+  // Lazy pinned staging. Greedy requests allocate neither buffer.
+  topk::Batch* h_top128_ = nullptr;
+  float* h_verify_logits_ = nullptr;
 
   void prepare_kv(int needed_tokens, bool allow_reload);
   void check_vram_pressure(int needed_tokens);

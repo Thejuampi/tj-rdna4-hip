@@ -90,17 +90,16 @@ void add_draft_workspace(DeviceAllocations& plan, uint64_t max_t, bool gguf) {
       fp32(max_t, width / 128);
     }
     fp32(block, Q_DIM);
-    fp32(block, H, 2);
+    fp32(block, H, 3);  // du2, dco, dout
     fp32(block, kv_width, 3);
-    fp32(block, INTER, 2);
+    fp32(block, INTER, 3);  // dm1, dm2, dact
+    fp32(max_t, kv_width, 3);
   }
-  fp32(block, H, 4);  // dx, du, dout, dz
+  fp32(block, H, 3);  // dx, du, dz
   fp32(block, H / 4);  // dd
   fp32(block, Q_DIM);
-  fp32(block, INTER);
   fp32(max_t, H, 2);
-  fp32(max_t, kv_width, 3);
-  if (gguf) fp32(1, std::max(8 * block * H, checked_mul(4 * kv_width, max_t)));
+  if (gguf) fp32(1, std::max(4 * block * INTER, checked_mul(4 * kv_width, max_t)));
   else fp32(39 * block, H);
   plan.add(16);  // d_pos
 }

@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -66,7 +67,11 @@ public:
 
   int64_t as_int() const {
     if (is_int()) return std::get<int64_t>(data_);
-    if (is_double()) return static_cast<int64_t>(std::get<double>(data_));
+    if (is_double()) {
+      const auto d = std::get<double>(data_);
+      if (!(d >= -0x1p63 && d < 0x1p63)) throw std::out_of_range("JSON integer out of range");
+      return static_cast<int64_t>(d);
+    }
     throw std::runtime_error("json::Value is not an integer");
   }
 
@@ -159,8 +164,7 @@ public:
 
   int64_t get_int(std::string_view key, int64_t def = 0) const {
     const Value* v = get(key);
-    if (v && v->is_int()) return v->as_int();
-    if (v && v->is_double()) return static_cast<int64_t>(v->as_double());
+    if (v && v->is_number()) return v->as_int();
     return def;
   }
 
@@ -230,6 +234,7 @@ public:
 private:
   std::string_view s_;
   size_t pos_ = 0;
+  unsigned depth_ = 0;
 
   [[noreturn]] void fail(const char* msg) const {
     throw std::runtime_error(std::string(msg) + " at byte " + std::to_string(pos_));
@@ -279,6 +284,21 @@ private:
       unsigned char uc = static_cast<unsigned char>(s_[pos_++]);
       if (uc == '"') return out;
       if (uc < 0x20u) fail("Unescaped control character in JSON string");
+      if (uc >= 0x80) {
+        // Validate the raw bytes as strictly as escaped surrogate pairs.
+        if (uc < 0xc2 || uc > 0xf4) fail("Invalid UTF-8");
+        unsigned n = uc < 0xe0 ? 1 : uc < 0xf0 ? 2 : 3;
+        if (s_.size() - pos_ < n) fail("Incomplete UTF-8");
+        const auto second = static_cast<unsigned char>(s_[pos_]);
+        if ((uc == 0xe0 && second < 0xa0) || (uc == 0xed && second >= 0xa0) ||
+            (uc == 0xf0 && second < 0x90) || (uc == 0xf4 && second >= 0x90)) fail("Invalid UTF-8");
+        out.push_back(static_cast<char>(uc));
+        while (n--) {
+          if ((s_[pos_] & 0xc0) != 0x80) fail("Invalid UTF-8 continuation");
+          out.push_back(s_[pos_++]);
+        }
+        continue;
+      }
       if (uc != '\\') {
         out.push_back(static_cast<char>(uc));
         continue;
@@ -360,6 +380,7 @@ private:
       if (res.ec == std::errc{} && res.ptr == end) {
         return Value(iv);
       }
+      fail("JSON integer out of range");
     }
     double dv = 0.0;
     auto res = std::from_chars(beg, end, dv);
@@ -391,6 +412,7 @@ private:
   Value parse_object() {
     next(); // '{'
     Value::Object obj;
+    std::unordered_map<std::string, size_t> index;
     skip_ws();
     if (peek() == '}') {
       ++pos_;
@@ -404,17 +426,19 @@ private:
       skip_ws();
       Value val = parse_value();
       // Preserve insertion order; if duplicate key appears, update in place like Python dict.
-      bool updated = false;
-      for (auto& [k, existing] : obj) {
-        if (k == key) {
-          existing = std::move(val);
-          updated = true;
-          break;
-        }
+      // Short objects dominate chat requests. Index only wide ones to avoid
+      // quadratic parsing of generated schemas and large tool arguments.
+      size_t slot = obj.size();
+      if (obj.size() < 32) {
+        for (size_t i = 0; i < obj.size(); ++i)
+          if (obj[i].first == key) { slot = i; break; }
+      } else {
+        if (index.empty())
+          for (size_t i = 0; i < obj.size(); ++i) index.emplace(obj[i].first, i);
+        slot = index.try_emplace(key, slot).first->second;
       }
-      if (!updated) {
-        obj.emplace_back(std::move(key), std::move(val));
-      }
+      if (slot == obj.size()) obj.emplace_back(std::move(key), std::move(val));
+      else obj[slot].second = std::move(val);
       skip_ws();
       char c = next();
       if (c == '}') break;
@@ -426,8 +450,12 @@ private:
   Value parse_value() {
     char c = peek();
     if (c == '"') return Value(parse_string());
-    if (c == '{') return parse_object();
-    if (c == '[') return parse_array();
+    if (c == '{' || c == '[') {
+      if (++depth_ > 128) fail("JSON nesting limit exceeded");
+      Value result = c == '{' ? parse_object() : parse_array();
+      --depth_;
+      return result;
+    }
     if (c == 't') {
       if (s_.substr(pos_, 4) == "true") {
         pos_ += 4;

@@ -35,11 +35,17 @@ struct DraftProposal {
 // Row i is valid only if all earlier input hypotheses matched. This loop is
 // shared by the engine and CPU replay. Always emit the TARGET pick, including
 // the first mismatch or the bonus row after the last real hypothesis.
+template<class PickRow, class Emit>
+int commit_target_first(const DraftProposal& draft, PickRow pick_row, Emit emit) {
+  for (int i = 0; ; ++i) {
+    const int tok = pick_row(i);
+    if (!emit(tok) || i == draft.size || tok != draft.ids[i]) return i + 1;
+  }
+}
+
 template<class Emit>
 int commit_verified(const DraftProposal& draft, const int (&picks)[16], Emit emit) {
-  for (int i = 0; ; ++i) {
-    if (!emit(picks[i]) || i == draft.size || picks[i] != draft.ids[i]) return i + 1;
-  }
+  return commit_target_first(draft, [&](int i) { return picks[i]; }, emit);
 }
 
 // One index per request. Append only target output, including the pending

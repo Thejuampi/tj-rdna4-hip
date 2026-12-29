@@ -3,6 +3,7 @@
 #include "npz_reader.h"
 #include "sampler.h"
 #include "weight_delta.h"
+#include "kernels/prefill_wmma_layout.h"
 #include <algorithm>
 #include <climits>
 #include <cmath>
@@ -227,6 +228,7 @@ static_assert(INTER == 19968 && INTER % 256 == 0);
 
 struct Engine::DeviceDelta {
   DeltaSlots slots{};
+  bool has_slot(int layer, int branch) const { return slots[layer][branch].rank != 0; }
   bool residual = false;
   uint8_t* data = nullptr;
   hipModule_t module = nullptr;
@@ -341,7 +343,8 @@ void Engine::shutdown() {
 }
 
 size_t Engine::workspace_layout(int M, bool gguf, bool allocate) {
-  const int S_ATTN = 32;
+  constexpr int S_ATTN = 32;
+  static_assert(S_ATTN * 16 == prefill_wmma::scratch_rows);
   const int S_GEMM = 8;
 
   size_t off = 0;
@@ -371,9 +374,11 @@ size_t Engine::workspace_layout(int M, bool gguf, bool allocate) {
   size_t o_zh       = reserve((size_t)M * INTER * 2);
   size_t o_qa       = gguf ? 0 : reserve((size_t)M * INTER * 1);
   size_t o_asc      = gguf ? 0 : reserve((size_t)(INTER / 128) * M * 4);
-  // The two groups reuse the same arena, with at most 16 tokens in either.
+  // The two projection groups reuse the same arena, with at most 16 tokens in either.
   static_assert(2 * (Q_SPLITS * Q_DIM + KV_SPLITS * KV_DIM) <= S_GEMM * INTER);
   static_assert(2 * FFN_SPLITS * INTER <= S_GEMM * INTER);
+  static_assert(topk::partials * sizeof(topk::Entry) + sizeof(topk::Batch) <=
+                S_GEMM * 16 * INTER * sizeof(float));
   size_t part_floats = std::max<size_t>((size_t)S_GEMM * 16 * INTER, (size_t)16 * M * KV_DIM);
   size_t o_part     = reserve(part_floats * 4);
   size_t o_aacc     = reserve((size_t)S_ATTN * 16 * Q_DIM * 4);
@@ -438,6 +443,8 @@ void Engine::free_workspace() {
     if (h_pos_[s])  { (void)hipHostFree(h_pos_[s]);  h_pos_[s]  = nullptr; }
   }
   if (h_pick_ids_) { (void)hipHostFree(h_pick_ids_); h_pick_ids_ = nullptr; }
+  if (h_top128_) { (void)hipHostFree(h_top128_); h_top128_ = nullptr; }
+  if (h_verify_logits_) { (void)hipHostFree(h_verify_logits_); h_verify_logits_ = nullptr; }
 }
 
 hipFunction_t Engine::get_fn(const char* name) {
@@ -852,6 +859,12 @@ static constexpr GgufPre64 gguf_pre64(const GgufWeight& w, int T, int max_t) {
   return {gx, gy, nsk, direct};
 }
 
+// Plain and fused direct kernels have the same launch bound. Call only for
+// packed, unsplit, full 64x256 tiles selected by gguf_pre64.
+static constexpr int gguf_pre64_direct_threads(uint32_t type) {
+  return type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ2_S ? 128 : 256;
+}
+
 // The row-major layout, when needed, always starts at d_zh_. A mixed group
 // (e.g. Q/gate and split-K K/V) gets both layouts from one conversion.
 const _Float16* Engine::prepare_gguf_input(const float* xin, int T, int K,
@@ -887,14 +900,16 @@ void Engine::launch_gguf_splitk(const GgufWeight& w, float* xin, float* dst, int
     void* ag[] = {&xin, const_cast<uint8_t**>(&w.data), &dst, &rows, &K, &nsk};
     // Change only the number of rows per workgroup. Each dot product
     // still uses the same wave lanes and split boundaries.
-    if (!delta_ && !d_draft_feats_ && (rows == H || rows == INTER))
+    if (!d_draft_feats_ && (rows == H || rows == INTER))
       launch_timed(bucket, kname, (rows + 63) / 64, nsk, 1, 128, ag);
     else
       launch_timed(bucket, kname, gx, nsk, 1, 256, ag);
   } else {
-    // The 202048-row head ends in a half block. Short batches also need
-    // the zero-padded activation loads and guarded stores.
-    const bool full_tile = T == 16 && rows % 128 == 0;
+    // Only the paired IQ4_XS codebook supports a tail of whole 16-row waves.
+    // Its split boundaries use shifts. Other formats keep their 128-row tiles.
+    const bool full_tile = T == 16 && (w.type == GGML_TYPE_IQ4_XS
+        ? rows % 16 == 0 && (nsk == 1 || nsk == 2 || nsk == 4)
+        : rows % 128 == 0);
     std::snprintf(kname, sizeof(kname), full_tile ? "ggml_gemm_v16_full_%s" : "ggml_gemm_v16_sk_%s", suf);
     void* ag[] = {&d_zh_, const_cast<uint8_t**>(&w.data), &dst, &T, &rows, &K, &nsk};
     launch_timed(bucket, kname, gx, 1, nsk, 256, ag);
@@ -926,7 +941,7 @@ void Engine::run_gguf_linear(const GgufWeight& w, float* xin, float* out, int T,
   std::snprintf(kname, sizeof(kname), use_packed ? "ggml_gemm_pre64_direct_%s" : "ggml_gemm_pre64_%s", suf);
   float* dst = (nsk > 1) ? d_part_ : out;
   void* ag[] = {&xh, const_cast<uint8_t**>(&w.data), &dst, &T, &rows, &K, &nsk};
-  launch_timed(bucket, kname, gx * gy, nsk, 1, 256, ag);
+  launch_timed(bucket, kname, gx * gy, nsk, 1, use_packed ? gguf_pre64_direct_threads(w.type) : 256, ag);
   if (nsk > 1) {
     int total_out = T * rows;
     void* as[] = {&d_part_, &out, &total_out, &nsk};
@@ -984,9 +999,9 @@ void Engine::run_forward_impl(int T, bool with_head) {
                direct(L.g_mlp_gate, INTER, H) && direct(L.g_mlp_up, INTER, H) &&
                direct(L.g_mlp_down, H, INTER) && split_q8(L.g_k) && split_q8(L.g_v);
       });
-  // Prefill tails can also have 1 or 16 tokens. Keep them and GLMDLT01 on
-  // the original projection sequence. Only group the fixed split-K shapes.
-  const bool grouped = !Patched && with_head && weights_.is_gguf && (T == 1 || T == 16) &&
+  // GLMDLT01 can only target O and down. Grouping the Q/K/V/gate and
+  // gate/up producers is independent of those slots. Exclude prefill tails.
+  const bool grouped = with_head && weights_.is_gguf && (T == 1 || T == 16) &&
       std::all_of(weights_.layers.begin(), weights_.layers.end(), [](const LayerWeights& L) {
         auto shape = [](const GgufWeight& w, int rows) { return w.rows == rows && w.K == H; };
         return shape(L.g_q, Q_DIM) && shape(L.g_k, KV_DIM) && shape(L.g_v, KV_DIM) &&
@@ -995,16 +1010,28 @@ void Engine::run_forward_impl(int T, bool with_head) {
   // Carry the next normalized input across layer boundaries in d_h_ (raw)
   // or d_zh_ (verify). Feature taps only read the updated FP32 residual.
   static_assert(gguf_splits(H, Q_DIM) == 4 && gguf_splits(H, INTER) == 4);
-  const bool chain = grouped && (T == 16 || !d_draft_feats_) &&
+  const bool chain = grouped &&
       std::all_of(weights_.layers.begin(), weights_.layers.end(), [](const LayerWeights& L) {
         return L.g_o.rows == H && L.g_o.K == Q_DIM && L.g_mlp_down.rows == H && L.g_mlp_down.K == INTER;
       });
   const bool raw = chain && T == 1;
   const bool verify = chain && T == 16;
-  auto finish_projection = [&](const GgufWeight& w, float* x, const float* post, const float* pre) {
-    // Both partial producers from this branch have finished before d_part_ is reused.
-    launch_gguf_splitk(w, x, d_part_, T, 4, 2);
+  auto finish_projection = [&](int layer, int branch, const GgufWeight& w, float* x,
+                               const float* post, const float* pre) {
     void* out = verify ? static_cast<void*>(d_zh_) : static_cast<void*>(d_h_);
+    if constexpr (Patched) {
+      if (delta_->has_slot(layer, branch)) {
+        // Keep y in FP32 and the original gated input live through the delta.
+        // Only then may the next RMS overwrite d_zh_ (residual layout 2).
+        float* y = branch ? d_downbuf_ : d_obuf_;
+        run_gguf_linear(w, x, y, T, verify, 2);
+        apply_weight_delta(layer, branch, T, y, x, nullptr);
+        void* args[] = {&d_x_, &y, &post, &pre, &out};
+        launch_timed(0, verify ? "ver16_norm_delta" : "raw_norm_delta", T, 1, 1, 256, args);
+        return;
+      }
+    }
+    launch_gguf_splitk(w, x, d_part_, T, 4, 2);
     void* args[] = {&d_x_, &d_part_, &post, &pre, &out};
     launch_timed(0, verify ? "ver16_norm_split4" : "raw_norm_split4", T, 1, 1, 256, args);
   };
@@ -1022,7 +1049,7 @@ void Engine::run_forward_impl(int T, bool with_head) {
     char name[64];
     std::snprintf(name, sizeof(name), "ggml_gemm_pre64_direct_%s_%s", op, ggml_kernel_suffix(w.type));
     void* args[] = {&input, const_cast<uint8_t**>(&w.data), &other, &out, &rows, &K};
-    launch_timed(2, name, rows / 64, 1, 1, 256, args);
+    launch_timed(2, name, rows / 64, 1, 1, gguf_pre64_direct_threads(w.type), args);
     return out;
   };
   auto add_norm_pack = [&](float* src, const float* post, const float* pre,
@@ -1073,8 +1100,17 @@ void Engine::run_forward_impl(int T, bool with_head) {
         pair(L.g_gate, L.g_v, gate, v);
       } else {
         launch_gguf_splitk(L.g_q, d_h_, q, T, Q_SPLITS, 2);
-        launch_gguf_splitk(L.g_k, d_h_, k, T, KV_SPLITS, 3);
-        launch_gguf_splitk(L.g_v, d_h_, v, T, KV_SPLITS, 3);
+        if (verify && L.g_k.type == GGML_TYPE_Q8_0 && L.g_v.type == GGML_TYPE_Q8_0) {
+          // Four waves per projection share the same K256 activation tile.
+          static_assert(KV_DIM == 256 && H == 256 * KV_SPLITS);
+          auto* wk = L.g_k.data;
+          auto* wv = L.g_v.data;
+          void* args[] = {&d_zh_, &wk, &wv, &k, &v};
+          launch_timed(3, "ver16_kv_q8_0", KV_DIM / 64, 1, KV_SPLITS, 256, args);
+        } else {
+          launch_gguf_splitk(L.g_k, d_h_, k, T, KV_SPLITS, 3);
+          launch_gguf_splitk(L.g_v, d_h_, v, T, KV_SPLITS, 3);
+        }
         launch_gguf_splitk(L.g_gate, d_h_, gate, T, Q_SPLITS, 2);
         if (!verify) {
           void* args[] = {&q, &k, &v, &gate, &d_qbuf_, &d_kbuf_, &d_vbuf_, &d_gatebuf_};
@@ -1132,7 +1168,9 @@ void Engine::run_forward_impl(int T, bool with_head) {
     }
 
     // One group per Q/K head plus one group per 128 gate float4s.
-    static_assert(HD == 128 && WINP == 2304);
+    static_assert(HD == 128 && HEADS == 16 * KVH && KVH == 2);
+    static_assert(WINP == prefill_wmma::ring && WIN == prefill_wmma::window &&
+                  PAGE_TOKENS == prefill_wmma::page);
     constexpr int input_groups = HEADS + KVH + Q_DIM / (4 * HD);
     bool full = is_full_layer(li);
     int S = (T == 1 && full) ? 128 : 32;
@@ -1157,14 +1195,20 @@ void Engine::run_forward_impl(int T, bool with_head) {
         launch_timed(4, "qk_norm_rope_kv_write_q8", T * 34, 1, 1, 128, aqr);
       }
       if (T > 16) {
-        void* aa[] = {&d_qbuf_, &kb, &vb, &ks, &vs, &ptable, &d_attnbuf_, &d_pos_, &T};
-        if (weights_.is_gguf && T == 256)
-          launch_timed(6, "r3_attn_full256_q8", 64, 1, 1, 256, aa);
-        else
-          launch_timed(6, "attention_vt_pre16_q8", ((T + 15) >> 4) * 4, 1, 1, 256, aa);
+        // Split count depends only on T. Graph replays read the position
+        // on device and use the same 512-row arena as decode and verify.
+        S = prefill_wmma::splits(T);
+        auto* out = S > 1 ? d_attn_acc_ : d_attnbuf_;
+        void* aa[] = {&d_qbuf_, &kb, &vb, &ks, &vs, &ptable, &out,
+                      &d_attn_m_, &d_attn_l_, &d_pos_, &T};
+        launch_timed(6, "prefill_wmma_full_q8", KVH * prefill_wmma::groups(T), S, 1,
+                     prefill_wmma::threads, aa);
       } else if (weights_.is_gguf && T == 16) {
         void* aa[] = {&d_qbuf_, &kb, &vb, &ks, &vs, &ptable, &d_attn_acc_, &d_attn_m_, &d_attn_l_, &d_pos_};
         launch_timed(6, "lc_attn_ver16_q8", KVH * S, 1, 1, 512, aa);
+      } else if (raw) {
+        void* aa[] = {&d_qbuf_, &kb, &vb, &ks, &vs, &ptable, &d_attn_acc_, &d_attn_m_, &d_attn_l_, &d_pos_};
+        launch_timed(6, "lc_attn_dec1_q8", KVH * 128 / 8, 1, 1, 256, aa);
       } else {
         void* aa[] = {&d_qbuf_, &kb, &vb, &ks, &vs, &ptable, &d_attn_acc_, &d_attn_m_, &d_attn_l_, &d_pos_, &T, &S};
         launch_timed(6, "attention_vt_sk_q8", (T * 2 * S + 7) / 8, 1, 1, 256, aa);
@@ -1188,11 +1232,16 @@ void Engine::run_forward_impl(int T, bool with_head) {
         launch_timed(4, "qk_norm_rope_kv_write", T * 34, 1, 1, 128, aqr);
       }
       if (T > 16) {
-        void* aa[] = {&d_qbuf_, &kb, &vb, &ptable, &d_attnbuf_, &d_pos_, &T, &wphys};
-        if (weights_.is_gguf && T == 256 && wphys == 2304)
-          launch_timed(5, "r3_attn_slide256", 64, 1, 1, 256, aa);
-        else
-          launch_timed(5, "attention_vt_pre16", ((T + 15) >> 4) * 4, 1, 1, 256, aa);
+        void* aa[] = {&d_qbuf_, &kb, &vb, &d_attnbuf_, &d_pos_, &T};
+        launch_timed(5, "prefill_wmma_slide_f16", KVH * prefill_wmma::groups(T), 1, 1,
+                     prefill_wmma::threads, aa);
+      } else if (verify) {
+        void* aa[] = {&d_qbuf_, &kb, &vb, &d_attn_acc_, &d_attn_m_, &d_attn_l_, &d_pos_};
+        launch_timed(5, "lc_attn_ver16_slide", KVH * S, 1, 1, 512, aa);
+      } else if (raw) {
+        static_assert(WIN == 2048 && WINP == 2304);
+        void* aa[] = {&d_qbuf_, &kb, &vb, &d_attn_acc_, &d_attn_m_, &d_attn_l_, &d_pos_};
+        launch_timed(5, "lc_attn_dec1_slide", KVH * 32 / 8, 1, 1, 256, aa);
       } else {
         void* aa[] = {&d_qbuf_, &kb, &vb, &ptable, &d_attn_acc_, &d_attn_m_, &d_attn_l_, &d_pos_, &T, &wphys, &S};
         launch_timed(5, "attention_vt_sk", (T * 2 * S + 7) / 8, 1, 1, 256, aa);
@@ -1202,13 +1251,13 @@ void Engine::run_forward_impl(int T, bool with_head) {
       void* out = verify ? static_cast<void*>(d_zh_) : static_cast<void*>(d_gatedbuf_);
       void* am[] = {&d_attn_acc_, &d_attn_m_, &d_attn_l_, &out, &T, &S, &d_gatebuf_};
       launch_timed(7, verify ? "ver16_merge_gate" : "raw_merge_gate", T * HEADS, 1, 1, 128, am);
-    } else if (T <= 16) {
+    } else if (T <= 16 || (full && S > 1)) {
       void* am[] = {&d_attn_acc_, &d_attn_m_, &d_attn_l_, &d_attnbuf_, &T, &S};
       launch_timed(7, "attention_merge_gqa", T * HEADS, 1, 1, 128, am);
     }
 
     if (chain) {
-      finish_projection(L.g_o, raw ? d_gatedbuf_ : nullptr, L.post_attn_ln, L.pre_ffn_ln);
+      finish_projection(li, 0, L.g_o, raw ? d_gatedbuf_ : nullptr, L.post_attn_ln, L.pre_ffn_ln);
     } else if (weights_.is_gguf) {
       int nq = T * Q_DIM;
       if (T == 1) {
@@ -1248,7 +1297,8 @@ void Engine::run_forward_impl(int T, bool with_head) {
       launch_timed(1, T == 1 ? "ggml_sum_silu_f32" : "ggml_sum_silu_f16",
                    T * INTER / 256, 1, 1, 256, args);
       if (chain && li + 1 < LAYERS)
-        finish_projection(L.g_mlp_down, raw ? d_act_ : nullptr, L.post_ffn_ln, weights_.layers[li + 1].input_ln);
+        finish_projection(li, 1, L.g_mlp_down, raw ? d_act_ : nullptr, L.post_ffn_ln,
+                          weights_.layers[li + 1].input_ln);
       else
         project(1, L.g_mlp_down, T == 1 ? d_act_ : nullptr, d_downbuf_);
     } else if (weights_.is_gguf) {
@@ -1343,7 +1393,7 @@ void Engine::run_head_t1(int T) {
     launch_timed(9, fn, (VOCAB + 7) / 8, 1, 1, 256, ag);
   }
   void* am[] = {&d_logits_batch_, &d_pick_ids_, &d_pick_vals_, &vocab};
-  if (T == 1 && weights_.is_gguf && !delta_ && !d_draft_feats_) {
+  if (T == 1 && weights_.is_gguf && !d_draft_feats_) {
     // The projection scratch is dead. Keep the full logits intact for callers.
     constexpr int groups = (VOCAB + 1023) / 1024;
     static_assert(groups <= 256);
@@ -1363,6 +1413,18 @@ void Engine::run_head_t16() {
   void* an[] = {&d_x_, &weights_.final_norm, &d_xnorm_, &hdim, &eps, &mode1};
   launch_timed(0, "rms_norm", T, 1, 1, 256, an);
   run_lm_head_t16(d_xnorm_);
+  if (weights_.is_gguf) {
+    // Reuse the dead projection scratch. Sampled verification still owns
+    // every FP32 logit, including the last partial 1024-column group.
+    constexpr int groups = (VOCAB + 1023) / 1024;
+    static_assert(groups <= 256 && 2 * groups <= INTER);
+    int blocks = groups;
+    void* first[] = {&d_logits_batch_, &d_part_, &vocab};
+    launch_timed(10, "raw_pick_blocks", blocks, T, 1, 256, first);
+    void* last[] = {&d_part_, &d_pick_ids_, &d_pick_vals_, &blocks};
+    launch_timed(10, "raw_pick_final", 1, T, 1, 256, last);
+    return;
+  }
   void* am[] = {&d_logits_batch_, &d_pick_ids_, &d_pick_vals_, &vocab};
   launch_timed(10, "draft_argmax", 16, 1, 1, 256, am);
 }
@@ -1447,7 +1509,7 @@ int Engine::decode1(int tok, int pos0, float* h_logits_out) {
   return h_pick_ids_[0];
 }
 
-void Engine::verify16(const int* ids16, int pos0, int* h_picks, float* h_logits_out) {
+void Engine::submit_verify16(const int* ids16, int pos0) {
   bool grew = kv_.ensure_tokens(pos0 + 16);
   if (cfg_.use_graphs && (grew || !graph_dec1_ || !graph_ver16_ || !graph_pre256_)) ensure_graphs();
   int slot = h2d_slot_ & 1;
@@ -1465,12 +1527,42 @@ void Engine::verify16(const int* ids16, int pos0, int* h_picks, float* h_logits_
     run_forward_body(16, true);
     run_head_t16();
   }
+}
+
+void Engine::verify16(const int* ids16, int pos0, int* h_picks, float* h_logits_out) {
+  submit_verify16(ids16, pos0);
   if (h_logits_out) {
     CK_HIP(hipMemcpyAsync(h_logits_out, d_logits_batch_, (size_t)16 * VOCAB * 4, hipMemcpyDeviceToHost, stream_));
   }
   CK_HIP(hipMemcpyAsync(h_pick_ids_, d_pick_ids_, 16 * sizeof(int), hipMemcpyDeviceToHost, stream_));
   CK_HIP(hipStreamSynchronize(stream_));
   std::memcpy(h_picks, h_pick_ids_, 16 * sizeof(int));
+}
+
+const topk::Batch* Engine::read_top128() {
+  if (!h_top128_)
+    CK_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_top128_), sizeof(topk::Batch), hipHostMallocDefault));
+  // The graph has finished with projection scratch. Leave the original logits
+  // intact until the last reached row in case a mask or cutoff needs them.
+  auto* parts = reinterpret_cast<topk::Entry*>(d_part_);
+  auto* out = reinterpret_cast<topk::Batch*>(parts + topk::partials);
+  void* tiles[] = {&d_logits_batch_, &parts};
+  launch_kernel("sample_top128_tiles", topk::tiles, topk::rows, 1, topk::threads, tiles);
+  void* rows[] = {&parts, &out};
+  launch_kernel("sample_top128_rows", 1, topk::rows, 1, topk::threads, rows);
+  CK_HIP(hipMemcpyAsync(h_top128_, out, sizeof(*out), hipMemcpyDeviceToHost, stream_));
+  CK_HIP(hipStreamSynchronize(stream_));
+  return h_top128_;
+}
+
+float* Engine::read_logit_rows(int first, int count) {
+  if (!h_verify_logits_)
+    CK_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_verify_logits_),
+                         size_t(topk::rows) * VOCAB * sizeof(float), hipHostMallocDefault));
+  CK_HIP(hipMemcpyAsync(h_verify_logits_, d_logits_batch_ + first * VOCAB,
+                        size_t(count) * VOCAB * sizeof(float), hipMemcpyDeviceToHost, stream_));
+  CK_HIP(hipStreamSynchronize(stream_));
+  return h_verify_logits_;
 }
 
 void Engine::profile_at(int pos0) {
@@ -1534,11 +1626,7 @@ void Engine::compute_logits_last(int T, float* h_logits, bool raw) {
   run_head_t1(T);
   CK_HIP(hipMemcpyAsync(h_logits, d_logits_batch_, (size_t)VOCAB * 4, hipMemcpyDeviceToHost, stream_));
   CK_HIP(hipStreamSynchronize(stream_));
-  if (!raw) {
-    for (int i = 0; i < VOCAB; i++) {
-      h_logits[i] = SOFTCAP * std::tanh(h_logits[i] * SOFTMULT / SOFTCAP);
-    }
-  }
+  if (!raw) softcap_logits(h_logits, VOCAB);
 }
 
 int Engine::argmax_last(int T) {
@@ -1679,11 +1767,13 @@ void Engine::prepare_kv(int needed_tokens, bool allow_reload) {
 GenResult Engine::generate(const GenRequest& req) {
   GenResult res;
   const std::vector<int>& prompt = req.prompt_ids;
+  if (prompt.size() > static_cast<size_t>(cfg_.max_ctx))
+    throw std::invalid_argument("Prompt exceeds configured context");
   const bool mixed = !req.image_spans.empty();
   if (mixed) {
     validate_image_spans(prompt, req.image_spans);
-  } else if (std::find(prompt.begin(), prompt.end(), kImageRow) != prompt.end()) {
-    throw std::invalid_argument("Image row without a projection");
+  } else if (std::any_of(prompt.begin(), prompt.end(), [](int id) { return id < 0 || id >= VOCAB; })) {
+    throw std::invalid_argument("Invalid prompt token ID or missing image projection");
   }
   const int P = static_cast<int>(prompt.size());
   res.prompt_tokens = P;
@@ -1693,7 +1783,6 @@ GenResult Engine::generate(const GenRequest& req) {
 
   bool draft_on = (draft_ && draft_->ready());
   constexpr int draft_ring = WIN + 16;
-  const int max_rewind = (draft_on ? draft_ring : WINP) - WIN;
   const double prepare_start = now_ms();
   const bool chat_cache = cfg_.context_cache_mib > 0 && !cfg_.strict_memory &&
                           cfg_.max_t == PAGE_TOKENS && !mixed;
@@ -1718,12 +1807,23 @@ GenResult Engine::generate(const GenRequest& req) {
   } else {
     while (lcp < lcp_lim && resident_ids_[lcp] == prompt[lcp]) lcp++;
   }
-  bool hot = lcp > 0 && static_cast<int>(resident_ids_.size()) - lcp <= max_rewind &&
-      target_writes_.retains(lcp, WIN, WINP) &&
+  // Before the first wrap, even a rewind deeper than the ring's slack
+  // is safe. After wrap, count physical writes including rejected proposals.
+  bool hot = lcp > 0 && target_writes_.retains(lcp, WIN, WINP) &&
       (!draft_on || draft_writes_.retains(lcp, WIN, draft_ring));
-  bool use_live = !hot && ckpt_.aligned_pos > 0 && ckpt_.aligned_pos < P &&
-      (!draft_on || (!ckpt_.draft_k.empty() && !ckpt_.draft_v.empty())) &&
-      checkpoint_matches(ckpt_, prompt, req.image_spans);
+  auto usable = [&](const PrefixSnapshot& s) {
+    return s.aligned_pos > 0 && s.aligned_pos < P &&
+           (!draft_on || (!s.draft_k.empty() && !s.draft_v.empty())) &&
+           checkpoint_matches(s, prompt, req.image_spans);
+  };
+  bool use_live = !hot && usable(ckpt_);
+  // An edit can invalidate the newest snapshot while its earlier aligned
+  // anchor still matches. Both reference the same untouched full KV pages.
+  if (!hot && !use_live && chat_cache && usable(replay_anchor_)) {
+    ckpt_ = std::move(replay_anchor_);
+    replay_anchor_ = {};
+    use_live = true;
+  }
   PrefixSnapshot incoming;
   if (chat_cache && req.external && !inactive_.empty()) {
     const int local = hot ? lcp : (use_live ? ckpt_.aligned_pos : 0);
@@ -1734,7 +1834,7 @@ GenResult Engine::generate(const GenRequest& req) {
   int cached = 0;
   if (hot) {
     cached = lcp;
-    if (lcp < ckpt_.aligned_pos) {
+    if (lcp < ckpt_.aligned_pos || lcp < replay_anchor_.aligned_pos) {
       if (chat_cache && lcp < (ckpt_.replayable ? ckpt_.aligned_pos : replay_anchor_.aligned_pos))
         archive_prefix();
       ckpt_ = {};
@@ -1792,8 +1892,7 @@ GenResult Engine::generate(const GenRequest& req) {
   bool need_ckpt = req.external && C > 0 &&
                    (C != ckpt_.aligned_pos || !checkpoint_matches(ckpt_, prompt, req.image_spans));
 
-  const auto* streaming = req.on_token.target<GenStreamCallbacks>();
-  const auto* on_prefill = streaming && streaming->on_prefill ? &streaming->on_prefill : nullptr;
+  const auto& on_prefill = req.on_prefill;
   int last_T = 1;
   {
     PrefillEvent event;
@@ -1801,15 +1900,14 @@ GenResult Engine::generate(const GenRequest& req) {
     int pending = 0;
     const int progress_step = P - cached <= 4096 ? 1 : 1024;
     constexpr int max_host_lead = 2048;
-    if (on_prefill && !(*on_prefill)(pos_, P, cached, 0, 0.0)) {
-      // Cache selection may have rewound the resident prefix without rewriting its sliding window.
-      reset();
-      forget_live_checkpoint();
+    if (on_prefill && !on_prefill(pos_, P, cached, 0, 0.0)) {
+      if (mixed) resident_spans_ = clip_spans(resident_spans_, pos_);
       return res;
     }
     const double t_pre0 = (!hot && chat_cache) ? prepare_start : now_ms();
 
     bool cancelled = false;
+    bool skipped_draft = false;
     while (pos_ < P) {
       int end = (need_ckpt && pos_ < C) ? C : P;
       int seg = std::min(cfg_.max_t, end - pos_);
@@ -1819,6 +1917,8 @@ GenResult Engine::generate(const GenRequest& req) {
       if (draft_on && pos_ + seg > end - draft_ring) {
         draft_->inject(*this, pos_, seg);
         draft_writes_.record(pos_ + seg);
+      } else if (draft_on) {
+        skipped_draft = true;
       }
       resident_ids_.insert(resident_ids_.end(), prompt.begin() + pos_, prompt.begin() + pos_ + seg);
       pos_ += seg;
@@ -1840,6 +1940,7 @@ GenResult Engine::generate(const GenRequest& req) {
         kv_.save_sliding_to_host(ckpt_.slide_k, ckpt_.slide_v);
         if (draft_on) draft_->save_kv_to_host(ckpt_.draft_k, ckpt_.draft_v);
         else { ckpt_.draft_k.clear(); ckpt_.draft_v.clear(); }
+        skipped_draft = false; // The entire draft window at C was injected.
         need_ckpt = false;
       }
       if (!on_prefill) continue;
@@ -1854,7 +1955,7 @@ GenResult Engine::generate(const GenRequest& req) {
         CK_HIP(ready);
         reported = pending;
         pending = 0;
-        if (!(*on_prefill)(reported, P, cached, reported - cached, now_ms() - t_pre0)) {
+        if (!on_prefill(reported, P, cached, reported - cached, now_ms() - t_pre0)) {
           cancelled = true;
           break;
         }
@@ -1868,18 +1969,13 @@ GenResult Engine::generate(const GenRequest& req) {
     CK_HIP(hipStreamSynchronize(stream_));
     res.prefill_ms = now_ms() - t_pre0;
     if (cancelled) {
-      // An interrupted prefill may have overwritten a checkpoint or skipped draft KV rows.
-      reset();
-      forget_live_checkpoint();
+      // Only completed rows are reusable. An early draft gap invalidates
+      // the resident ring, but writes after a snapshot cannot damage its pages.
+      if (skipped_draft) reset();
+      else if (mixed) resident_spans_ = clip_spans(resident_spans_, pos_);
       return res;
     }
-    if (on_prefill && !(*on_prefill)(P, P, cached, P - cached, res.prefill_ms)) {
-      if (mixed) {
-        reset();
-        forget_live_checkpoint();
-      }
-      return res;
-    }
+    if (on_prefill && !on_prefill(P, P, cached, P - cached, res.prefill_ms)) return res;
   }
 
   // Keep a compact penalty window. Rebuild it from the retained prefix on a rewind.
@@ -1901,12 +1997,6 @@ GenResult Engine::generate(const GenRequest& req) {
   std::vector<float> logits_buf;
   if (sampler_active || req.allowed_fn) logits_buf.resize(VOCAB);
 
-  auto apply_softcap = [&](float* lg) {
-    for (int i = 0; i < VOCAB; i++) {
-      lg[i] = SOFTCAP * std::tanh(lg[i] * SOFTMULT / SOFTCAP);
-    }
-  };
-
   double t_dec0 = now_ms();
   const std::vector<int>* allowed0 = req.allowed_fn ? req.allowed_fn(res.out_ids) : nullptr;
   int tok;
@@ -1919,7 +2009,8 @@ GenResult Engine::generate(const GenRequest& req) {
 
   SuffixDraft suffix;
   SpeculationGate gate(P);
-  const bool use_spec = cfg_.use_spec && !sampler_active && max_new >= 3 && P + 16 < cfg_.max_ctx;
+  const bool use_spec = cfg_.use_spec && max_new >= 3 && P + 16 < cfg_.max_ctx;
+  const bool sampled_spec = use_spec && cfg_.spec_sample;
   // Tool requests first generate a constrained recipient header. Include it
   // in SAM history, but align edits and identifiers to the answer body.
   size_t route_tokens = 0, indexed = 0;
@@ -1998,14 +2089,16 @@ GenResult Engine::generate(const GenRequest& req) {
     const int cyc_p = detect_cycle(res.out_ids);
     const int distance = cyc_p ? cyc_p : detect_ngram_loop(res.out_ids);
     if (distance) {
-      const size_t keep = cycle_rewind_target(res.out_ids, distance);
+      const size_t target = cycle_rewind_target(res.out_ids, distance);
+      const size_t keep = req.published_tokens ? std::max(target, req.published_tokens()) : target;
       if (!req.allow_cycle_escape || res.escapes >= kMaxEscapes ||
-          res.out_ids.size() - keep > kCycleRewindLimit) {
+          keep > res.out_ids.size() || res.out_ids.size() - target > kCycleRewindLimit) {
         res.aborted_cycle = true;
         break;
       }
 
-      const int avoid_tok = res.out_ids[keep];
+      // When the repeated text is already visible, escape from its end.
+      const int avoid_tok = res.out_ids[keep == res.out_ids.size() ? keep - distance : keep];
       const int anchor = res.out_ids[keep - 1];
       const int new_pos = P + static_cast<int>(keep) - 1;
       const int rewound = pos_ - new_pos;
@@ -2020,7 +2113,9 @@ GenResult Engine::generate(const GenRequest& req) {
       // Lazily rebuild with only the kept tokens if speculation resumes.
       route_tokens = std::min(route_tokens, keep);
       indexed = 0;
-      if (rewound > 16 || !draft_writes_.retains(pos_, WIN, draft_ring)) draft_disabled = true;
+      // During sampled recovery inject each committed row, but let the
+      // gate propose only after the entire draft window is resident again.
+      if (!sampled_spec && !draft_writes_.retains(pos_, WIN, draft_ring)) draft_disabled = true;
       if (req.on_rewind) req.on_rewind(keep);
 
       // verify16 may have written another 15 rows beyond the committed prefix.
@@ -2060,7 +2155,7 @@ GenResult Engine::generate(const GenRequest& req) {
 
       logits_buf.resize(VOCAB);
       decode1(anchor, pos_, logits_buf.data());
-      apply_softcap(logits_buf.data());
+      softcap_logits(logits_buf.data(), VOCAB);
       const std::vector<int>* alw = req.allowed_fn ? req.allowed_fn(res.out_ids) : nullptr;
       resident_ids_.push_back(anchor);
       if (mixed) append_history(anchor);
@@ -2076,11 +2171,15 @@ GenResult Engine::generate(const GenRequest& req) {
     const std::vector<int>* allowed = req.allowed_fn ? req.allowed_fn(res.out_ids) : nullptr;
     int rem = max_new - static_cast<int>(res.out_ids.size());
     const bool escaping = (escape_steps > 0 && escape_sampler != nullptr);
-    const bool can_spec = use_spec && !escaping && !allowed && rem >= 2 && (pos_ + 16 < cfg_.max_ctx);
+    const bool sampling = sampler_active || escaping;
+    if (escaping) rem = std::min(rem, escape_steps);
+    const bool can_spec = (sampling ? sampled_spec : use_spec && !allowed) &&
+                          rem >= 2 && (pos_ + 16 < cfg_.max_ctx);
 
     if (can_spec) {
       DraftProposal candidate = propose_local();
-      auto route = gate.choose(candidate, draft_on && !draft_disabled, rem);
+      const bool draft_ready = draft_on && !draft_disabled && draft_writes_.retains(pos_, WIN, draft_ring);
+      auto route = gate.choose(candidate, draft_ready, rem);
       double proposal_ms = 0;
       if (route == DraftRoute::DFlash) {
         candidate = {};
@@ -2103,27 +2202,57 @@ GenResult Engine::generate(const GenRequest& req) {
         std::copy(candidate.ids.begin(), candidate.ids.end(), ids16 + 1);
         const double t_st = now_ms();
         guard_decode_growth(16);
-        verify16(ids16, pos_, picks);
+        Sampler& live = escaping ? *escape_sampler : sampler;
+        const topk::Batch* compact = nullptr;
+        float* full = nullptr;
+        if (sampling) {
+          submit_verify16(ids16, pos_);
+          if (live.params().can_use_top128(allowed)) compact = read_top128();
+          else full = read_logit_rows(0, 16);
+        } else {
+          verify16(ids16, pos_, picks);
+        }
         target_writes_.record(pos_ + 16);
         const double verify_ms = now_ms() - t_st;
         check_wddm_thrash(verify_ms, 68.0);
-        const int committed = commit_verified(candidate, picks, [&](int em) {
+        double sample_ms = 0;
+        auto pick_row = [&](int row) {
+          if (!sampling) return picks[row];
+          if (row && req.allowed_fn) allowed = req.allowed_fn(res.out_ids);
+          // A reached row's INPUT is committed: the pending anchor or a
+          // matched draft. The output stays pending until the next row.
+          resident_ids_.push_back(ids16[row]);
+          if (mixed) append_history(ids16[row]);
+          const double start = now_ms();
+          const int next = live.sample_row(compact, row, history, allowed, [&](int r) {
+            return full ? full + r * VOCAB : read_logit_rows(r, 1);
+          });
+          sample_ms += now_ms() - start;
+          if (escaping) --escape_steps;
+          return next;
+        };
+        const int committed = commit_target_first(candidate, pick_row, [&](int em) {
           tok = em;
-          cont = emit_one(em);
-          // Stop at the same logical boundary as sequential decoding. The
-          // outer loop handles a rewind or a newly constrained route.
-          return cont && !detect_cycle(res.out_ids) && !detect_ngram_loop(res.out_ids)
-                      && !(req.allowed_fn && req.allowed_fn(res.out_ids));
+          cont = emit_one(em, allowed != nullptr);
+          // Never cross a rewind, a sampler change or a greedy mask boundary.
+          return cont && !(escaping && !escape_steps) &&
+                 !detect_cycle(res.out_ids) && !detect_ngram_loop(res.out_ids) &&
+                 (sampling || !(req.allowed_fn && req.allowed_fn(res.out_ids)));
         });
         const double inject = now_ms();
         commit_rows(committed);
-        gate.observe_verify(candidate, committed, verify_ms + (now_ms() - inject), proposal_ms);
-        resident_ids_.insert(resident_ids_.end(), ids16, ids16 + committed);
-        if (mixed) {
-          for (int j = 0; j < committed; ++j) append_history(ids16[j]);
+        gate.observe_verify(candidate, committed, verify_ms + sample_ms + (now_ms() - inject), proposal_ms);
+        if (!sampling) {
+          resident_ids_.insert(resident_ids_.end(), ids16, ids16 + committed);
+          if (mixed) {
+            for (int j = 0; j < committed; ++j) append_history(ids16[j]);
+          }
         }
         pos_ += committed;
-        res.spec_accepted += committed - 1;
+        // A stop, callback or sampler boundary can end on a match, before
+        // the bonus row. Preserve the existing greedy accounting.
+        const bool final_match = sampling && committed <= candidate.size && tok == candidate.ids[committed-1];
+        res.spec_accepted += committed - 1 + int(final_match);
         continue;
       }
     }
@@ -2138,7 +2267,7 @@ GenResult Engine::generate(const GenRequest& req) {
     } else {
       if (logits_buf.size() != static_cast<size_t>(VOCAB)) logits_buf.resize(VOCAB);
       decode1(anchor, pos_, logits_buf.data());
-      apply_softcap(logits_buf.data());
+      softcap_logits(logits_buf.data(), VOCAB);
       resident_ids_.push_back(anchor);
       if (escaping) {
         next_tok = escape_sampler->pick(logits_buf.data(), VOCAB, history, allowed);
@@ -2158,8 +2287,8 @@ GenResult Engine::generate(const GenRequest& req) {
   }
 
   res.decode_ms = now_ms() - t_dec0;
-  // No draft rows were injected after a deep rewind. Do not reuse them on the next request.
-  if (draft_on && draft_disabled) reset();
+  // Never carry an incomplete draft window into a subsequent request.
+  if (draft_on && (draft_disabled || !draft_writes_.retains(pos_, WIN, draft_ring))) reset();
   return res;
 }
 

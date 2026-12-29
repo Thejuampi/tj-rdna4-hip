@@ -83,6 +83,7 @@ const char* http_status_text(int code) {
     case 405: return "Method Not Allowed";
     case 411: return "Length Required";
     case 413: return "Payload Too Large";
+    case 417: return "Expectation Failed";
     case 431: return "Request Header Fields Too Large";
     case 500: return "Internal Server Error";
     default: return "Error";
@@ -355,37 +356,29 @@ class SocketReader {
 public:
   explicit SocketReader(SOCKET sock) : sock_(sock) {}
 
-  void seed(std::string initial) {
-    buf_ = std::move(initial);
-    pos_ = 0;
-  }
-
   bool read_line(std::string& out, size_t max_len) {
     out.clear();
-    while (true) {
-      for (size_t i = pos_; i < buf_.size(); ++i) {
-        if (buf_[i] == '\n') {
-          size_t end = i;
-          if (end > pos_ && buf_[end - 1] == '\r') --end;
-          if (out.size() + (end - pos_) > max_len) return false;
-          out.append(buf_, pos_, end - pos_);
-          pos_ = i + 1;
-          compact_if_empty();
-          return true;
-        }
+    for (;;) {
+      if (pos_ == buf_.size() && !fill()) return false;
+      const auto nl = buf_.find('\n', pos_);
+      const size_t n = (nl == buf_.npos ? buf_.size() : nl) - pos_;
+      if (out.size() + n > max_len + 1) {
+        too_long = true;
+        return false;
       }
-      size_t avail = buf_.size() - pos_;
-      if (out.size() + avail > max_len) return false;
-      out.append(buf_, pos_, avail);
-      buf_.clear();
-      pos_ = 0;
-      if (!fill()) return false;
+      out.append(buf_, pos_, n);
+      pos_ += n;
+      if (nl == buf_.npos) continue;
+      ++pos_;
+      // Strip CR only after joining fragments. It may be in the prior recv.
+      if (out.empty() || out.back() != '\r') return false;
+      out.pop_back();
+      return out.find('\r') == out.npos;
     }
   }
+  bool too_long = false;
 
   bool read_exact(size_t n, std::string& out) {
-    size_t start_size = out.size();
-    out.reserve(start_size + n);
     while (n > 0) {
       if (pos_ < buf_.size()) {
         size_t take = std::min(n, buf_.size() - pos_);
@@ -451,135 +444,115 @@ bool parse_dec_size(std::string_view sv, size_t& out) {
   return static_cast<uint64_t>(out) == val;
 }
 
-/// Reads HTTP/1.1 request line, headers, and Content-Length or chunked body.
-/// Returns 0 on success, or an HTTP error status code (400/413/431) or -1 on EOF/socket error.
+bool header_token(std::string_view s) {
+  return !s.empty() && std::all_of(s.begin(), s.end(), [](unsigned char c) {
+    return std::isalnum(c) || std::string_view("!#$%&'*+-.^_\x60|~").find(c) != std::string_view::npos;
+  });
+}
+
+bool parse_header(std::string_view line, std::string& key, std::string& value) {
+  const auto colon = line.find(':');
+  if (colon == line.npos || !header_token(line.substr(0, colon))) return false;
+  auto raw = line.substr(colon + 1);
+  for (unsigned char c : raw) if ((c < 32 && c != '\t') || c == 127) return false;
+  key = ascii_lower(line.substr(0, colon));
+  value = trim_ows(raw);
+  return true;
+}
+
+// Exactly one request per connection. All final responses declare Connection: close.
 int read_http_request(SOCKET sock, HttpRequest& req, std::string& err_msg) {
-  std::string raw;
-  size_t hdr_end = std::string::npos;
-  size_t sep_len = 4;
-
-  while (true) {
-    char tmp[8192];
-    int n = ::recv(sock, tmp, sizeof(tmp), 0);
-    if (n <= 0) return -1;
-    raw.append(tmp, static_cast<size_t>(n));
-    hdr_end = raw.find("\r\n\r\n");
-    if (hdr_end != std::string::npos) {
-      sep_len = 4;
-      break;
-    }
-    size_t lf_end = raw.find("\n\n");
-    if (lf_end != std::string::npos) {
-      hdr_end = lf_end;
-      sep_len = 2;
-      break;
-    }
-    if (raw.size() > kMaxHeaderBytes) {
-      err_msg = "Request headers too large";
-      return 431;
-    }
-  }
-
-  std::string_view hdr_block(raw.data(), hdr_end);
-  std::string leftover = raw.substr(hdr_end + sep_len);
-
-  size_t line_end = hdr_block.find('\n');
-  std::string_view req_line = (line_end == std::string_view::npos) ? hdr_block : hdr_block.substr(0, line_end);
-  if (!req_line.empty() && req_line.back() == '\r') req_line.remove_suffix(1);
-
-  size_t sp1 = req_line.find(' ');
-  if (sp1 == std::string_view::npos) {
-    err_msg = "Malformed request line";
-    return 400;
-  }
-  size_t sp2 = req_line.find(' ', sp1 + 1);
-  if (sp2 == std::string_view::npos) {
-    err_msg = "Malformed request line";
-    return 400;
-  }
-  req.method = std::string(req_line.substr(0, sp1));
-  std::string_view target = req_line.substr(sp1 + 1, sp2 - (sp1 + 1));
-  size_t qpos = target.find('?');
-  req.path = std::string(qpos == std::string_view::npos ? target : target.substr(0, qpos));
-
-  size_t cur = (line_end == std::string_view::npos) ? hdr_block.size() : line_end + 1;
-  while (cur < hdr_block.size()) {
-    size_t nl = hdr_block.find('\n', cur);
-    std::string_view line = (nl == std::string_view::npos) ? hdr_block.substr(cur) : hdr_block.substr(cur, nl - cur);
-    cur = (nl == std::string_view::npos) ? hdr_block.size() : nl + 1;
-    if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
-    if (line.empty()) continue;
-    size_t colon = line.find(':');
-    if (colon == std::string_view::npos) continue;
-    std::string key = ascii_lower(trim_ows(line.substr(0, colon)));
-    std::string val = trim_ows(line.substr(colon + 1));
-    req.headers[std::move(key)] = std::move(val);
-  }
-
-  if (auto it = req.headers.find("expect"); it != req.headers.end()) {
-    if (ascii_lower(it->second) == "100-continue") {
-      if (!send_all(sock, "HTTP/1.1 100 Continue\r\n\r\n")) return -1;
-    }
-  }
-
   SocketReader reader(sock);
-  reader.seed(std::move(leftover));
+  auto fail = [&](int code, const char* why) { err_msg = why; return code; };
+  std::string line, key, value;
+  auto bad_header = [&] {
+    return reader.too_long ? fail(431, "Request headers too large") : fail(400, "Malformed HTTP header");
+  };
+  if (!reader.read_line(line, kMaxHeaderBytes)) return bad_header();
+  size_t bytes = line.size() + 2;
+  const auto first = line.find(' ');
+  const auto last = line.rfind(' ');
+  if (first == line.npos || last <= first + 1 || !header_token(std::string_view(line).substr(0, first)) ||
+      (line.substr(last + 1) != "HTTP/1.1" && line.substr(last + 1) != "HTTP/1.0"))
+    return fail(400, "Malformed request line");
+  req.method = line.substr(0, first);
+  auto target = std::string_view(line).substr(first + 1, last - first - 1);
+  if (!target.starts_with('/') || std::any_of(target.begin(), target.end(), [](unsigned char c) {
+        return c <= 32 || c == 127;
+      })) return fail(400, "Invalid request target");
+  req.path = target.substr(0, target.find('?'));
 
-  auto te_it = req.headers.find("transfer-encoding");
-  bool is_chunked = (te_it != req.headers.end() && ascii_lower(te_it->second).find("chunked") != std::string::npos);
-
-  if (is_chunked) {
-    std::string line;
-    while (true) {
-      if (!reader.read_line(line, 4096)) {
-        err_msg = "Incomplete chunked body";
-        return 400;
-      }
-      size_t chunk_sz = 0;
-      if (!parse_hex_size(line, chunk_sz)) {
-        err_msg = "Invalid chunk size";
-        return 400;
-      }
-      if (chunk_sz == 0) {
-        // Consume optional trailers until blank line.
-        while (reader.read_line(line, 4096)) {
-          if (line.empty()) break;
-        }
-        break;
-      }
-      if (chunk_sz > kMaxBodyBytes || req.body.size() + chunk_sz > kMaxBodyBytes) {
-        err_msg = "Request body exceeds 16 MiB limit";
-        return 413;
-      }
-      if (!reader.read_exact(chunk_sz, req.body)) {
-        err_msg = "Truncated chunk data";
-        return 400;
-      }
-      // Consume trailing CRLF after chunk payload.
-      if (!reader.read_line(line, 16) || !line.empty()) {
-        err_msg = "Malformed chunk terminator";
-        return 400;
-      }
-    }
-    return 0;
+  for (;;) {
+    if (!reader.read_line(line, kMaxHeaderBytes)) return bad_header();
+    if ((bytes += line.size() + 2) > kMaxHeaderBytes) return fail(431, "Request headers too large");
+    if (line.empty()) break;
+    if (!parse_header(line, key, value)) return bad_header();
+    if ((key == "content-length" || key == "transfer-encoding" || key == "expect" ||
+         key == "host" || key == "origin") && req.headers.contains(key))
+      return fail(400, "Duplicate HTTP header");
+    req.headers[key] = value;
   }
-
-  if (auto cl_it = req.headers.find("content-length"); cl_it != req.headers.end()) {
-    size_t cl = 0;
-    if (!parse_dec_size(cl_it->second, cl)) {
-      err_msg = "Invalid Content-Length";
-      return 400;
-    }
-    if (cl > kMaxBodyBytes) {
-      err_msg = "Request body exceeds 16 MiB limit";
-      return 413;
-    }
-    if (cl > 0 && !reader.read_exact(cl, req.body)) {
-      err_msg = "Truncated request body";
-      return 400;
-    }
+  const auto te = req.headers.find("transfer-encoding");
+  const auto cl = req.headers.find("content-length");
+  const bool chunked = te != req.headers.end();
+  size_t length = 0;
+  if (chunked && (cl != req.headers.end() || ascii_lower(te->second) != "chunked"))
+    return fail(400, "Ambiguous or unsupported transfer encoding");
+  if (cl != req.headers.end() && !parse_dec_size(cl->second, length))
+    return fail(400, "Invalid Content-Length");
+  if (length > kMaxBodyBytes) return fail(413, "Request body exceeds 16 MiB limit");
+  if (!chunked && cl == req.headers.end() && req.method == "POST") return fail(411, "Missing request length");
+  if (auto it = req.headers.find("expect"); it != req.headers.end()) {
+    if (ascii_lower(it->second) != "100-continue") return fail(417, "Unsupported expectation");
+    if (!send_all(sock, "HTTP/1.1 100 Continue\r\n\r\n")) return -1;
   }
-  return 0;
+  if (!chunked) {
+    req.body.reserve(length);
+    return reader.read_exact(length, req.body) ? 0 : fail(400, "Truncated request body");
+  }
+  for (;;) {
+    if (!reader.read_line(line, 4096) || !parse_hex_size(line, length))
+      return fail(400, "Malformed chunk size");
+    if (!length) break;
+    if (length > kMaxBodyBytes - req.body.size()) return fail(413, "Request body exceeds 16 MiB limit");
+    if (!reader.read_exact(length, req.body)) return fail(400, "Truncated chunk data");
+    if (!reader.read_line(line, 0) || !line.empty()) return fail(400, "Malformed chunk terminator");
+  }
+  for (;;) {
+    if (!reader.read_line(line, 4096)) return fail(400, "Incomplete chunk trailers");
+    if (line.empty()) return 0;
+    if ((bytes += line.size() + 2) > kMaxHeaderBytes) return fail(431, "Request headers too large");
+    if (!parse_header(line, key, value) || key == "content-length" || key == "transfer-encoding")
+      return fail(400, "Malformed chunk trailer");
+  }
+}
+
+// Allow local browser clients without exposing the unauthenticated API to
+// arbitrary web origins. Origin must contain only a loopback host and optional port.
+bool loopback_origin(std::string_view origin) {
+  if (origin.starts_with("http://")) origin.remove_prefix(7);
+  else if (origin.starts_with("https://")) origin.remove_prefix(8);
+  else return false;
+  for (std::string_view host : {"localhost", "127.0.0.1", "[::1]"}) {
+    if (!origin.starts_with(host)) continue;
+    const auto tail = origin.substr(host.size());
+    size_t port = 0;
+    return tail.empty() || (tail.starts_with(':') && parse_dec_size(tail.substr(1), port) &&
+                             port > 0 && port <= 65535 && tail.find_first_of(" \t") == tail.npos);
+  }
+  return false;
+}
+
+// Called on model progress, including non-streaming prefill and private tokens.
+// Winsock reports both FIN and reset as readable. Never block on a live socket.
+bool peer_disconnected(SOCKET client) {
+  fd_set read{};
+  FD_SET(client, &read);
+  timeval immediate{};
+  const int ready = ::select(0, &read, nullptr, nullptr, &immediate);
+  if (ready <= 0) return ready == SOCKET_ERROR;
+  char byte;
+  return ::recv(client, &byte, 1, MSG_PEEK) <= 0;
 }
 
 json::Value build_usage(int prompt_tokens,
@@ -619,17 +592,16 @@ json::Value build_usage(int prompt_tokens,
 }
 
 int resolve_max_tokens(const json::Value& req, int default_max) {
-  int64_t val = 0;
-  if (const json::Value* v = req.get("max_tokens"); v && v->is_number()) {
-    val = v->as_int();
+  int64_t limit = 0;
+  for (auto key : {"max_tokens", "max_completion_tokens"}) {
+    const auto* v = req.get(key);
+    if (!v || v->is_null()) continue;
+    if (!v->is_int() || v->as_int() <= 0)
+      throw std::invalid_argument(std::string(key) + " must be a positive integer");
+    if (limit && limit != v->as_int()) throw std::invalid_argument("Conflicting completion limits");
+    limit = v->as_int();
   }
-  if (val <= 0) {
-    if (const json::Value* v = req.get("max_completion_tokens"); v && v->is_number()) {
-      val = v->as_int();
-    }
-  }
-  if (val <= 0) return default_max;
-  return static_cast<int>(std::min<int64_t>(val, default_max));
+  return limit ? static_cast<int>(std::min<int64_t>(limit, default_max)) : default_max;
 }
 
 const json::Value* request_tools(const json::Value& req) {
@@ -637,13 +609,92 @@ const json::Value* request_tools(const json::Value& req) {
   return tools && tools->is_array() && !tools->empty() ? tools : nullptr;
 }
 
+void validate_options(const json::Value& req) {
+  for (const auto key : {"stream", "parallel_tool_calls"})
+    if (auto* v = req.get(key); v && !v->is_null() && !v->is_bool())
+      throw std::invalid_argument(std::string(key) + " must be a boolean");
+  if (auto* v = req.get("stream_options"); v && !v->is_null()) {
+    const auto* include = v->get("include_usage");
+    if (!v->is_object() || (include && !include->is_bool()))
+      throw std::invalid_argument("Invalid stream_options.include_usage");
+  }
+  if (auto* v = req.get("tools"); v && !v->is_null() && !v->is_array())
+    throw std::invalid_argument("Expected tools array");
+  if (auto* v = req.get("tool_choice"); v && !v->is_null()) {
+    if (v->is_object() && v->get_str("type", "function") != "function")
+      throw std::invalid_argument("Expected function tool_choice");
+    if (!request_tools(req) && !(v->is_string() && (v->as_string() == "auto" || v->as_string() == "none")))
+      throw std::invalid_argument("tool_choice requires tools");
+  }
+  if (auto* v = req.get("response_format"); v && !v->is_null()) {
+    const auto type = v->get_str("type");
+    const auto* spec = v->get("json_schema");
+    const auto* schema = spec ? spec->get("schema") : nullptr;
+    if (type != "text" && type != "json_object" && !(type == "json_schema" && schema && schema->is_object()))
+      throw std::invalid_argument("Invalid response_format or missing json_schema.schema");
+  }
+}
+
+// KMP state is shared by streaming and buffered replies. The longest active
+// prefix is the only suffix that cannot yet be sent, even for overlapping stops.
+class Stops {
+  struct Pattern {
+    std::string_view text;
+    std::vector<size_t> fallback;
+    size_t matched = 0;
+  };
+  std::vector<Pattern> patterns;
+public:
+  explicit Stops(const json::Value* stop) {
+    if (!stop || stop->is_null()) return;
+    auto add = [&](const json::Value& v) {
+      if (!v.is_string() || v.empty() || v.size() > 65536)
+        throw std::invalid_argument("Expected a nonempty stop string of at most 65536 bytes");
+      const auto& s = v.as_string();
+      auto& p = patterns.emplace_back(s, std::vector<size_t>(s.size()));
+      for (size_t i = 1, n = 0; i < s.size(); ++i) {
+        while (n && s[i] != s[n]) n = p.fallback[n-1];
+        if (s[i] == s[n]) ++n;
+        p.fallback[i] = n;
+      }
+    };
+    if (stop->is_array()) {
+      if (stop->size() > 4) throw std::invalid_argument("At most four stop strings are supported");
+      for (const auto& v : stop->as_array()) add(v);
+    } else add(*stop);
+  }
+  void reset() { for (auto& p : patterns) p.matched = 0; }
+  bool empty() const { return patterns.empty(); }
+  bool scan(std::string& body, size_t start, size_t& safe) {
+    safe = body.size();
+    if (patterns.empty()) return false;
+    for (size_t i = start; i < body.size(); ++i) {
+      size_t longest = 0;
+      for (auto& p : patterns) {
+        auto& n = p.matched;
+        while (n && body[i] != p.text[n]) n = p.fallback[n-1];
+        if (body[i] == p.text[n] && ++n == p.text.size()) longest = std::max(longest, n);
+      }
+      if (longest) {
+        safe = i + 1 - longest;
+        body.resize(safe);
+        return true;
+      }
+    }
+    for (const auto& p : patterns) safe = std::min(safe, body.size() - p.matched);
+    return false;
+  }
+};
+
 struct RouteEntry {
   std::string name;
   std::vector<int> ids;
   bool is_planning = false;
 };
 
-constexpr int kFinalReserve = 512;
+constexpr int final_reserve(int remaining) {
+  return std::min(2048, std::max(512, remaining / 4));
+}
 
 int self_token_budget(std::string_view level, int remaining) {
   if (level == "off") return 0;
@@ -651,7 +702,7 @@ int self_token_budget(std::string_view level, int remaining) {
   if (level == "low") ceiling = 1024;
   else if (level == "medium") ceiling = 2048;
   else if (level == "xhigh") ceiling = 12288;
-  return std::min(ceiling, std::max(kFinalReserve, remaining - kFinalReserve));
+  return std::min(ceiling, std::max(512, remaining - final_reserve(remaining)));
 }
 
 std::string canonical_tool_sig(const std::string& name, const json::Value* args_v) {
@@ -734,7 +785,8 @@ struct HttpServer::Impl {
   }
 
   void handle_connection(SOCKET client);
-  void handle_chat_completions(std::string_view body, const HttpWrite& client, bool inkling_prefill);
+  void handle_chat_completions(std::string_view body, const HttpWrite& client, bool inkling_prefill,
+                               std::function<bool()> disconnected = {});
   void record_usage(std::string model, json::Value usage) {
     std::lock_guard lock(status_mu);
     last_model = std::move(model);
@@ -774,7 +826,7 @@ bool HttpServer::serve(const std::string& host, int port, std::string* err) {
     if (err) *err = "ServerCallbacks requires registered models and model access callbacks";
     return false;
   }
-  if (port <= 0 || port > 65535) {
+  if (port < 0 || (!port && !impl_->cb.on_listen) || port > 65535) {
     if (err) *err = "Invalid port";
     return false;
   }
@@ -832,6 +884,17 @@ bool HttpServer::serve(const std::string& host, int port, std::string* err) {
     impl_->listen_sock = ls;
     impl_->running.store(true);
   }
+  if (impl_->cb.on_listen) {
+    sockaddr_storage address{};
+    int len = sizeof(address);
+    if (::getsockname(ls, reinterpret_cast<sockaddr*>(&address), &len) == SOCKET_ERROR) {
+      if (err) *err = format_wsa_error("getsockname failed", ::WSAGetLastError());
+      impl_->stop();
+      return false;
+    }
+    impl_->cb.on_listen(ntohs(address.ss_family == AF_INET ?
+        reinterpret_cast<sockaddr_in*>(&address)->sin_port : reinterpret_cast<sockaddr_in6*>(&address)->sin6_port));
+  }
 
   while (impl_->running.load()) {
     SOCKET client = ::accept(ls, nullptr, nullptr);
@@ -856,9 +919,18 @@ bool HttpServer::serve(const std::string& host, int port, std::string* err) {
       ++impl_->active_workers;
     }
 
-    std::thread([this, client]() {
-      impl_->handle_connection(client);
-    }).detach();
+    try {
+      std::thread([this, client]() {
+        try { impl_->handle_connection(client); }
+        catch (const std::exception& e) { std::fprintf(stderr, "[HTTP] worker: %s\n", e.what()); }
+      }).detach();
+    } catch (const std::system_error&) {
+      std::scoped_lock lock(impl_->sock_mu, impl_->worker_mu);
+      impl_->client_socks.erase(client);
+      ::closesocket(client);
+      --impl_->active_workers;
+      impl_->worker_cv.notify_all();
+    }
   }
 
   impl_->stop();
@@ -889,17 +961,34 @@ void HttpServer::Impl::handle_connection(SOCKET client) {
   ::setsockopt(client, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
   DWORD rcv_timeout_ms = 30000;
   ::setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rcv_timeout_ms), sizeof(rcv_timeout_ms));
+  ::setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&rcv_timeout_ms), sizeof(rcv_timeout_ms));
 
   HttpRequest req;
   std::string err_msg;
   int rc = read_http_request(client, req, err_msg);
   if (rc < 0) return;
-  const HttpWrite write = [client](std::string_view data) { return send_all(client, data); };
+  const auto origin = req.headers.find("origin");
+  const bool cors = origin != req.headers.end() && loopback_origin(origin->second);
+  const HttpWrite write = [&](std::string_view data) {
+    if (cors && data.starts_with("HTTP/1.1 ")) {
+      auto hdr = std::string(data);
+      hdr.insert(hdr.find("\r\n"), "\r\nVary: Origin\r\nAccess-Control-Allow-Origin: " + origin->second);
+      return send_all(client, hdr);
+    }
+    return send_all(client, data);
+  };
   if (rc > 0) {
     send_error_json(write, rc, err_msg);
     return;
   }
 
+  if (req.method == "OPTIONS" && (req.path == "/health" || req.path == "/v1/models" ||
+                                  req.path == "/v1/chat/completions")) {
+    write("HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+          "Access-Control-Allow-Headers: Content-Type, Authorization, X-Inkling-Prefill\r\n"
+          "Connection: close\r\n\r\n");
+    return;
+  }
   if (req.method == "GET") {
     if (req.path == "/health") {
       auto active = cb.active_model();
@@ -947,7 +1036,8 @@ void HttpServer::Impl::handle_connection(SOCKET client) {
 
   if (req.method == "POST" && req.path == "/v1/chat/completions") {
     const auto header = req.headers.find("x-inkling-prefill");
-    handle_chat_completions(req.body, write, header != req.headers.end() && header->second == "1");
+    handle_chat_completions(req.body, write, header != req.headers.end() && header->second == "1",
+                            [this, client] { return !running.load() || peer_disconnected(client); });
     return;
   }
 
@@ -958,7 +1048,12 @@ void HttpServer::chat_completions(std::string_view body, const HttpWrite& write,
   impl_->handle_chat_completions(body, write, inkling_prefill);
 }
 
-void HttpServer::Impl::handle_chat_completions(std::string_view body, const HttpWrite& client, bool inkling_prefill) {
+void HttpServer::Impl::handle_chat_completions(std::string_view body, const HttpWrite& client, bool inkling_prefill,
+                                               std::function<bool()> disconnected) {
+  if (body.size() > kMaxBodyBytes) {
+    send_error_json(client, 413, "Request body exceeds 16 MiB limit");
+    return;
+  }
   if (body.empty()) {
     send_error_json(client, 400, "Empty request body");
     return;
@@ -989,8 +1084,11 @@ void HttpServer::Impl::handle_chat_completions(std::string_view body, const Http
     return;
   }
 
+  int limit;
   SamplerParams sampler;
   try {
+    validate_options(req);
+    limit = resolve_max_tokens(req, model->max_output_tokens);
     sampler = SamplerParams::from_json(req, model->sampling_defaults);
   } catch (const std::exception& e) {
     send_error_json(client, 400, e.what());
@@ -1003,7 +1101,10 @@ void HttpServer::Impl::handle_chat_completions(std::string_view body, const Http
   base.set("created", static_cast<int64_t>(std::time(nullptr)));
 
   bool stream = req.get_bool("stream", false);
-  const int limit = resolve_max_tokens(req, model->max_output_tokens);
+  const auto* options = req.get("stream_options");
+  const bool explicit_usage = options && options->contains("include_usage");
+  const bool usage_frame = explicit_usage && options->get_bool("include_usage");
+  if (stream && usage_frame) base.set("usage", nullptr);
   req.set("reasoning_effort", effort(req, cb.default_reasoning_effort));
 
   bool headers_sent = false;
@@ -1031,6 +1132,8 @@ void HttpServer::Impl::handle_chat_completions(std::string_view body, const Http
     }
     bool broken = false;
     ChatStream events;
+    events.disconnected = std::move(disconnected);
+    if (events.disconnected && events.disconnected()) return;
     if (stream) {
       events.on_delta = [&](const json::Value& delta) {
         if (!headers_sent) {
@@ -1049,6 +1152,7 @@ void HttpServer::Impl::handle_chat_completions(std::string_view body, const Http
     std::string error;
     ChatResult result;
     if (!cb.with_model(model->id, [&](ModelSession& session) {
+          if (events.disconnected && events.disconnected()) return;
           EncodedPrompt prompt;
           if (!prepare_prompt(client, session, *model, req, images, request_tools(req) != nullptr, prompt)) return;
           result = generate_chat(session, std::move(prompt), req, model->context_length, limit, sampler, events);
@@ -1059,17 +1163,27 @@ void HttpServer::Impl::handle_chat_completions(std::string_view body, const Http
     if (broken || result.usage.is_null()) return;
     record_usage(model->id, result.usage);
 
-    const bool has_call = !result.tool_call.is_null();
+    const bool has_call = !result.tool_calls.empty();
     json::Value message = json::Value::object();
     if (has_call) {
-      if (stream) result.tool_call.set("index", 0);
-      json::Value calls = json::Value::array();
-      calls.push_back(std::move(result.tool_call));
-      message.set("tool_calls", std::move(calls));
+      if (stream) {
+        for (size_t i = 0; i < result.tool_calls.size(); ++i)
+          result.tool_calls[i].set("index", static_cast<int>(i));
+      }
+      message.set("tool_calls", std::move(result.tool_calls));
     }
     if (stream) {
       if (has_call && !events.on_delta(message)) return;
-      if (!send_sse_chunk(client, base, json::Value::object(), result.finish_reason, &result.usage)) return;
+      // Preserve the legacy finish-frame usage when the client sends no option.
+      if (!send_sse_chunk(client, base, json::Value::object(), result.finish_reason,
+                          explicit_usage ? nullptr : &result.usage)) return;
+      if (usage_frame) {
+        auto pkt = base;
+        pkt.set("object", "chat.completion.chunk");
+        pkt.set("choices", json::Value::array());
+        pkt.set("usage", std::move(result.usage));
+        if (!client("data: " + json::dumps_compact(pkt) + "\n\n")) return;
+      }
       send_sse_done(client);
     } else {
       message.set("role", "assistant");
@@ -1097,6 +1211,12 @@ std::vector<RouteEntry> make_routes(const ModelSession& session, const json::Val
   } else {
     auto names = tool_names(*tools);
     if (names.empty()) throw std::invalid_argument("No valid tool definitions");
+    std::unordered_set<std::string> declared;
+    for (const auto& name : names) {
+      if (name == "user" || name == "self" || name == "commentary" ||
+          name != esc_header(name) || name.find('\0') != name.npos || !declared.insert(name).second)
+        throw std::invalid_argument("Reserved, unsafe or duplicate tool name");
+    }
     const auto* choice = req.get("tool_choice");
     bool allow_commentary = true;
     if (choice && choice->is_object()) {
@@ -1115,7 +1235,9 @@ std::vector<RouteEntry> make_routes(const ModelSession& session, const json::Val
       allow_commentary = mode != "none";
       if (allow_commentary) outputs.insert(outputs.end(), names.begin(), names.end());
     }
-    if (allow_commentary) outputs.push_back("commentary");
+    const auto* format = req.get("response_format");
+    if (allow_commentary && (!format || format->get_str("type", "text") == "text"))
+      outputs.push_back("commentary");
   }
   if (level != "off") outputs.push_back("self");
 
@@ -1161,6 +1283,8 @@ struct RoundResult {
   std::string recipient;
   std::string body;
   bool hit_budget = false;
+  bool hit_stop = false;
+  bool invalid_tool_bytes = false;
   bool disconnected = false;
 };
 
@@ -1169,7 +1293,7 @@ struct RoundResult {
 // the source of truth after a speculative rewind.
 RoundResult generate_round(ModelSession& session, GenRequest request, const std::vector<RouteEntry>& routes,
                            int self_limit, int planning_limit, const ChatStream& stream,
-                           const ChatResult& prior) {
+                           const ChatResult& prior, Stops& stops, bool structured) {
   RoundResult result;
   std::vector<int> observed, allowed;
   const auto* direct = routes.front().ids.empty() ? &routes.front() : nullptr;
@@ -1196,46 +1320,77 @@ RoundResult generate_round(ModelSession& session, GenRequest request, const std:
   }
 
   std::string pending;
-  bool sent = false;
-  auto decode_body = [&](const std::vector<int>& ids) {
-    const auto begin = ids.begin() + selected->ids.size();
-    const auto end = ids.end() - (begin != ids.end() && is_stop_token(ids.back()));
-    pending = session.decode(std::vector<int>(begin, end), true);
-    return take_complete_utf8(pending);
+  size_t sent = 0, published = 0;
+  bool invalid_utf8 = false;
+  auto decode_pending = [&] {
+    const size_t bytes = pending.size();
+    auto text = take_complete_utf8(pending);
+    // An unfinished character stays in pending. Bytes discarded by the
+    // decoder are malformed. A speculative rewind can still remove them.
+    if (text.size() + pending.size() != bytes) invalid_utf8 = true;
+    return text;
   };
+  stops.reset();
+  auto disconnected = [&] {
+    if (stream.disconnected && stream.disconnected()) result.disconnected = true;
+    return result.disconnected;
+  };
+  if (request.on_prefill || stream.disconnected) {
+    auto progress = std::move(request.on_prefill);
+    request.on_prefill = [&, progress](int n, int total, int cached, int computed, double ms) {
+      if (disconnected() || (progress && !progress(n, total, cached, computed, ms)))
+        result.disconnected = true;
+      return !result.disconnected;
+    };
+  }
+  auto visible = [&] { return selected && (selected->is_planning || selected->name == "user"); };
+  auto publish = [&](size_t safe) {
+    if (invalid_utf8 || !stream.on_delta || safe <= sent || (structured && selected->name == "user")) return;
+    if (!emit_text(stream, prior, selected->name == "self", sent == 0, result.body.substr(sent, safe - sent)))
+      result.disconnected = true;
+    sent = safe;
+    published = observed.size();
+  };
+  auto consume = [&](std::string bytes) {
+    pending.append(bytes);
+    const auto start = result.body.size();
+    result.body.append(decode_pending());
+    size_t safe = result.body.size();
+    // The client's stops apply to visible answers and updates, never to
+    // private reasoning or the contents of an executable tool argument.
+    if (selected->name != "self") result.hit_stop = stops.scan(result.body, start, safe);
+    publish(safe);
+  };
+  if (stream.on_delta) request.published_tokens = [&] { return published; };
   request.on_rewind = [&](size_t keep) {
+    if (keep > observed.size() || keep < published) throw std::runtime_error("Invalid stream rewind");
     observed.resize(keep);
-    pending.clear();
     selected = match(observed);
-    if (stream.on_delta && selected) {
-      // Reconstruct any partial code point at the retained boundary. Already
-      // sent SSE bytes cannot be recalled, but must never be replayed.
-      sent = !decode_body(observed).empty();
-    }
+    pending.clear();
+    invalid_utf8 = false;
+    result.body.clear();
+    stops.reset();
+    if (visible() && (stream.on_delta || !stops.empty()))
+      consume(session.decode({observed.begin() + selected->ids.size(), observed.end()}, true));
   };
   request.on_token = [&](int token) {
+    if (disconnected()) return false;
     observed.push_back(token);
     if (!selected) {
       selected = match(observed);
       return true;
     }
     if (is_stop_token(token)) return true;
+    // Skipping a second header token would concatenate the next recipient's
+    // private bytes into this one. Fail at the boundary before decoding them.
+    if (token == kStartToken || token == kMessageToken) return false;
     const bool self = selected->name == "self";
-    if (stream.on_delta && (selected->is_planning || selected->name == "user")) {
-      pending.append(session.decode({token}, true));
-      auto piece = take_complete_utf8(pending);
-      if (!piece.empty()) {
-        if (!emit_text(stream, prior, self, !sent, std::move(piece))) {
-          result.disconnected = true;
-          return false;
-        }
-        sent = true;
-      }
+    if (visible()) {
+      if (stream.on_delta || !stops.empty()) consume(session.decode({token}, true));
     } else if (stream.on_delta && !stream.on_delta(json::Value::object())) {
-      // Preserve tool-generation heartbeats and disconnect cancellation.
       result.disconnected = true;
-      return false;
     }
+    if (result.disconnected || result.hit_stop) return false;
     if (selected->is_planning && static_cast<int>(observed.size()) >= (self ? self_limit : planning_limit)) {
       result.hit_budget = true;
       return false;
@@ -1243,13 +1398,31 @@ RoundResult generate_round(ModelSession& session, GenRequest request, const std:
     return true;
   };
   result.gen = session.generate(std::move(request));
-  if (result.disconnected) return result;
-  selected = match(result.gen.out_ids);
+  if (disconnected()) return result;
+  const auto& ids = result.gen.out_ids;
+  selected = match(ids);
   if (selected) {
+    if (ids.size() > selected->ids.size() && (ids.back() == kStartToken || ids.back() == kMessageToken))
+      throw std::runtime_error("Unexpected recipient marker in generated body");
     result.recipient = selected->name;
-    result.body = decode_body(result.gen.out_ids);
+    if (visible() && (stream.on_delta || !stops.empty())) {
+      if (ids != observed) throw std::runtime_error("Generation diverged from streamed tokens");
+    } else {
+      const auto begin = ids.begin() + selected->ids.size();
+      const auto end = ids.end() - (begin != ids.end() && is_stop_token(ids.back()));
+      std::vector<int> body_ids(begin, end);
+      pending = session.decode(body_ids, true);
+      result.body = decode_pending();
+      if (!visible()) result.invalid_tool_bytes = result.body != session.decode(body_ids, false);
+    }
+    if (visible()) {
+      if (invalid_utf8 || (selected->name == "user" && !pending.empty() &&
+                           !ids.empty() && is_stop_token(ids.back())))
+        throw std::runtime_error("Invalid UTF-8 in generated text");
+      // A proper prefix at a natural end is literal text, not a complete stop.
+      publish(result.body.size());
+    }
   }
-  // An incomplete terminal code point is discarded here, never joined to the next recipient.
   return result;
 }
 
@@ -1260,6 +1433,9 @@ ChatResult generate_chat(ModelSession& session, EncodedPrompt prompt, const json
                          const ChatStream& stream) {
   const auto* tools = request_tools(req);
   const auto level = effort(req);
+  const auto* format = req.get("response_format");
+  const bool structured = format && format->get_str("type", "text") != "text";
+  Stops stops(req.get("stop"));
   auto routes = make_routes(session, req, tools, level);
   auto& ids = prompt.ids;
   const auto continuation = session.encode(tools ? "<|start|>assistant to" : "<|start|>assistant", false);
@@ -1267,7 +1443,7 @@ ChatResult generate_chat(ModelSession& session, EncodedPrompt prompt, const json
 
   // A tiny max_tokens can be smaller than the user header itself. Put that
   // deterministic header in the prompt so even max_tokens=1 can return text.
-  if (!tools && limit <= static_cast<int>(routes.front().ids.size())) {
+  if (routes.front().name == "user" && limit <= static_cast<int>(routes.front().ids.size())) {
     const auto& header = routes.front().ids;
     ids.insert(ids.end(), header.begin(), header.end());
     routes = {{"user", {}}};
@@ -1285,7 +1461,12 @@ ChatResult generate_chat(ModelSession& session, EncodedPrompt prompt, const json
   int self_budget = self_token_budget(level, initial);
   // The requested 512-token budget floor can exceed a small request. Even
   // then leave a header plus up to four byte tokens for one UTF-8 character.
-  const int reserve = std::max(min_final + 3, std::min(kFinalReserve, initial - self_budget));
+  // Fix the reserve once so later planning turns cannot spend it down.
+  int reserve = std::max(min_final + 3, std::min(final_reserve(initial), initial - self_budget));
+  // The small-budget fallback for one visible character cannot even hold
+  // the ATEM envelope. Protect a short, single-parameter call as well.
+  if (tools && req.get_str("tool_choice") != "none")
+    reserve = std::max(reserve, std::clamp(initial / 4, 64, 512));
   const auto prev_tool_sig = tools ? last_consecutive_tool_sig(req) : std::string{};
   std::unordered_set<std::string> recent_bodies;
   SamplerParams round_sampler = sampler;
@@ -1297,6 +1478,7 @@ ChatResult generate_chat(ModelSession& session, EncodedPrompt prompt, const json
   if (stream.on_delta && !stream.on_delta(json::Value::object({{"role", "assistant"}}))) return {};
 
   for (int round = 0; round < kMaxChatRounds; ++round) {
+    if (stream.disconnected && stream.disconnected()) return {};
     // Only model-generated IDs count against max_tokens. Inserted EOM,
     // continuation headers and retry feedback also use physical KV slots.
     const int remaining = std::min(limit - total_out, free_context());
@@ -1307,7 +1489,7 @@ ChatResult generate_chat(ModelSession& session, EncodedPrompt prompt, const json
       return (route.is_planning && round + 1 == kMaxChatRounds) ||
              cap <= static_cast<int>(route.ids.size());
     });
-    if (routes.empty()) break;
+    if (routes.empty()) throw std::runtime_error("No remaining space for a final recipient");
 
     GenRequest request;
     if (routes.front().ids.empty()) {
@@ -1322,7 +1504,8 @@ ChatResult generate_chat(ModelSession& session, EncodedPrompt prompt, const json
     request.sampler = round_sampler;
     request.external = round == 0;
     if (round == 0) request.on_prefill = stream.on_prefill;
-    auto message = generate_round(session, std::move(request), routes, self_limit, plan_limit, stream, result);
+    auto message = generate_round(session, std::move(request), routes, self_limit, plan_limit, stream, result, stops,
+                                  structured);
     if (message.disconnected) return {};
     auto& gen = message.gen;
     const auto& recipient = message.recipient;
@@ -1341,11 +1524,36 @@ ChatResult generate_chat(ModelSession& session, EncodedPrompt prompt, const json
                 gen.prefill_ms, gen.decode_ms, message.hit_budget ? " self_budget" : "");
     std::fflush(stdout);
 
+    if (structured && recipient == "user" && (!body.empty() || message.hit_stop || gen.aborted_cycle)) {
+      // Never publish a successful JSON response with prose or a cycle notice.
+      // Preserve partial output only with an explicit length finish.
+      if (gen.aborted_cycle) throw std::runtime_error("Repetition interrupted structured output");
+      if (stopped || message.hit_stop) {
+        json::Value parsed;
+        const auto* spec = format->get("json_schema");
+        const auto* schema = spec ? spec->get("schema") : nullptr;
+        if (!json::try_parse(body, parsed) ||
+            ((format->get_str("type") == "json_object" || (schema && schema->get_str("type") == "object"))
+              && !parsed.is_object())) throw std::runtime_error("Model returned invalid structured JSON");
+        if (auto* required = schema ? schema->get("required") : nullptr; required && required->is_array()) {
+          for (const auto& key : required->as_array())
+            if (key.is_string() && !parsed.contains(key.as_string()))
+              throw std::runtime_error("Missing required JSON property");
+        }
+      }
+      if (!emit_text(stream, result, false, true, body)) return {};
+    }
+    if (message.hit_stop) {
+      append_text(result, false, body);
+      result.finish_reason = "stop";
+      break;
+    }
     if (recipient == "user") {
-      if (!tools && round > 0 && body.empty() && !gen.aborted_cycle) {
+      if (body.empty() && !gen.aborted_cycle) {
         // Some completions stop immediately after a forced handoff. Give
         // the model one bounded retry, charging the empty turn as well.
-        if (!retried_empty && stopped && round + 1 < kMaxChatRounds && total_out < limit) {
+        if (!retried_empty && !routes.front().ids.empty() && stopped &&
+            round + 1 < kMaxChatRounds && total_out < limit) {
           const auto retry = session.encode(
               "<|start|>system<|message|>Provide the final answer now.<|eot|><|start|>assistant to=user<|message|>", false);
           if (free_context() > static_cast<int>(gen.out_ids.size() + retry.size())) {
@@ -1357,7 +1565,7 @@ ChatResult generate_chat(ModelSession& session, EncodedPrompt prompt, const json
             continue;
           }
         }
-        throw std::runtime_error("Model produced no answer after reasoning");
+        throw std::runtime_error("Model produced no usable answer");
       }
       append_text(result, false, body);
       if (gen.aborted_cycle) {
@@ -1393,7 +1601,7 @@ ChatResult generate_chat(ModelSession& session, EncodedPrompt prompt, const json
       continue;
     }
 
-    if (!tools || recipient.empty()) break;
+    if (!tools || recipient.empty()) throw std::runtime_error("Incomplete recipient header");
     auto retry_tool = [&](const char* feedback, bool keep_call) {
       if (round + 1 == kMaxChatRounds || limit - total_out < min_final) return false;
       const auto hint = session.encode(std::string("<|start|>system<|message|>") + feedback + "<|eot|>", false);
@@ -1409,7 +1617,10 @@ ChatResult generate_chat(ModelSession& session, EncodedPrompt prompt, const json
     };
 
     std::string notice;
-    if (gen.aborted_cycle) {
+    if (!stopped && !gen.aborted_cycle) {
+      // Even a syntactically complete prefix is unsafe without the terminator.
+      notice = kToolFormatError;
+    } else if (gen.aborted_cycle) {
       if (tool_cyc_retries++ == 0 && retry_tool(
               "Your previous tool call repeated endlessly and was aborted. Write clean, non-repetitive content or try a simpler approach.", false)) {
         round_sampler.temp = std::max(round_sampler.temp, 0.50);
@@ -1419,12 +1630,29 @@ ChatResult generate_chat(ModelSession& session, EncodedPrompt prompt, const json
       notice = "[Se interrumpió la llamada a '" + recipient + "' por repetición persistente.]";
     } else {
       try {
+        if (message.invalid_tool_bytes) throw std::runtime_error("Invalid tool argument bytes");
         auto call = parse_tool_call(recipient, body, *tools);
         const auto* fn = call.get("function");
         if (prev_tool_sig.empty() || canonical_tool_sig(recipient, fn->get("arguments")) != prev_tool_sig) {
-          result.tool_call = std::move(call);
+          result.tool_calls.push_back(std::move(call));
           result.finish_reason = "tool_calls";
-          break;
+          if (gen.out_ids.back() != STOP_EOM || !req.get_bool("parallel_tool_calls", true)) break;
+          // Native parallel calls use one EOM-delimited message per tool.
+          // The next message must be a declared tool, never another user reply.
+          std::erase_if(routes, [](const RouteEntry& r) { return r.is_planning || r.name == "user"; });
+          ids.insert(ids.end(), gen.out_ids.begin(), gen.out_ids.end());
+          if (round + 1 >= kMaxChatRounds || !std::any_of(routes.begin(), routes.end(), [&](const auto& r) {
+                const int header = static_cast<int>(r.ids.size());
+                return limit - total_out > header && free_context() > header + static_cast<int>(continuation.size());
+              })) {
+            result.tool_calls.clear();
+            result.finish_reason = "length";
+            if (!emit_text(stream, result, false, true, kToolFormatError)) return {};
+            append_text(result, false, kToolFormatError);
+            break;
+          }
+          ids.insert(ids.end(), continuation.begin(), continuation.end());
+          continue;
         }
         ++dup_retries;
         if (dup_retries >= 2 && std::any_of(routes.begin(), routes.end(), [&](const auto& r) {
@@ -1442,6 +1670,8 @@ ChatResult generate_chat(ModelSession& session, EncodedPrompt prompt, const json
         notice = kToolFormatError;
       }
     }
+    result.tool_calls.clear();
+    result.finish_reason = "length";
     if (!emit_text(stream, result, false, true, notice)) return {};
     append_text(result, false, notice);
     if (stopped || gen.aborted_cycle) result.finish_reason = "stop";

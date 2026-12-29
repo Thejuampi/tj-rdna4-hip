@@ -32,7 +32,7 @@ double read_req_double(const json::Value& req, const char* key, double def, bool
 int read_req_int(const json::Value& req, const char* key, int def) {
   const json::Value* v = req.get(key);
   if (!v) return def;
-  if (!v->is_number()) {
+  if (!v->is_int() || !std::in_range<int>(v->as_int())) {
     throw std::invalid_argument("Invalid Muse sampling parameters");
   }
   return static_cast<int>(v->as_int());
@@ -61,7 +61,8 @@ SamplerParams SamplerParams::from_json(const json::Value& req, SamplerParams p) 
         0.0 < p.top_p && p.top_p <= 1.0 &&
         0.0 <= p.min_p && p.min_p <= 1.0 &&
         p.top_k >= 0 &&
-        p.penalty > 0.0)) {
+        p.penalty > 0.0 && std::isfinite(p.penalty) &&
+        std::isfinite(p.frequency) && std::isfinite(p.presence))) {
     throw std::invalid_argument("Invalid Muse sampling parameters");
   }
   return p;
@@ -70,6 +71,27 @@ SamplerParams SamplerParams::from_json(const json::Value& req, SamplerParams p) 
 Sampler::Sampler(const SamplerParams& params)
     : params_(params),
       rng_(params.has_seed ? params.seed : std::random_device{}()) {}
+
+int Sampler::try_top128(const topk::Batch& batch, int row) {
+  // Raw top-K and FP32 softcapped top-K can differ at ties. Rank 129
+  // bounds every omitted logit. Fall back BEFORE drawing if
+  // a tie can straddle the cutoff, including saturation of tanh.
+  std::array<topk::Entry, topk::width> entries;
+  for (int i = 0; i < topk::width; ++i) entries[i] = batch.row[row].load(i);
+  std::sort(entries.begin(), entries.end(), [](auto a, auto b) { return a.id < b.id; });
+  std::array<float, topk::width> scores;
+  for (size_t i = 0; i < entries.size(); ++i) {
+    scores[i] = softcap_logit(entries[i].raw);
+    if (!std::isfinite(scores[i])) return -1;
+  }
+  const float bound = softcap_logit(batch.row[row].excluded);
+  if (std::count_if(scores.begin(), scores.end(), [bound](float x) { return x > bound; }) < params_.top_k)
+    return -1;
+
+  // Compact indices now have the original ID order. Reuse the exact same
+  // double arithmetic, truncation, tie ordering and live generator as pick().
+  return entries[pick(scores.data(), topk::width, {})].id;
+}
 
 int Sampler::pick(const float* scores,
                   int vocab,
@@ -80,8 +102,7 @@ int Sampler::pick(const float* scores,
     throw std::invalid_argument("Sampler::pick requires positive vocab and non-null scores");
   }
 
-  const bool has_penalties =
-      (params_.frequency != 0.0 || params_.presence != 0.0 || params_.penalty != 1.0);
+  const bool has_penalties = params_.has_penalties();
 
   // Fast path: greedy without penalties, allowed_ids, or avoid.
   if (params_.temp == 0.0 && !has_penalties && !allowed_ids && avoid < 0) {
@@ -98,7 +119,9 @@ int Sampler::pick(const float* scores,
 
   work_.resize(static_cast<size_t>(vocab));
   for (int i = 0; i < vocab; ++i) {
-    work_[i] = static_cast<double>(scores[i]);
+    // Keep the sampled comparator a strict weak ordering on invalid rows.
+    work_[i] = params_.temp > 0.0 && std::isnan(scores[i])
+                   ? -std::numeric_limits<double>::infinity() : static_cast<double>(scores[i]);
   }
 
   if (has_penalties && !history.empty()) {
@@ -134,11 +157,10 @@ int Sampler::pick(const float* scores,
     }
     std::sort(cands.begin(), cands.end());
     cands.erase(std::unique(cands.begin(), cands.end()), cands.end());
-    if (cands.empty()) {
-      // Fallback if allowed_ids yielded no valid candidate.
-      cands.resize(static_cast<size_t>(vocab));
-      std::iota(cands.begin(), cands.end(), 0);
-    }
+    // A cycle escape cannot override a forced recipient token.
+    if (cands.empty() && avoid >= 0 && avoid < vocab &&
+        std::find(allowed_ids->begin(), allowed_ids->end(), avoid) != allowed_ids->end()) return avoid;
+    if (cands.empty()) throw std::invalid_argument("No valid allowed token");
   }
 
   if (params_.temp == 0.0) {

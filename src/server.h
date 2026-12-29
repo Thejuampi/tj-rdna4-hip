@@ -54,6 +54,8 @@ struct GenRequest {
   std::function<bool(int tok)> on_token;
   // Called when in-generation cycle recovery rewinds out_ids to new_len.
   std::function<void(size_t new_len)> on_rewind;
+  // A live SSE consumer cannot retract text it has already published.
+  std::function<size_t()> published_tokens;
   bool allow_cycle_escape = true;
   bool external = true;
   // Return false to stop generation during prefill.
@@ -108,17 +110,20 @@ struct ServerCallbacks {
   // Empty while no model is loaded. This can be called during generation or a switch.
   std::function<std::string()> active_model;
   std::string default_reasoning_effort = kDefaultReasoningEffort;
+  // Optional readiness notification, including the port selected for a port-0 bind.
+  std::function<void(int)> on_listen;
 };
 
 struct ChatStream {
   std::function<bool(const json::Value& delta)> on_delta;
   decltype(GenRequest::on_prefill) on_prefill;
+  std::function<bool()> disconnected;
 };
 
 struct ChatResult {
   std::string content;
   std::string reasoning;
-  json::Value tool_call;
+  json::Value::Array tool_calls;
   json::Value usage;
   const char* finish_reason = "length";
 };

@@ -279,17 +279,20 @@ bool DFlashDraft::load(Engine& eng, const std::string& path, std::string* err) {
   }
   auto fb = [&](size_t n, size_t m) { return static_cast<float*>(galloc(n * m * 4, gpu_allocs_)); };
   d_dx_ = fb(16, H); d_du_ = fb(16, H); d_dd_ = fb(16, 1664);
-  d_dq_ = fb(16, 4096); d_dout_ = fb(16, H);
-  d_dm1_ = fb(16, INTER); d_dz_ = fb(16, H);
+  d_dq_ = fb(16, 4096); d_dz_ = fb(16, H);
   auto npz_tmp = [&](int n) { return gguf ? nullptr : fb(16, n); };
+  d_dout_ = npz_tmp(H); d_dm1_ = npz_tmp(INTER);
   d_da_ = npz_tmp(4096);
   d_du2_ = npz_tmp(H); d_dco_ = npz_tmp(H);
   d_dkn_ = npz_tmp(1024); d_dk_ = npz_tmp(1024); d_dv_ = npz_tmp(1024);
   d_dm2_ = npz_tmp(INTER); d_dact_ = npz_tmp(INTER);
   d_denc_ = fb(maxt_, H); d_dencn_ = fb(maxt_, H);
-  d_dkraw_ = fb(maxt_, 1024); d_dknI_ = fb(maxt_, 1024); d_dvraw_ = fb(maxt_, 1024);
-  // GGUF maxima are 8 splits of [16,H] and 4 splits of [max_t,1024].
-  d_part_ = gguf ? fb(std::max(8 * 16 * H, 4 * maxt_ * 1024), 1) : fb(39 * 16, H);
+  if (!gguf) {
+    d_dkraw_ = fb(maxt_, 1024); d_dknI_ = fb(maxt_, 1024); d_dvraw_ = fb(maxt_, 1024);
+  }
+  // Gate and up coexist until SiLU. Encoder K/V use 26 splits at T<=16, else 4.
+  static_assert(4 * INTER >= 8 * H && 4 * INTER >= 26 * 1024);
+  d_part_ = gguf ? fb(std::max(4 * 16 * INTER, 4 * maxt_ * 1024), 1) : fb(39 * 16, H);
   d_pos_ = static_cast<int*>(galloc(16, gpu_allocs_));
 
   for (int s = 0; s < 2; s++) {
@@ -300,19 +303,24 @@ bool DFlashDraft::load(Engine& eng, const std::string& path, std::string* err) {
   CK_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_proposal_), sizeof(ProposalStaging), hipHostMallocDefault));
 
   eng.set_draft_feats(d_feats_);
-  if (eng.config().use_graphs) eng.ensure_graphs();
+  if (eng.config().use_graphs) {
+    eng.ensure_graphs();
+    ensure_graphs(eng);
+  }
   ready_ = true;
-  ensure_graphs(eng);
-  std::printf("[DRAFT] DFlash 5-block draft loaded + graphed in %.2fs\n", (now_ms() - t0) / 1000.0);
+  std::printf("[DRAFT] DFlash 5-block draft loaded in %.2fs (graphs %s)\n",
+              (now_ms() - t0) / 1000.0, graph_propose_ ? "on" : "off");
   print_mem_stats("after-draft");
   return true;
 }
 
 void DFlashDraft::destroy_graphs() {
-  if (graph_propose_) { (void)hipGraphExecDestroy(graph_propose_); graph_propose_ = nullptr; }
-  if (graph_inj1_)    { (void)hipGraphExecDestroy(graph_inj1_);    graph_inj1_    = nullptr; }
-  if (graph_inj16_)   { (void)hipGraphExecDestroy(graph_inj16_);   graph_inj16_   = nullptr; }
-  if (graph_inj256_)  { (void)hipGraphExecDestroy(graph_inj256_);  graph_inj256_  = nullptr; }
+  auto destroy = [](hipGraphExec_t& exec) {
+    if (exec) (void)hipGraphExecDestroy(std::exchange(exec, nullptr));
+  };
+  destroy(graph_propose_);
+  for (auto& exec : graph_inject_) destroy(exec);
+  destroy(graph_inject_max_);
 }
 
 void DFlashDraft::free_all() {
@@ -349,7 +357,7 @@ void DFlashDraft::run_npz_gemm(Engine& eng, const DraftLinear& w, float* out, in
 }
 
 int DFlashDraft::run_gguf_linear(Engine& eng, const DraftLinear& w, float* xin, float* out,
-                                   int T, bool prepared) {
+                                 int T, bool prepared) {
   int K = w.K, rows = w.rows, splits;
   uint8_t* data = w.data;
   if (w.format == DraftLinear::BF16) {
@@ -380,7 +388,7 @@ int DFlashDraft::run_gguf_linear(Engine& eng, const DraftLinear& w, float* xin, 
         eng.launch_kernel("draft_gemm_pre64_q4_k", rows / 64, splits, (T + 255) / 256, 256, ag);
     }
   }
-  if (out != d_part_ && splits > 1) {
+  if (out && splits > 1) {
     int total = T * rows;
     void* args[] = {&d_part_, &out, &total, &splits};
     if (w.format == DraftLinear::BF16)
@@ -420,11 +428,29 @@ void DFlashDraft::run_rms(Engine& eng, float* x, float* w, float* y, int T) {
   eng.launch_kernel("rms_norm", T, 1, 1, 256, args);
 }
 
+// Injection writes the exact T rows starting at *d_pos_.
+// Consume K before V reuses d_part_. Both read the same encoder/conv input.
+void DFlashDraft::run_gguf_kv(Engine& eng, int i, int T, float* input, bool prepared) {
+  auto& L = layers_[i];
+  int h8 = 8;
+  float* no_q = nullptr;
+  int sk = run_gguf_linear(eng, L.k, input, nullptr, T, prepared);
+  void* ak[] = {&d_part_, &L.attn_k_norm, &invf_, &no_q, &kvK_[i], &d_pos_, &h8, &sk};
+  eng.launch_kernel("draft_sum_rope", T * 8, 1, 1, 128, ak);
+  int sv = run_gguf_linear(eng, L.v, input, nullptr, T, true);
+  void* av[] = {&d_part_, &kvV_[i], &d_pos_, &sv};
+  eng.launch_kernel("draft_sum_store", T * 4, 1, 1, 256, av);
+}
+
 void DFlashDraft::run_inject_body(Engine& eng, int T) {
   run_lin(eng, fc_, d_feats_, d_denc_, T);
   run_rms(eng, d_denc_, enc_norm_, d_dencn_, T);
   // All ten K/V projections share one prepared encoder input. GEMV reads FP32 directly.
   for (int i = 0; i < 5; i++) {
+    if (fc_.format == DraftLinear::Q4_K) {
+      run_gguf_kv(eng, i, T, d_dencn_, i != 0);
+      continue;
+    }
     DraftLayer& L = layers_[i];
     int h8 = 8;
     run_lin(eng, L.k, d_dencn_, d_dkraw_, T, i != 0);
@@ -440,6 +466,11 @@ void DFlashDraft::run_inject_body(Engine& eng, int T) {
 
 void DFlashDraft::run_propose_body(Engine& eng) {
   const bool gguf = fc_.format == DraftLinear::Q4_K;
+  // The teacher's 16-row logits arena is idle until the proposal head.
+  // Borrow it for Q8/K26/V26 planes without growing the draft workspace.
+  static_assert(8*Q_DIM + 2*26*1024 <= VOCAB);
+  static_assert(H == 6656 && INTER == 19968 && Q_DIM == 4096 && VOCAB == 202048);
+  float* logits = eng.d_logits_batch();
   int conv_grid = (16 * H + 255) / 256;
   int side0 = 0, side1 = 1, h32 = 32, h8 = 8, n_xh = 16 * H, n_act = 16 * INTER;
 
@@ -460,8 +491,8 @@ void DFlashDraft::run_propose_body(Engine& eng) {
   };
   auto conv_out = [&](float* base) {
     if (gguf) {
-      void* ac[] = {&d_dout_, &d_dd_, &base, &d_dx_};
-      eng.launch_kernel("draft_conv_add", conv_grid, 1, 1, 256, ac);
+      void* ac[] = {&d_part_, &d_dd_, &base, &d_dx_};
+      eng.launch_kernel("draft_sum_conv_add", H / 256, 4, 1, 256, ac);
     } else {
       void* ac[] = {&d_dout_, &d_dd_, &base, &d_dco_, &side1};
       eng.launch_kernel("draft_conv", conv_grid, 1, 1, 256, ac);
@@ -469,27 +500,22 @@ void DFlashDraft::run_propose_body(Engine& eng) {
       eng.launch_kernel("add_into", conv_grid, 1, 1, 256, aa);
     }
   };
-  auto parts = [&](const DraftLinear& proj) {
-    return run_gguf_linear(eng, proj, nullptr, d_part_, 16, true);
+  auto output_parts = [&](const DraftLinear& proj) {
+    unsigned nsb = proj.K / 256;
+    auto* data = proj.data;
+    void* args[] = {&d_half_, &data, &d_part_, &nsb};
+    eng.launch_kernel("draft_out16", H / 128, 1, 8, 256, args);
   };
 
   for (int i = 0; i < 5; i++) {
     DraftLayer& L = layers_[i];
     conv_in(L.attn_norm, L.attn_conv_proj, L.attn_conv_base);
     if (gguf) {
-      // Q/K/V share the converted convolution output. Consume each partial
-      // buffer before the following projection overwrites it.
-      _Float16* no_k = nullptr;
-      float* no_q = nullptr;
-      int sq = parts(L.q);
-      void* aq[] = {&d_part_, &L.attn_q_norm, &invf_, &d_dq_, &no_k, &d_pos_, &h32, &sq};
-      eng.launch_kernel("draft_sum_rope", 16 * 32, 1, 1, 128, aq);
-      int sk = parts(L.k);
-      void* ak[] = {&d_part_, &L.attn_k_norm, &invf_, &no_q, &kvK_[i], &d_pos_, &h8, &sk};
-      eng.launch_kernel("draft_sum_rope", 16 * 8, 1, 1, 128, ak);
-      int sv = parts(L.v);
-      void* av[] = {&d_part_, &kvV_[i], &d_pos_, &sv};
-      eng.launch_kernel("draft_sum_store", 64, 1, 1, 256, av);
+      // Same split boundaries, one grid and one ordered Q/K/V consumer.
+      void* ag[] = {&d_half_, &L.q.data, &L.k.data, &L.v.data, &logits};
+      eng.launch_kernel("draft_qkv16", 32*8 + 2*8*26, 1, 1, 256, ag);
+      void* af[] = {&logits, &L.attn_q_norm, &L.attn_k_norm, &invf_, &d_dq_, &kvK_[i], &kvV_[i], &d_pos_};
+      eng.launch_kernel("draft_qkv_finish", 48, 16, 1, 128, af);
     } else {
       run_lin(eng, L.q, d_du2_, d_dq_, 16);
       void* arq[] = {&d_dq_, &L.attn_q_norm, &invf_, &d_dq_, &d_pos_, &h32};
@@ -505,17 +531,20 @@ void DFlashDraft::run_propose_body(Engine& eng) {
     }
     void* aat[] = {&d_dq_, &kvK_[i], &kvV_[i], gguf ? (void*)&d_half_ : (void*)&d_da_, &d_pos_};
     eng.launch_kernel(gguf ? "draft_att_half" : "draft_att2", gguf ? 256 : 512, 1, 1, 256, aat);
-    run_lin(eng, L.o, d_da_, d_dout_, 16, gguf);
+    if (gguf) output_parts(L.o);
+    else run_lin(eng, L.o, d_da_, d_dout_, 16);
     conv_out(L.attn_conv_base);
 
     conv_in(L.ffn_norm, L.ffn_conv_proj, L.ffn_conv_base);
-    run_lin(eng, L.gate, d_du2_, d_dm1_, 16, gguf);
     if (gguf) {
-      int su = parts(L.up);
-      void* asil[] = {&d_dm1_, &d_part_, &d_half_, &n_act, &su};
-      eng.launch_kernel("draft_sum_silu", n_act / 256, 1, 1, 256, asil);
-      run_lin(eng, L.down, nullptr, d_dout_, 16, true);
+      // Same two gate planes followed by two up planes as the teacher.
+      void* ag[] = {&d_half_, &L.gate.data, &L.up.data, &d_part_};
+      eng.launch_kernel("draft_gate_up16", INTER / 128, 1, 4, 256, ag);
+      void* asil[] = {&d_part_, &d_half_};
+      eng.launch_kernel("ggml_sum_silu_f16", n_act / 256, 1, 1, 256, asil);
+      output_parts(L.down);
     } else {
+      run_lin(eng, L.gate, d_du2_, d_dm1_, 16);
       run_lin(eng, L.up, d_du2_, d_dm2_, 16);
       void* asil[] = {&d_dm1_, &d_dm2_, &d_dact_, &n_act};
       eng.launch_kernel("silu_mul", (n_act + 255) / 256, 1, 1, 256, asil);
@@ -524,15 +553,28 @@ void DFlashDraft::run_propose_body(Engine& eng) {
     conv_out(L.ffn_conv_base);
   }
 
-  run_rms(eng, d_dx_, output_norm_, d_dz_, 16);
-  // Teacher lm_head via fast FP16-WMMA (supports both ternary Q4 and GGUF models!)
-  int vocab = VOCAB;
-  eng.run_lm_head_t16(d_dz_);
-  float* d_lb = eng.d_logits_batch();
   int* d_pids = eng.d_pick_ids();
   float* d_pvals = eng.d_pick_vals();
-  void* am[] = {&d_lb, &d_pids, &d_pvals, &vocab};
-  eng.launch_kernel("draft_argmax", 16, 1, 1, 256, am);
+  const auto& head = eng.weights().g_head;
+  if (gguf && eng.weights().is_gguf && head.type == GGML_TYPE_IQ4_XS && head.rows == VOCAB && head.K == H) {
+    float eps = RMS_EPS;
+    void* an[] = {&d_dx_, &output_norm_, &d_half_, &eps};
+    eng.launch_kernel("draft_head_rms", 15, 1, 1, 256, an);
+    auto* data = head.data;
+    void* ah[] = {&d_half_, &data, &logits};
+    eng.launch_kernel("draft_head_iq4_xs", (VOCAB+127)/128, 1, 1, 256, ah);
+    // Preserve logits[1..15] for --draft-sweep. The final down planes are dead.
+    void* ab[] = {&logits, &d_part_};
+    eng.launch_kernel("draft_pick_blocks", (VOCAB+1023)/1024, 15, 1, 256, ab);
+    void* ap[] = {&d_part_, &d_pids, &d_pvals};
+    eng.launch_kernel("draft_pick_final", 15, 1, 1, 256, ap);
+  } else {
+    run_rms(eng, d_dx_, output_norm_, d_dz_, 16);
+    eng.run_lm_head_t16(d_dz_);
+    int vocab = VOCAB;
+    void* am[] = {&logits, &d_pids, &d_pvals, &vocab};
+    eng.launch_kernel("draft_argmax", 16, 1, 1, 256, am);
+  }
 }
 
 void DFlashDraft::ensure_graphs(Engine& eng) {
@@ -548,22 +590,31 @@ void DFlashDraft::ensure_graphs(Engine& eng) {
     hipGraph_t g = nullptr;
     hipGraphExec_t exec = nullptr;
     CK_HIP(hipStreamBeginCapture(st, hipStreamCaptureModeRelaxed));
-    fn();
+    try {
+      fn();
+    } catch (...) {
+      if (hipStreamEndCapture(st, &g) == hipSuccess && g) (void)hipGraphDestroy(g);
+      throw;
+    }
     CK_HIP(hipStreamEndCapture(st, &g));
-    CK_HIP(hipGraphInstantiate(&exec, g, nullptr, nullptr, 0));
-    CK_HIP(hipGraphDestroy(g));
+    const auto status = hipGraphInstantiate(&exec, g, nullptr, nullptr, 0);
+    (void)hipGraphDestroy(g);
+    CK_HIP(status);
     return exec;
   };
-  // Warm up kernel handles first
+  // Widths 2..15 share the 16-row GGUF handles. NPZ uses its prefill
+  // GEMM for these widths, so prime it even when max_t == 16.
   run_inject_body(eng, 1);
+  if (fc_.format == DraftLinear::NpzQ4) run_inject_body(eng, 2);
   run_inject_body(eng, 16);
-  run_inject_body(eng, maxt_);
+  if (maxt_ > 16) run_inject_body(eng, maxt_);
   run_propose_body(eng);
   CK_HIP(hipStreamSynchronize(st));
 
-  graph_inj1_    = capture([&]() { run_inject_body(eng, 1); });
-  graph_inj16_   = capture([&]() { run_inject_body(eng, 16); });
-  graph_inj256_  = capture([&]() { run_inject_body(eng, maxt_); });
+  // Ring stores must stop exactly at the committed prefix, including wraps.
+  for (int t = 1; t <= 16; ++t)
+    graph_inject_[t - 1] = capture([&, t]() { run_inject_body(eng, t); });
+  if (maxt_ > 16) graph_inject_max_ = capture([&]() { run_inject_body(eng, maxt_); });
   graph_propose_ = capture([&]() { run_propose_body(eng); });
 }
 
@@ -576,9 +627,8 @@ void DFlashDraft::inject(Engine& eng, int p0, int T) {
   *h_pos_[slot] = p0;
   CK_HIP(hipMemcpyAsync(d_pos_, h_pos_[slot], 4, hipMemcpyHostToDevice, st));
   CK_HIP(hipEventRecord(ev_h2d_[slot], st));
-  if (T == 1 && graph_inj1_) CK_HIP(hipGraphLaunch(graph_inj1_, st));
-  else if (T == 16 && graph_inj16_) CK_HIP(hipGraphLaunch(graph_inj16_, st));
-  else if (T == maxt_ && graph_inj256_) CK_HIP(hipGraphLaunch(graph_inj256_, st));
+  auto graph = T <= 16 ? graph_inject_[T - 1] : T == maxt_ ? graph_inject_max_ : nullptr;
+  if (graph) CK_HIP(hipGraphLaunch(graph, st));
   else run_inject_body(eng, T);
 }
 
@@ -591,7 +641,8 @@ void DFlashDraft::propose(Engine& eng, int anchor_tok, int pos, int out15[15]) {
   CK_HIP(hipMemcpyAsync(d_pos_, &h_proposal_->pos, sizeof(int), hipMemcpyHostToDevice, st));
   CK_HIP(hipMemcpyAsync(d_dx_, h_proposal_->anchor, H * sizeof(float), hipMemcpyHostToDevice, st));
   CK_HIP(hipMemcpyAsync(d_dx_ + H, mask_rows_ + H, (size_t)15 * H * 4, hipMemcpyDeviceToDevice, st));
-  CK_HIP(hipGraphLaunch(graph_propose_, st));
+  if (graph_propose_) CK_HIP(hipGraphLaunch(graph_propose_, st));
+  else run_propose_body(eng);
   CK_HIP(hipMemcpyAsync(h_proposal_->picks, eng.d_pick_ids() + 1, 15 * sizeof(int), hipMemcpyDeviceToHost, st));
   CK_HIP(hipStreamSynchronize(st));
   std::memcpy(out15, h_proposal_->picks, 15 * sizeof(int));

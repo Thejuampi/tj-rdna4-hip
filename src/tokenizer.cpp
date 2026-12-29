@@ -1,6 +1,7 @@
 #include "tokenizer.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
@@ -1094,6 +1095,7 @@ public:
   }
 
   char peek() const { return p_ < end_ ? *p_ : '\0'; }
+  bool at_end() { skip_ws(); return p_ == end_; }
   bool consume(char ch) {
     skip_ws();
     if (p_ < end_ && *p_ == ch) {
@@ -1142,8 +1144,8 @@ public:
         case 'u': {
           uint32_t u1 = 0;
           if (!read_hex4(u1)) return false;
-          if (u1 >= 0xD800u && u1 <= 0xDBFFu &&
-              p_ + 6 <= end_ && p_[0] == '\\' && p_[1] == 'u') {
+          if (u1 >= 0xD800u && u1 <= 0xDBFFu) {
+            if (end_ - p_ < 6 || p_[0] != '\\' || p_[1] != 'u') return false;
             p_ += 2;
             uint32_t u2 = 0;
             if (!read_hex4(u2)) return false;
@@ -1151,9 +1153,10 @@ public:
               uint32_t cp = 0x10000u + (((u1 - 0xD800u) << 10) | (u2 - 0xDC00u));
               append_utf8_cp(scratch, cp);
             } else {
-              append_utf8_cp(scratch, 0xFFFDu);
+              return false;
             }
           } else {
+            if (u1 >= 0xDC00u && u1 <= 0xDFFFu) return false;
             append_utf8_cp(scratch, u1);
           }
           break;
@@ -1165,32 +1168,22 @@ public:
     return false;
   }
 
-  bool read_int64(int64_t& val) {
+  bool read_token_id(int32_t& val) {
     skip_ws();
-    if (p_ >= end_) return false;
-    bool neg = false;
-    if (*p_ == '-') {
-      neg = true;
-      ++p_;
-    }
-    if (p_ >= end_ || *p_ < '0' || *p_ > '9') return false;
-    uint64_t acc = 0;
-    while (p_ < end_ && *p_ >= '0' && *p_ <= '9') {
-      acc = acc * 10u + static_cast<uint64_t>(*p_ - '0');
-      ++p_;
-    }
-    val = neg ? -static_cast<int64_t>(acc) : static_cast<int64_t>(acc);
+    auto [end, ec] = std::from_chars(p_, end_, val);
+    if (ec != std::errc{} || val < 0 || val >= kGlimmerVocabSize) return false;
+    p_ = end;
     return true;
   }
 
   bool read_bool(bool& val) {
     skip_ws();
-    if (p_ + 4 <= end_ && std::memcmp(p_, "true", 4) == 0) {
+    if (end_ - p_ >= 4 && std::memcmp(p_, "true", 4) == 0) {
       p_ += 4;
       val = true;
       return true;
     }
-    if (p_ + 5 <= end_ && std::memcmp(p_, "false", 5) == 0) {
+    if (end_ - p_ >= 5 && std::memcmp(p_, "false", 5) == 0) {
       p_ += 5;
       val = false;
       return true;
@@ -1214,7 +1207,7 @@ public:
           ++p_;
           if (p_ >= end_) return false;
           if (*p_ == 'u') {
-            if (p_ + 5 > end_) return false;
+            if (end_ - p_ < 5) return false;
             p_ += 5;
           } else {
             ++p_;
@@ -1253,9 +1246,9 @@ public:
         return false;
       }
     }
-    if (c == 't' && p_ + 4 <= end_ && std::memcmp(p_, "true", 4) == 0) { p_ += 4; return true; }
-    if (c == 'f' && p_ + 5 <= end_ && std::memcmp(p_, "false", 5) == 0) { p_ += 5; return true; }
-    if (c == 'n' && p_ + 4 <= end_ && std::memcmp(p_, "null", 4) == 0) { p_ += 4; return true; }
+    if (c == 't' && end_ - p_ >= 4 && std::memcmp(p_, "true", 4) == 0) { p_ += 4; return true; }
+    if (c == 'f' && end_ - p_ >= 5 && std::memcmp(p_, "false", 5) == 0) { p_ += 5; return true; }
+    if (c == 'n' && end_ - p_ >= 4 && std::memcmp(p_, "null", 4) == 0) { p_ += 4; return true; }
     if (c == '-' || (c >= '0' && c <= '9')) {
       if (*p_ == '-') ++p_;
       if (p_ >= end_ || *p_ < '0' || *p_ > '9') return false;
@@ -1278,7 +1271,7 @@ public:
 
 private:
   bool read_hex4(uint32_t& out) {
-    if (p_ + 4 > end_) return false;
+    if (end_ - p_ < 4) return false;
     uint32_t v = 0;
     for (int i = 0; i < 4; ++i) {
       int d = hex_val(p_[i]);
@@ -1510,9 +1503,7 @@ bool Tokenizer::load(const std::string& path, std::string* err) {
           if (!jc.read_sv(scratch_key, k)) return false;
           if (!jc.consume(':')) return false;
           if (k == "id") {
-            int64_t v = -1;
-            if (!jc.read_int64(v)) return false;
-            tok.id = static_cast<int32_t>(v);
+            if (!jc.read_token_id(tok.id)) return false;
           } else if (k == "content") {
             std::string_view v;
             if (!jc.read_sv(scratch_a, v)) return false;
@@ -1554,9 +1545,9 @@ bool Tokenizer::load(const std::string& path, std::string* err) {
       std::string_view piece_sv;
       if (!jc.read_sv(scratch_a, piece_sv)) return false;
       if (!jc.consume(':')) return false;
-      int64_t id64 = -1;
-      if (!jc.read_int64(id64) || id64 < 0) return false;
-      size_t id = static_cast<size_t>(id64);
+      int32_t token = -1;
+      if (!jc.read_token_id(token)) return false;
+      size_t id = static_cast<size_t>(token);
       if (id >= id_to_piece_.size()) {
         id_to_piece_.resize(id + 1);
       }
@@ -1659,7 +1650,7 @@ bool Tokenizer::load(const std::string& path, std::string* err) {
       return fail("Invalid JSON: expected ',' or '}' at top level");
     }
   }
-  if (!jc.consume('}')) return fail("Invalid JSON: missing closing '}'");
+  if (!jc.consume('}') || !jc.at_end()) return fail("Invalid JSON: expected end of tokenizer object");
   if (!vocab_loaded || id_to_piece_.empty()) {
     return fail("Tokenizer JSON missing model.vocab");
   }
@@ -1729,6 +1720,7 @@ bool Tokenizer::load(const std::string& path, std::string* err) {
   for (int b = 0; b < 256; ++b) {
     std::string_view sv(tbl.enc_bytes[b], tbl.enc_len[b]);
     byte_to_vocab_id_[b] = find_vocab(sv);
+    if (byte_to_vocab_id_[b] < 0) return fail("Missing byte fallback for " + std::to_string(b));
   }
 
   build_added_trie();

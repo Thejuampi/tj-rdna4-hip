@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cctype>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -94,6 +95,14 @@ public:
         error = "Tokenizer load failed for " + path + ": " + error;
         return false;
       }
+      static_assert(rdna4::kGlimmerVocabSize == rdna4::VOCAB);
+      if (tokenizer.vocab_size() != rdna4::VOCAB ||
+          tokenizer.encode("<|begin_of_text|><|end_of_text|><|eom|><|eot|><|start|><|message|>") !=
+              std::vector<int>{rdna4::BOS_ID, rdna4::STOP_EOS, rdna4::STOP_EOM, rdna4::STOP_EOT,
+                               rdna4::kStartToken, rdna4::kMessageToken}) {
+        error = "Tokenizer vocabulary or routing tokens are incompatible with the decoder";
+        return false;
+      }
       std::printf("[TOK] loaded %s (%d vocab) in %.1f ms\n",
                   path.c_str(), tokenizer.vocab_size(), rdna4::now_ms() - t0);
     }
@@ -125,8 +134,9 @@ public:
       return false;
     }
     if (model.projector && !activate_projector(*model.projector, *projector_plan, error)) return false;
-    std::printf("[MODEL] loaded %s (ctx=%d, draft=%s, spec=%s)\n", model.id.c_str(), config.max_ctx,
-                engine.has_draft() ? config.draft_path.c_str() : "none", config.use_spec ? "on" : "off");
+    std::printf("[MODEL] loaded %s (ctx=%d, draft=%s, spec=%s, spec-sample=%s)\n", model.id.c_str(), config.max_ctx,
+                engine.has_draft() ? config.draft_path.c_str() : "none", config.use_spec ? "on" : "off",
+                config.use_spec && config.spec_sample ? "wmma" : "off");
     std::fflush(stdout);
     return true;
   }
@@ -151,9 +161,6 @@ public:
                           rdna4::EncodedPrompt& out, std::string& error, bool& is_client_error) override;
 
   rdna4::GenResult generate(rdna4::GenRequest req) override {
-    if (req.on_prefill) {
-      req.on_token = rdna4::GenStreamCallbacks{std::move(req.on_token), std::move(req.on_prefill)};
-    }
     return engine.generate(req);
   }
 
@@ -164,10 +171,6 @@ private:
   bool probe_and_admit(const rdna4::ModelEntryConfig& model, const rdna4::EngineConfig& config,
                        rdna4::AdmissionRequest& projector_plan, std::string& error) {
     using namespace rdna4;
-    if (tokenizer.vocab_size() != VOCAB || tokenizer.bos_id() < 0 || tokenizer.bos_id() >= VOCAB) {
-      error = "Tokenizer vocabulary or BOS is incompatible with the decoder";
-      return false;
-    }
     if (!check_hip(hipInit(0), "hipInit", error) ||
         !check_hip(hipSetDevice(0), "hipSetDevice", error)) return false;
     const auto live = query_mem_stats();
@@ -471,6 +474,7 @@ struct CommandLine {
   std::string serve_host = "127.0.0.1";
   int serve_port = 8090;
   rdna4::SamplerParams serve_defaults;
+  rdna4::SamplerParams cli_sampler;
   std::string default_reasoning_effort = rdna4::kDefaultReasoningEffort;
   int bench_pos = 0;
   bool quality_gate = false;
@@ -538,6 +542,33 @@ std::optional<int> CommandLine::parse(int argc, char** argv) {
       }
     }
     else if (a == "--no-spec") cfg.use_spec = false;
+    else if (a.starts_with("--spec-sample=") || a == "--spec-sample") {
+      std::string_view mode = a == "--spec-sample" ? next() : a.c_str() + sizeof("--spec-sample=") - 1;
+      if (mode != "wmma" && mode != "off") {
+        std::fprintf(stderr, "--spec-sample must be wmma or off\n");
+        return 1;
+      }
+      cfg.spec_sample = mode == "wmma";
+    }
+    else if (a == "--temperature" || a == "--top-k" || a == "--top-p" || a == "--min-p" ||
+             a == "--seed" || a == "--repetition-penalty" || a == "--frequency-penalty" ||
+             a == "--presence-penalty") {
+      // Use the HTTP sampler's validation and seeded semantics for offline A/B runs.
+      std::string key = a.substr(2);
+      std::replace(key.begin(), key.end(), '-', '_');
+      rdna4::json::Value value;
+      if (!rdna4::json::try_parse(next(), value) || !value.is_number() ||
+          (key == "top_k" && (!value.is_int() || value.as_int() < 0 || value.as_int() > INT_MAX))) {
+        std::fprintf(stderr, "Invalid number for %s\n", a.c_str());
+        return 1;
+      }
+      try {
+        cli_sampler = rdna4::SamplerParams::from_json(rdna4::json::Value::object({{key, value}}), cli_sampler);
+      } catch (const std::invalid_argument&) {
+        std::fprintf(stderr, "Invalid value for %s\n", a.c_str());
+        return 1;
+      }
+    }
     else if (a == "--max-ctx") cfg.max_ctx = std::atoi(next());
     else if (a == "--init-kv") cfg.initial_kv_tokens = std::atoi(next());
     else if (a == "--context-cache-mib") {
@@ -605,7 +636,11 @@ std::optional<int> CommandLine::parse(int argc, char** argv) {
                   "  --ids id0,id1,...     (token IDs for forward/generate)\n"
                   "  --prompt TEXT         (plain chat user prompt using native C++ tokenizer/template)\n"
                   "  --dump-logits FILE    (write raw fp32 logits [202048] after prompt)\n"
-                  "  --max-new N           (greedy generate N tokens)\n"
+                  "  --max-new N           (generate up to N tokens)\n"
+                  "  --no-spec             (disable all speculation)\n"
+                  "  --spec-sample=wmma|off (sampled verification, default wmma)\n"
+                  "  --prompt/--ids sampling: --temperature T --top-k K --top-p P --min-p P --seed N\n"
+                  "                           --repetition-penalty R --frequency-penalty F --presence-penalty P\n"
                   "  --quality-gate        (run math/code/tools/needle quality gates)\n"
                   "  --needles 16,80,160,256 (needle depths in K tokens; empty for none)\n"
                   "  --bench               (run raw prefill/decode bench)\n"
@@ -690,13 +725,15 @@ int CommandLine::run() {
           throw std::runtime_error(error);
       }
       const auto turn = rdna4::generate_chat(session, std::move(encoded), req, config.max_ctx,
-                                             max_new > 0 ? max_new : 128, {});
+                                             max_new > 0 ? max_new : 128, cli_sampler);
       rdna4::Engine::GenStats st;
       st.cached = static_cast<int>(turn.usage.get_int("muse_cached"));
       st.prompt_tokens = static_cast<int>(turn.usage.get_int("prompt_tokens"));
       st.gen_tokens = static_cast<int>(turn.usage.get_int("completion_tokens"));
       st.prefill_ms = turn.usage.get_double("muse_prefill_ms");
       st.decode_ms = turn.usage.get_double("muse_decode_ms");
+      if (cli_sampler.active())
+        std::printf("[SAMPLED] accepted=%d\n", int(turn.usage.get_int("muse_speculative")));
       std::printf("[GEN] prompt=%d gen=%d prefill=%.1fms (%.0f tok/s) decode=%.1fms (%.2f tok/s)\n",
                   st.prompt_tokens, st.gen_tokens, st.prefill_ms, st.prefill_tps(), st.decode_ms, st.decode_tps());
       std::printf("OUT_TEXT:\n%s\n", turn.content.c_str());
@@ -722,8 +759,20 @@ int CommandLine::run() {
                     ids.size(), rdna4::now_ms() - t0, top, logits[top], dump_logits_path.c_str());
       }
       if (max_new > 0) {
+        rdna4::GenRequest request;
+        request.prompt_ids = std::move(ids);
+        request.max_new = max_new;
+        request.sampler = cli_sampler;
+        request.external = false;
+        const auto result = eng.generate(request);
+        const auto& out = result.out_ids;
         rdna4::Engine::GenStats st;
-        std::vector<int> out = eng.generate_greedy(ids, max_new, &st);
+        st.prompt_tokens = result.prompt_tokens;
+        st.cached = result.cached_tokens;
+        st.gen_tokens = int(out.size());
+        st.prefill_ms = result.prefill_ms;
+        st.decode_ms = result.decode_ms;
+        if (cli_sampler.active()) std::printf("[SAMPLED] accepted=%d\n", result.spec_accepted);
         std::printf("[GEN] prompt=%d gen=%d prefill=%.1fms (%.0f tok/s) decode=%.1fms (%.2f tok/s)\n",
                     st.prompt_tokens, st.gen_tokens, st.prefill_ms, st.prefill_tps(), st.decode_ms, st.decode_tps());
         std::printf("OUT_IDS:");

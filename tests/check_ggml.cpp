@@ -1,4 +1,4 @@
-// Raw GGUF T=1 parity check. Uses the same entry points as weights.cpp and engine.cpp.
+// Raw GGUF T=1 and optional T=16 parity checks. Uses the same entry points as weights.cpp and engine.cpp.
 // Test only. No model upload or engine session is needed.
 #include "common.h"
 #include "gguf_reader.h"
@@ -323,11 +323,93 @@ void check_pick(hipModule_t mod, hipModule_t ref) {
   std::printf("[ARGMAX] %d cases passed at %d logits, exact IDs and score bits, inputs unchanged\n", count, n);
 }
 
+// Phase 4 only. Compare the real WMMA partials before sum_partials, including
+// the guarded IQ4_XS reference, a four-wave tail and the paired K/V producer.
+void check_verify16(hipModule_t mod, hipModule_t ref, const GgufFile& file,
+                    const std::map<int, const GgufTensor*>& formats) {
+  constexpr int t = 16;
+  auto input = [](int k, Buffer& x) {
+    std::vector<_Float16> host(t*k);
+    uint32_t seed = 0x1201;
+    for (auto& v : host) {
+      seed = seed * 1664525u + 1013904223u;
+      v = (_Float16)((int(seed >> 16)-32768)/32768.f);
+    }
+    CK_HIP(hipMemcpy(x.ptr, host.data(), host.size()*sizeof(_Float16), hipMemcpyHostToDevice));
+  };
+  size_t compared = 0;
+  auto compare = [&](const std::string& name, Buffer& a, Buffer& b, size_t count) {
+    std::vector<float> left(count), right(count);
+    CK_HIP(hipMemcpy(left.data(), a.ptr, count*4, hipMemcpyDeviceToHost));
+    CK_HIP(hipMemcpy(right.data(), b.ptr, count*4, hipMemcpyDeviceToHost));
+    for (size_t i = 0; i < count; ++i) {
+      if (!std::isfinite(left[i]) || std::bit_cast<uint32_t>(left[i]) != std::bit_cast<uint32_t>(right[i]))
+        throw std::runtime_error("T=16 partial mismatch in " + name + " at " + std::to_string(i));
+    }
+    compared += count;
+  };
+  auto single = [&](hipModule_t module, bool paired_iq4, uint32_t qt, int n, int k, int splits,
+                    Buffer& x, Buffer& w, void* dst) {
+    const bool tail = n % 128 && !(paired_iq4 && qt == GGML_TYPE_IQ4_XS);
+    int tokens = t;
+    auto fn = lookup(module, std::string(tail ? "ggml_gemm_v16_sk_" : "ggml_gemm_v16_full_") +
+                            ggml_type_info(qt).name);
+    void* args[] = {&x.ptr, &w.ptr, &dst, &tokens, &n, &k, &splits};
+    CK_HIP(hipModuleLaunchKernel(fn, (n+127)/128, 1, splits, 256, 1, 1, 0, nullptr, args, nullptr));
+  };
+  for (auto [qt, tensor] : formats) {
+    if (qt == GGML_TYPE_Q8_0) continue;  // all K/V rows below
+    const int n = qt == GGML_TYPE_IQ4_XS ? 192 : 256, k = int(tensor->dims[0]);
+    if (tensor->dims[1] < n || k % 256) throw std::runtime_error("Bad T=16 shape");
+    size_t stride = ggml_row_bytes(qt, k);
+    Buffer x(t*k*2), w(n*stride+16);
+    input(k, x);
+    pack(mod, qt, tensor->data + tensor->nbytes - n*stride, n, k, w);
+    for (int splits : {1,2,4}) {
+      int count = t*n*splits;
+      Buffer a(count*4), b(count*4 + 256);
+      CK_HIP(hipMemset(a.ptr, 0xff, count*4));
+      CK_HIP(hipMemset(b.ptr, 0xff, count*4 + 256));
+      single(ref, false, qt, n, k, splits, x, w, a.ptr);
+      single(mod, true, qt, n, k, splits, x, w, b.ptr);
+      compare(tensor->name, a, b, count);
+      unsigned char guard[256];
+      CK_HIP(hipMemcpy(guard, static_cast<unsigned char*>(b.ptr)+4*count, sizeof guard, hipMemcpyDeviceToHost));
+      for (auto value : guard) if (value != 0xff) throw std::runtime_error("T=16 tail overwrite");
+    }
+  }
+  constexpr int count = 26*t*KV_DIM;
+  Buffer x(t*H*2), a(2*count*4), b(2*count*4);
+  input(H, x);
+  for (int layer = 0; layer < LAYERS; ++layer) {
+    std::string p = "blk." + std::to_string(layer) + ".attn_";
+    const auto& k = file.require(p+"k.weight");
+    const auto& v = file.require(p+"v.weight");
+    if (k.type != GGML_TYPE_Q8_0 || v.type != k.type ||
+        k.dims != std::vector<int64_t>{H,KV_DIM} || v.dims != k.dims)
+      throw std::runtime_error("Bad T=16 K/V shape");
+    Buffer wk(k.nbytes+16), wv(v.nbytes+16);
+    pack(mod, k.type, k.data, KV_DIM, H, wk);
+    pack(mod, v.type, v.data, KV_DIM, H, wv);
+    CK_HIP(hipMemset(a.ptr, 0xff, 2*count*4));
+    CK_HIP(hipMemset(b.ptr, 0xff, 2*count*4));
+    single(ref, false, k.type, KV_DIM, H, 26, x, wk, a.ptr);
+    single(ref, false, v.type, KV_DIM, H, 26, x, wv, static_cast<float*>(a.ptr)+count);
+    auto* outv = static_cast<float*>(b.ptr)+count;
+    void* args[] = {&x.ptr, &wk.ptr, &wv.ptr, &b.ptr, &outv};
+    CK_HIP(hipModuleLaunchKernel(lookup(mod, "ver16_kv_q8_0"), 4, 1, 26, 256, 1, 1, 0, nullptr, args, nullptr));
+    compare(p+"kv", a, b, 2*count);
+  }
+  std::printf("[VERIFY16] %zu formats, %d K/V pairs, %zu FP32 partials matched bitwise\n",
+              formats.size(), LAYERS, compared);
+}
+
 int check(int argc, char** argv) {
   std::string model, hsaco, reference, dll_path;
-  bool cpu = false, optimized = false;
+  bool cpu = false, optimized = false, verify16 = false;
   for (int i = 1; i < argc; ++i) {
     std::string arg(argv[i]);
+    if (arg == "--verify16") { verify16 = true; continue; }
     if (arg == "--cpu-only") { cpu = true; continue; }
     if (arg == "--optimized") { optimized = true; continue; }
     if (++i == argc) throw std::runtime_error("Missing argument for " + arg);
@@ -337,8 +419,10 @@ int check(int argc, char** argv) {
     else if (arg == "--dll") dll_path = argv[i];
     else throw std::runtime_error("Unknown argument: " + arg);
   }
+  if (verify16 && (cpu || reference.empty()))
+    throw std::runtime_error("--verify16 requires a GPU run with --reference-hsaco from the original 256-thread build");
   if (model.empty() || dll_path.empty() || (!cpu && hsaco.empty()))
-    throw std::runtime_error("Usage: --model FILE --dll GGML_BASE_DLL (--cpu-only | --hsaco FILE [--reference-hsaco FILE]) [--optimized]");
+    throw std::runtime_error("Usage: --model FILE --dll GGML_BASE_DLL (--cpu-only | --hsaco FILE [--reference-hsaco FILE]) [--optimized] [--verify16]");
   HMODULE dll = LoadLibraryExW(std::filesystem::absolute(dll_path).c_str(), nullptr,
                                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
   if (!dll) throw std::runtime_error("Cannot load GGML DLL: " + std::to_string(GetLastError()));
@@ -397,6 +481,7 @@ int check(int argc, char** argv) {
     check_pairs(mod, ref, gguf);
     check_pick(mod, ref);
   }
+  if (verify16) check_verify16(mod, ref, gguf, tensors);
   if (ref) CK_HIP(hipModuleUnload(ref));
   if (mod) CK_HIP(hipModuleUnload(mod));
   FreeLibrary(dll);

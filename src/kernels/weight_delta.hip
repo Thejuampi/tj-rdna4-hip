@@ -1,5 +1,6 @@
 #include <hip/hip_runtime.h>
 #include <cmath>
+#include "wave_ops.hip"
 
 // One workgroup owns one output row. Finish every dot before modifying y.
 // Layout 0: left projection on y. Layouts 1/2/3: residual on the original
@@ -30,19 +31,19 @@ weight_delta(float* __restrict__ output, const void* __restrict__ input,
       }
       dot = fmaf((float)right[r * n + k], x, dot);
     }
-    #pragma unroll
-    for (int offset = 16; offset; offset >>= 1)
-      dot += __shfl_xor(dot, offset, 32);
+    dot = wave32_sum_xor(dot);
     if ((tid & 31) == 0) partial[r][tid >> 5] = dot;
   }
-  __syncthreads();
+  // In layout 0 each lane updates only the y elements it read itself.
+  // Cross-wave dependencies are confined to partial and coeff.
+  lc::lds_barrier();
   if (tid < rank) {
     float sum = 0.f;
     #pragma unroll
     for (int i = 0; i < 8; ++i) sum += partial[tid][i];
     coeff[tid] = gains[tid] * sum;  // -alpha for projection, +sigma for residual
   }
-  __syncthreads();
+  lc::lds_barrier();
   #pragma unroll 1
   for (int i = tid; i < H; i += 256) {
     float value = y[i];

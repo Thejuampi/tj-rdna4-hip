@@ -2,7 +2,8 @@ param(
   [switch]$ChatSwitch,
   [string]$SourceRoot = (Split-Path -Parent $PSScriptRoot),
   [string]$OutDir = 'build',
-  [string]$Rocm = (Join-Path $env:LOCALAPPDATA 'Programs\Python\Python315\Lib\site-packages\_rocm_sdk_core')
+  [string]$Rocm = (Join-Path $env:LOCALAPPDATA 'Programs\Python\Python315\Lib\site-packages\_rocm_sdk_core'),
+  [switch]$AuditIsa
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath $SourceRoot).Path
@@ -17,6 +18,33 @@ $flags = @(
 )
 $library = Join-Path $Rocm 'lib\amdhip64.lib'
 if (!$ChatSwitch) {
+  # Standalone host tool. No HIP imports and no device initialization.
+  $audit = Join-Path $dest 'audit_hsaco.exe'
+  $timer = [Diagnostics.Stopwatch]::StartNew()
+  & $compiler --target=x86_64-pc-windows-msvc -O3 -march=native -std=c++20 -Wall -Wextra -Werror (Join-Path $PSScriptRoot 'audit_hsaco.cpp') -o $audit
+  if ($LASTEXITCODE) { throw 'HSACO auditor build failed' }
+  Write-Output ("Built audit_hsaco in {0:N3}s" -f $timer.Elapsed.TotalSeconds)
+  $main = Join-Path $dest 'rdna4_kernels.hsaco'
+  $delta = Join-Path $dest 'weight_delta.hsaco'
+  $options = @()
+  if ($AuditIsa) {
+    $llvm = Join-Path $Rocm 'lib\llvm\bin'
+    foreach ($name in 'rdna4_kernels','weight_delta') {
+      $module = Join-Path $dest "$name.hsaco"
+      $elf = Join-Path $dest "$name.elf"
+      $isa = Join-Path $dest "$name.isa"
+      & (Join-Path $llvm 'clang-offload-bundler.exe') -unbundle -type=o -targets=hipv4-amdgcn-amd-amdhsa--gfx1201 "-input=$module" "-output=$elf"
+      if ($LASTEXITCODE) { throw "gfx1201 extraction failed for $name" }
+      & (Join-Path $llvm 'llvm-objdump.exe') -d --no-show-raw-insn $elf > $isa
+      if ($LASTEXITCODE) { throw "gfx1201 disassembly failed for $name" }
+      $flag = if ($name -eq 'weight_delta') { '--delta-isa' } else { '--isa' }
+      $options += @($flag, $isa)
+    }
+  }
+  if ($AuditIsa -or (Test-Path -LiteralPath $main) -or (Test-Path -LiteralPath $delta)) {
+    & $audit @options $main $delta
+    if ($LASTEXITCODE) { throw 'HSACO audit failed' }
+  }
   & $compiler @flags (Join-Path $PSScriptRoot 'check_ggml.cpp') (Join-Path $root 'src\gguf_reader.cpp') $library -o (Join-Path $dest 'check_ggml.exe')
   if ($LASTEXITCODE) { throw 'GGML checker build failed' }
 }

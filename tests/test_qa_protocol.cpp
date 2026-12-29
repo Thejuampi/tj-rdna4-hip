@@ -9,10 +9,14 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <random>
 #include <stdexcept>
 #include <string>
 #include <utility>
+
+void test_server_hardening(const rdna4::Tokenizer& tok);
 
 namespace {
 using namespace rdna4;
@@ -201,6 +205,7 @@ struct Scripted final : ModelSession {
 struct Reply {
   std::string reasoning, content, finish;
   V usage, call;
+  V::Array calls;
   int text_frames = 0;
 };
 
@@ -225,9 +230,14 @@ Reply response(Scripted& model, const V& req, bool stream) {
         done = true;
         break;
       }
-      CHECK(r.finish.empty());
       auto pkt = json::parse(frame);
       CHECK(pkt.get_str("object") == "chat.completion.chunk");
+      if (field(pkt, "choices").empty()) {
+        CHECK(!r.finish.empty() && r.usage.is_null());
+        r.usage = field(pkt, "usage");
+        continue;
+      }
+      CHECK(r.finish.empty());
       const auto& choice = only(field(pkt, "choices"));
       const auto& d = field(choice, "delta");
       if (!role) {
@@ -244,11 +254,13 @@ Reply response(Scripted& model, const V& req, bool stream) {
         }
       }
       if (auto* calls = d.get("tool_calls")) {
-        r.call = only(*calls);
-        CHECK(r.call.get_int("index", -1) == 0);
+        for (const auto& call : calls->as_array()) {
+          CHECK(call.get_int("index", -1) == static_cast<int>(r.calls.size()));
+          r.calls.push_back(call);
+        }
       }
       r.finish = choice.get_str("finish_reason");
-      if (!r.finish.empty()) r.usage = field(pkt, "usage");
+      if (!r.finish.empty() && pkt.get("usage")) r.usage = field(pkt, "usage");
     }
     CHECK(done && role);
   } else {
@@ -261,16 +273,18 @@ Reply response(Scripted& model, const V& req, bool stream) {
     CHECK(msg.get_str("role") == "assistant");
     r.content = msg.get_str("content");
     r.reasoning = msg.get_str("reasoning_content");
-    if (const auto* calls = msg.get("tool_calls")) r.call = only(*calls);
+    if (const auto* calls = msg.get("tool_calls")) r.calls = calls->as_array();
     r.finish = choice.get_str("finish_reason");
     r.usage = field(pkt, "usage");
   }
+  if (!r.calls.empty()) r.call = r.calls.front();
   int total = 0;
   for (const auto& c : model.calls) total += static_cast<int>(c.output.size());
   CHECK(r.usage.get_int("completion_tokens") == total);
   CHECK(r.usage.get_int("prompt_tokens") == static_cast<int64_t>(model.calls.front().prompt.size()));
   CHECK(r.usage.get_int("total_tokens") == r.usage.get_int("prompt_tokens") + total);
   CHECK(r.usage.get_int("muse_cached") == 11);
+  CHECK(field(r.usage, "prompt_tokens_details").get_int("cached_tokens") == 11);
   CHECK(r.usage.get_double("muse_prefill_ms") == 4.0);
   CHECK(r.usage.get_double("muse_decode_ms") == 2.0 * model.calls.size());
   CHECK(total <= req.get_int("max_tokens", 32768));
@@ -394,8 +408,8 @@ void budgets() {
   struct Row { const char* level; int cap[3]; };
   constexpr int limits[] = {2048,4096,16384};
   const Row rows[] = {
-    {"low",{1024,1024,1024}}, {"medium",{1536,2048,2048}}, {"high",{1536,3584,8192}},
-    {"",{1536,3584,8192}}, {"xhigh",{1536,3584,12288}}, {"max",{1536,3584,12288}}
+    {"low",{1024,1024,1024}}, {"medium",{1536,2048,2048}}, {"high",{1536,3072,8192}},
+    {"",{1536,3072,8192}}, {"xhigh",{1536,3072,12288}}, {"max",{1536,3072,12288}}
   };
   for (const auto& row : rows) {
     for (int i = 0; i < 3; ++i) {
@@ -425,9 +439,9 @@ void budgets() {
   for (bool stream : {false,true}) {
     Scripted cumulative({thought("one"), long_thought(4000), answer("4")});
     auto r = response(cumulative, request("high"), stream);
-    CHECK(cumulative.calls[1].cut && cumulative.calls[2].limit == 512);
+    CHECK(cumulative.calls[1].cut && cumulative.calls[2].limit == 1024);
     CHECK(r.content == "4" && r.reasoning.starts_with("one\n"));
-    CHECK(r.usage.get_int("completion_tokens") == 3584 + static_cast<int>(answer("4").size()));
+    CHECK(r.usage.get_int("completion_tokens") == 3072 + static_cast<int>(answer("4").size()));
     check_handoff(cumulative, 0);
     check_handoff(cumulative, 1, true);
 
@@ -446,8 +460,8 @@ void budgets() {
     Scripted retry({long_thought(4000), answer(""), tok.encode("4<|eot|>")});
     auto recovered = response(retry, request(), stream);
     CHECK(recovered.content == "4" && recovered.usage.get_int("muse_retries") == 1);
-    CHECK(retry.calls[2].direct && retry.calls[2].limit == 512 - static_cast<int>(answer("").size()));
-    CHECK(recovered.usage.get_int("completion_tokens") == 3584 + 4 + 2);
+    CHECK(retry.calls[2].direct && retry.calls[2].limit == 1024 - static_cast<int>(answer("").size()));
+    CHECK(recovered.usage.get_int("completion_tokens") == 3072 + 4 + 2);
     Scripted silent({thought("hidden"), answer(""), IDs{STOP_EOT}});
     silent.run(request(), stream, stream ? 200 : 500);
     CHECK(silent.wire.find("\"error\"") != silent.wire.npos);
@@ -606,7 +620,7 @@ void namespaced_tools() {
   req.set("max_tokens",4096);
   Scripted pi({long_thought(4000,true), message("ns.func",tok.encode(invoke("ns.func","3")),STOP_EOT,true)});
   auto r = response(pi,req,true);
-  CHECK(r.finish == "tool_calls" && pi.calls[0].cut && pi.calls[1].limit == 512);
+  CHECK(r.finish == "tool_calls" && pi.calls[0].cut && pi.calls[1].limit == 1024);
   CHECK(std::find(pi.calls[1].choices.begin(), pi.calls[1].choices.end(), 19669) == pi.calls[1].choices.end());
   CHECK(std::find(pi.calls[1].choices.begin(), pi.calls[1].choices.end(), 76976) == pi.calls[1].choices.end());
   check_handoff(pi,0,true,true);
@@ -631,6 +645,350 @@ void namespaced_tools() {
   CHECK(duplicate.calls.back().limit == 4096 - 2 * static_cast<int>(good.size()));
   std::puts("PASS qualified routes, typed ATEM arguments, tool_choice, Pi handoff and rejection");
 }
+
+// These cases can also run against the pre-change server and tokenizer. Keep
+// them independent so a failing case does not hide other regressions.
+void hardening(const std::filesystem::path& build) {
+  int passed = 0, failed = 0;
+  auto test = [&](const char* name, auto run) {
+    try { run(); ++passed; }
+    catch (const std::exception& e) {
+      std::fprintf(stderr, "FAIL %s: %s\n", name, e.what());
+      ++failed;
+    }
+  };
+  auto expect_invalid = [&](V req) {
+    Scripted m({});
+    m.run(req, true, 400);
+    CHECK(m.wire.find("text/event-stream") == m.wire.npos);
+  };
+  auto defs = json::parse(R"([{"type":"function","function":{"name":"dev.fs-read_v2","parameters":{
+    "type":"object","properties":{"n":{"type":"object"}},"required":["n"],"additionalProperties":false}}},
+    {"name":"send","parameters":{"properties":{"n":{"type":"string"}}}}])");
+  auto tool_req = request("off");
+  tool_req.set("tools", defs);
+  tool_req.set("tool_choice", "required");
+  const std::string nested = R"({"a":[{"s":"c:\\work\n\"x\" \ud83d\ude00 \u00f1"}],"text":"用户"})";
+  auto call1 = message("dev.fs-read_v2",byte_ids(invoke("dev.fs-read_v2",nested)),STOP_EOM,true);
+  const std::string raw = "  ¿sí?\\\"\n日本語😀  ";
+  auto call2 = message("send",byte_ids(invoke("send",raw)),STOP_EOT,true);
+  for (bool stream : {false,true}) {
+    test("stop across UTF-8 tokens", [&] {
+      auto req = request("off");
+      req.set("stop", "中😀END");
+      Scripted m({byte_ids("¡sí!中😀ENDleak")});
+      auto r = response(m,req,stream);
+      CHECK(r.content == "¡sí!" && r.finish == "stop" && m.calls[0].cut);
+      CHECK(m.calls[0].output == byte_ids("¡sí!中😀END"));
+    });
+    test("overlap and rewind", [&] {
+      auto req = request();
+      req.set("stop", json::parse(R"(["aabaa","aaaaab","🙂"])"));
+      Scripted m({thought("aabaa"),Step(message("user",byte_ids("caaaaaabrest"),STOP_EOT),false,true)});
+      const auto r = response(m,req,stream);
+      CHECK(r.content == "ca" && r.reasoning == "aabaa" && r.finish == "stop");
+    });
+    test("stop inside BPE token", [&] {
+      auto req = request("off");
+      req.set("stop", "ell");
+      CHECK(tok.encode("hello").size() == 1);
+      Scripted m({tok.encode("hello more")});
+      auto r = response(m,req,stream);
+      CHECK(r.content == "h" && r.finish == "stop" && m.calls[0].output.size() == 1);
+    });
+    test("unmatched stop suffix", [&] {
+      auto req = request();
+      req.set("stop", "END");
+      Scripted m({answer("final EN")});
+      CHECK(response(m,req,stream).content == "final EN");
+    });
+    for (const std::string bytes : {"ok\x80go", "ok\xf0\x9f\x98"}) test("bad bytes in a completed answer", [&] {
+      auto ids=byte_ids(bytes);
+      ids.push_back(STOP_EOT);
+      Scripted m({ids});
+      m.run(request("off"),stream,stream ? 200 : 500);
+      CHECK(m.wire.find("\"error\"") != m.wire.npos && m.wire.find("okgo") == m.wire.npos);
+      CHECK(m.wire.find("\"finish_reason\":\"stop\"") == m.wire.npos);
+    });
+    test("parallel native calls", [&] {
+      auto req = tool_req;
+      req.set("stop", "work");
+      req.set("parallel_tool_calls", true);
+      Scripted m({call1,call2});
+      const auto r = response(m,req,stream);
+      CHECK(r.calls.size() == 2 && r.finish == "tool_calls" && r.content.empty());
+      CHECK(r.call.get_str("id") != r.calls.back().get_str("id"));
+      check_handoff(m,0,false,true);
+      for (int i : {0,1}) {
+        const auto& fn = field(r.calls[i], "function");
+        CHECK(fn.get_str("name") == (i ? "send" : "dev.fs-read_v2"));
+        CHECK(json::parse(fn.get_str("arguments")) == V::object({{"n",i ? V(raw) : json::parse(nested)}}));
+      }
+    });
+    test("single tool choice", [&] {
+      auto req = tool_req;
+      req.set("parallel_tool_calls", false);
+      req.set("tool_choice", json::parse(R"({"type":"function","function":{"name":"dev.fs-read_v2"}})"));
+      Scripted m({call1});
+      CHECK(response(m,req,stream).calls.size() == 1);
+      CHECK(tok.decode(m.calls[0].prompt).find("make parallel tool calls") == std::string::npos);
+    });
+    test("short forced handoff reserves an ATEM envelope", [&] {
+      auto req = request("high",128);
+      req.set("tools",tools());
+      req.set("tool_choice","required");
+      auto call = message("ns.func",tok.encode(invoke("ns.func","17")),STOP_EOT,true);
+      Scripted m({long_thought(256,true),call});
+      const auto r = response(m,req,stream);
+      CHECK(m.calls[0].cut && m.calls[1].limit >= int(call.size()));
+      CHECK(r.finish == "tool_calls" && r.calls.size() == 1 && !r.reasoning.empty());
+      check_handoff(m,0,true,true);
+    });
+    test("truncated tool batch", [&] {
+      auto req = tool_req;
+      req.set("max_tokens", static_cast<int>(call1.size()+call2.size()-1));
+      Scripted m({call1,call2});
+      const auto r = response(m,req,stream);
+      CHECK(r.finish == "length" && r.calls.empty() && !r.content.empty());
+    });
+    test("valid-looking call without terminator", [&] {
+      auto req = tool_req;
+      req.set("max_tokens", static_cast<int>(call2.size()-1));
+      Scripted m({call2});
+      const auto r = response(m,req,stream);
+      CHECK(r.finish == "length" && r.calls.empty());
+    });
+    test("invalid UTF-8 tool argument is never executed", [&] {
+      Scripted m({message("send",byte_ids(invoke("send","a\x80z")),STOP_EOT,true),call2});
+      const auto r = response(m,tool_req,stream);
+      CHECK(r.usage.get_int("muse_retries") == 1 && r.calls.size() == 1);
+      CHECK(json::parse(field(r.call,"function").get_str("arguments")).get_str("n") == raw);
+    });
+    test("empty handoff with tools", [&] {
+      auto req = request();
+      req.set("tools",defs);
+      Scripted m({message("self",byte_ids("ñ"),STOP_EOM,true),message("user",{},STOP_EOT,true),
+                  tok.encode("resuelto<|eot|>")});
+      auto r = response(m,req,stream);
+      CHECK(r.content == "resuelto" && r.reasoning == "ñ" && r.finish == "stop");
+    });
+    test("completion alias", [&] {
+      auto req = json::parse(R"({"messages":[{"role":"user","content":""}],"max_completion_tokens":3,
+                               "reasoning_effort":"off","unknown":42,"temperature":0})");
+      Scripted m({byte_ids("aBCdiscard")});
+      const auto r = response(m,req,stream);
+      CHECK(r.content == "aBC" && r.finish == "length" && m.calls[0].limit == 3);
+    });
+    test("structured reply", [&] {
+      auto req = request("off");
+      req.set("response_format", json::parse(R"({"type":"json_object"})"));
+      Scripted m({tok.encode(nested+"<|eot|>")});
+      CHECK(json::parse(response(m,req,stream).content) == json::parse(nested));
+    });
+    test("malformed structured reply", [&] {
+      auto req = request("off");
+      req.set("response_format", json::parse(R"({"type":"json_object"})"));
+      Scripted m({tok.encode("no_json<|eot|>")});
+      m.run(req,stream,stream ? 200 : 500);
+      CHECK(m.wire.find("\"error\"") != m.wire.npos && m.wire.find("no_json") == m.wire.npos);
+    });
+    test("missing required JSON property", [&] {
+      auto req=request("off");
+      req.set("response_format",json::parse(R"({"type":"json_schema","json_schema":{"schema":{"type":"object","required":["x"]}}})"));
+      Scripted m({tok.encode("{}<|eot|>")});
+      m.run(req,stream,stream ? 200 : 500);
+      CHECK(m.wire.find("\"error\"") != m.wire.npos);
+    });
+    test("a second header cannot leak into content", [&] {
+      Scripted m({tok.encode("ok<|start|>assistant to=self<|message|>secret<|eom|>")});
+      m.run(request("off"),stream,stream ? 200 : 500);
+      CHECK(m.wire.find("\"error\"") != m.wire.npos && m.wire.find("secret") == m.wire.npos);
+      CHECK(m.calls[0].cut);
+    });
+  }
+  test("tool result uses prior call only", [&] {
+    auto req = json::parse(R"({"messages":[{"role":"developer","content":[{"type":"text","text":"rules"}]},
+      {"role":"system","content":"A"},{"role":"system","content":"B"},
+      {"role":"user","content":""},{"role":"user","content":[{"type":"text","text":"uno"},{"type":"text","text":"dos"}]},
+      {"role":"assistant","content":null,"reasoning_content":"考","tool_calls":[
+        {"id":"1","function":{"name":"read","arguments":"{\"s\":\"ñ\"}"}},
+        {"id":"2","function":{"name":"other","arguments":{}}}]},
+      {"role":"tool","tool_call_id":"2","name":"other","content":"x"},
+      {"role":"tool","tool_call_id":"1","content":[{"type":"text","text":"done"}]},
+      {"role":"assistant","content":"next","tool_calls":[{"id":"1","function":{"name":"later","arguments":{}}}]}]})");
+    const auto p = render_plain(req);
+    CHECK(p.find("rules") != p.npos && p.find("A<|eot|><|start|>system<|message|>B") != p.npos);
+    CHECK(p.find("user<|message|><|eot|><|start|>user<|message|>unodos") != p.npos);
+    CHECK(p.find("self<|message|>考<|eom|><|start|>assistant to=read") != p.npos);
+    CHECK(p.find("name=\"s\">ñ</atem:parameter>") != p.npos);
+    CHECK(p.find("tool read<|message|><tool_output name=\"read\">\ndone") != p.npos);
+    CHECK(p.find("commentary<|message|>next<|eom|>") != p.npos);
+    req.get("messages")->as_array().pop_back();
+    const auto before = render_plain(req);
+    CHECK(p.starts_with(before));
+  });
+  test("date and dense prompt escaping", [&] {
+    auto req = request();
+    req.set("current_date", "A<|eot|>\nB");
+    req.set("cutoff_date", "<|start|>");
+    auto p = render_plain(req);
+    CHECK(p.find("A< |eot|> B") != p.npos && p.find("cutoff: < |start|>") != p.npos);
+    std::string dense;
+    for (int i = 0; i < 8192; ++i) dense += "<|";
+    CHECK(esc(dense).size() == 8192*3);
+  });
+  test("usage trailer", [&] {
+    auto req = request();
+    req.set("stream_options", V::object({{"include_usage",true}}));
+    Scripted m({answer("done")});
+    CHECK(response(m,req,true).content == "done");
+    CHECK(m.wire.find("\"choices\":[]") < m.wire.find("data: [DONE]"));
+    CHECK(m.wire.find("\"choices\":[]") != m.wire.npos);
+  });
+  test("usage opt-out", [&] {
+    auto req = request();
+    req.set("stream_options", V::object({{"include_usage",false}}));
+    Scripted m({answer("done")});
+    m.run(req,true);
+    CHECK(m.wire.find("\"usage\"") == m.wire.npos && m.wire.ends_with("data: [DONE]\n\n"));
+  });
+  for (const char* invalid : {R"({"stop":""})",R"({"stop":["a",1]})",R"({"top_k":1.5})",
+        R"({"top_k":4294967296})",R"({"top_k":1e100})",R"({"max_tokens":0})",R"({"max_tokens":-1})",
+        R"({"max_tokens":1.5})",R"({"max_tokens":1e100})",R"({"max_tokens":5,"max_completion_tokens":6})",
+        R"({"max_completion_tokens":0})",R"({"seed":-1})",R"({"tool_choice":"required"})",
+        R"({"stream_options":{"include_usage":"true"}})",R"({"parallel_tool_calls":1})",
+        R"({"response_format":{"type":"json_schema","json_schema":{"schema":null}}})",
+        R"({"messages":[]})",R"({"messages":[{"role":"alien","content":"lost"}]})",
+        R"({"messages":[{"role":"user","content":[{"type":"text"}]}]})",R"({"tools":{}})",
+        R"({"tools":[{"name":"self"}]})",R"({"tools":[{"name":"f"},{"name":"f"}]})"}) {
+    test(invalid, [&] {
+      auto req = json::parse(invalid);
+      if (!req.get("messages")) req.set("messages",field(request(),"messages"));
+      expect_invalid(req);
+    });
+  }
+  test("huge stop list", [&] {
+    auto req = request();
+    req.set("stop", V::Array(10000,"x"));
+    expect_invalid(req);
+  });
+  for (auto s : {std::string("\xed\xa0\x80"),std::string("\xf4\x90\x80\x80"),std::string("\xc0\x80"),
+                 std::string("\xff"),std::string("\xe2\x82")}) {
+    test("raw invalid JSON UTF-8", [&] { V v; CHECK(!json::try_parse("\""+s+"\"",v)); });
+  }
+  test("depth boundary", [&] {
+    V v;
+    CHECK(json::try_parse(std::string(128,'[')+"0"+std::string(128,']'),v));
+    CHECK(!json::try_parse(std::string(129,'[')+"0"+std::string(129,']'),v));
+  });
+  test("wide JSON keys", [&] {
+    std::string obj = "{";
+    for (int i=0; i<2048; ++i) obj += "\""+std::to_string(i)+"\":"+std::to_string(i)+",";
+    auto v = json::parse(obj+R"("0":99})");
+    CHECK(v.size() == 2048 && v.get_int("0") == 99 && v.as_object().front().first == "0");
+  });
+  test("integer overflow", [&] {
+    bool caught = false;
+    try { (void)json::parse("1e100").as_int(); } catch (const std::out_of_range&) { caught = true; }
+    CHECK(caught);
+  });
+  test("nested integer tool arguments are not rounded", [&] {
+    bool caught = false;
+    try { parse_tool_call("dev.fs-read_v2",invoke("dev.fs-read_v2",R"({"id":9223372036854775809})"),defs); }
+    catch (const std::runtime_error&) { caught=true; }
+    CHECK(caught);
+  });
+  test("tool field type", [&] {
+    bool caught = false;
+    try { parse_tool_call("dev.fs-read_v2",invoke("dev.fs-read_v2","[]"),defs); }
+    catch (const std::runtime_error&) { caught = true; }
+    CHECK(caught);
+  });
+  test("required field", [&] {
+    bool caught = false;
+    try { parse_tool_call("dev.fs-read_v2",R"(<atem:function_calls><atem:invoke name="dev.fs-read_v2"></atem:invoke></atem:function_calls>)",defs); }
+    catch (const std::runtime_error&) { caught = true; }
+    CHECK(caught);
+  });
+  test("tool entity invalid scalar", [&] {
+    bool caught = false;
+    try { parse_tool_call("send",R"(<atem:function_calls><atem:invoke name="send"><atem:parameter name="&#xd800;">x</atem:parameter></atem:invoke></atem:function_calls>)",defs); }
+    catch (const std::runtime_error&) { caught = true; }
+    CHECK(caught);
+  });
+  test("only allowed token wins over escape", [&] {
+    IDs allowed{1};
+    const float scores[]{10,0,5};
+    CHECK(Sampler{}.pick(scores,3,{},&allowed,1) == 1);
+  });
+  test("routing tokens and byte fallbacks", [&] {
+    CHECK(tok.encode("<|begin_of_text|><|end_of_text|><|eom|><|eot|><|start|><|message|>") ==
+          IDs({200000,200001,200007,200008,200022,200023}));
+    for (int i=0; i<256; ++i) {
+      const std::string s(1,char(i));
+      CHECK(tok.decode(tok.encode(s)) == s);
+    }
+  });
+  // A complete miniature byte vocabulary isolates each malformed fixture.
+  auto vocab=V::object();
+  for (int i=0; i<256; ++i) vocab.set(tok.id_to_piece(tok.encode(std::string(1,char(i))).at(0)), i);
+  const auto base=V::object({{"model",V::object({{"vocab",vocab}})}});
+  auto load = [&](std::string text) {
+    const auto path=build/("qa-tokenizer-"+std::to_string(GetCurrentProcessId())+".json");
+    { std::ofstream file(path,std::ios::binary); CHECK(file << text); }
+    Tokenizer small;
+    const auto loaded = small.load(path.string());
+    std::filesystem::remove(path);
+    return loaded;
+  };
+  test("complete mini vocabulary", [&] { CHECK(load(json::dumps(base))); });
+  test("missing byte fallback", [&] {
+    auto missing=base;
+    missing.get("model")->get("vocab")->as_object().pop_back();
+    CHECK(!load(json::dumps(missing)));
+  });
+  test("trailing tokenizer data", [&] { CHECK(!load(json::dumps(base)+"junk")); });
+  for (const auto* entry : {R"({"id":4294967296,"content":"x"})", R"({"id":202048,"content":"x"})",
+       R"({"id":18446744073709551616,"content":"x"})", R"({"id":257,"content":"\ud800"})",
+       R"({"id":257,"content":"\udc00"})", R"({"id":257,"content":"\ud800\u1234"})"}) {
+    test(entry,[&] {
+      CHECK(!load(std::string("{\"added_tokens\":[")+entry+"],"+json::dumps(base).substr(1)));
+    });
+  }
+  test("valid tokenizer surrogate pair", [&] {
+    CHECK(load(std::string(R"({"added_tokens":[{"id":257,"content":"\ud83d\ude00"}],)")+json::dumps(base).substr(1)));
+  });
+  test("explicit additionalProperties false", [&] {
+    auto extra=invoke("dev.fs-read_v2","{}");
+    extra.insert(extra.find("</atem:invoke>"),R"(<atem:parameter name="extra">x</atem:parameter>)");
+    bool caught=false;
+    try { (void)parse_tool_call("dev.fs-read_v2",extra,defs); }
+    catch (const std::runtime_error&) { caught=true; }
+    CHECK(caught);
+  });
+  test("tool_choice none omits tool instructions", [&] {
+    auto req=tool_req;
+    req.set("tool_choice","none");
+    const auto prompt=render_tools(req);
+    CHECK(prompt.find("dev.fs-read_v2")==prompt.npos && prompt.find("// Function schemas")==prompt.npos);
+  });
+  test("malformed historical calls are not dropped", [&] {
+    expect_invalid(json::parse(R"({"messages":[{"role":"assistant","content":null,"tool_calls":{}}]})"));
+  });
+  test("stop byte limit", [&] {
+    auto req=request("off");
+    req.set("stop",std::string(65537,'a'));
+    expect_invalid(req);
+  });
+  test("four stops at the supported boundary", [&] {
+    auto req=request("off");
+    req.set("stop",V::Array{std::string(65536,'a'),"foo","bar","end"});
+    Scripted m({byte_ids("doneendhidden")});
+    CHECK(response(m,req,true).content=="done" && m.calls[0].cut);
+  });
+  std::printf("Hardening cases: %d passed, %d failed\n", passed,failed);
+  CHECK(!failed);
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -647,6 +1005,18 @@ int main(int argc, char** argv) {
     formats();
     namespaced_tools();
     std::printf("PASS all 7 groups, %d in-memory HTTP requests, CPU only\n", requests);
+    // Reproduce the long-answer cutoff, including a non-power-of-two budget
+    // and the upper clamp before the xhigh ceiling binds.
+    for (const auto& [limit, reserve] : {std::pair{6147,1536}, {8192,2048}, {10240,2048}}) {
+      Scripted m({long_thought(limit), message("user", IDs(1500, 954), STOP_EOT)});
+      const auto r = response(m, request("xhigh",limit), false);
+      CHECK(m.calls[0].cut && static_cast<int>(m.calls[0].output.size()) == limit - reserve);
+      CHECK(m.calls[1].limit == reserve && r.finish == "stop");
+    }
+    std::puts("PASS 3 additional long-answer reserve regressions");
+    hardening(std::filesystem::path(argv[0]).parent_path());
+    std::printf("PASS %d in-memory requests in total\n", requests);
+    test_server_hardening(tok);
     return 0;
   } catch (const std::exception& e) {
     std::fprintf(stderr,"FAIL: %s\n",e.what());

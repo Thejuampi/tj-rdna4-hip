@@ -1,6 +1,7 @@
 #pragma once
 
 #include "json.h"
+#include "sample_topk.h"
 
 #include <cstdint>
 #include <random>
@@ -27,8 +28,13 @@ struct SamplerParams {
   uint64_t seed = 0;
   bool has_seed = false;
 
-  bool active() const {
-    return temp != 0.0 || frequency != 0.0 || presence != 0.0 || penalty != 1.0;
+  bool has_penalties() const {
+    return frequency != 0.0 || presence != 0.0 || penalty != 1.0;
+  }
+  bool active() const { return temp != 0.0 || has_penalties(); }
+  bool can_use_top128(const std::vector<int>* allowed_ids) const {
+    // Only nullptr is unconstrained. A non-null empty list must fail in pick().
+    return temp > 0.0 && top_k > 0 && top_k <= topk::width && !has_penalties() && !allowed_ids;
   }
 
   static SamplerParams from_json(const json::Value& req) { return from_json(req, SamplerParams{}); }
@@ -41,6 +47,7 @@ public:
 
   const SamplerParams& params() const { return params_; }
   bool active() const { return params_.active(); }
+  const std::mt19937_64& rng_state() const { return rng_; }
 
   int pick(const float* scores,
            int vocab,
@@ -48,7 +55,22 @@ public:
            const std::vector<int>* allowed_ids = nullptr,
            int avoid = -1);
 
+  // FullRow supplies writable raw logits only when this reached row needs
+  // them. A new mask, or an ambiguous FP32 cutoff, can force a late read.
+  template<class FullRow>
+  int sample_row(const topk::Batch* compact, int row, const std::vector<int>& history,
+                 const std::vector<int>* allowed_ids, FullRow&& full_row) {
+    if (compact && params_.can_use_top128(allowed_ids)) {
+      const int tok = try_top128(*compact, row);
+      if (tok >= 0) return tok;
+    }
+    float* scores = full_row(row);
+    softcap_logits(scores, VOCAB);
+    return pick(scores, VOCAB, history, allowed_ids);
+  }
+
 private:
+  int try_top128(const topk::Batch& batch, int row);
   SamplerParams params_;
   std::mt19937_64 rng_;
   std::vector<double> work_;

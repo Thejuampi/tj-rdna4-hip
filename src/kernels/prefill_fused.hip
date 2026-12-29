@@ -77,7 +77,7 @@ r3_add_norm_pack256(float4* __restrict__ x, const float4* __restrict__ src,
       rr += r3::squares(r);
     }
   }
-  // All waves must have read sh[0] before the second reduction reuses it.
+  // All waves must have read the partials before the second reduction reuses it.
   ggml_hip::pre64_lds_barrier();
   r3::norm_pack(v, rr, pre, packed, plain);
 }
@@ -162,15 +162,9 @@ __device__ __forceinline__ void write_slide(
   int p = *pos0p + t;
   int col = (head - HEADS) * HD + d;
 
-  __shared__ float sh[HD];
-  sh[d] = val * val;
-  ggml_hip::pre64_lds_barrier();
-  for (int stride = 64; stride > 0; stride >>= 1) {
-    if (d < stride) sh[d] += sh[d + stride];
-    ggml_hip::pre64_lds_barrier();
-  }
+  float ss = qk_squares_128(val);
   float scale = head < HEADS ? q_scale : 1.f;
-  float normed = val * (scale / sqrtf(sh[0] * (1.f / 128.f) + 1e-5f));
+  float normed = val * (scale / sqrtf(ss * (1.f / HD) + 1e-5f));
   // GGUF sliding RoPE pairs adjacent lanes within each 16-lane row.
   float ang = (float)p * invf[d >> 1];
   float c = cosf(ang), s = sinf(ang);
@@ -212,15 +206,9 @@ r3_qk_write256(float* __restrict__ q, const float* __restrict__ partials,
     }
   }
 
-  __shared__ float sh[HD];
-  sh[d] = val * val;
-  ggml_hip::pre64_lds_barrier();
-  for (int stride = 64; stride > 0; stride >>= 1) {
-    if (d < stride) sh[d] += sh[d + stride];
-    ggml_hip::pre64_lds_barrier();
-  }
+  float ss = qk_squares_128(val);
   float scale = head < HEADS ? q_scale : 1.f;
-  float normed = val * (scale / sqrtf(sh[0] * (1.f / 128.f) + 1e-5f));
+  float normed = val * (scale / sqrtf(ss * (1.f / HD) + 1e-5f));
   if (wphys > 0) {
     // GGUF sliding RoPE pairs adjacent lanes within each 16-lane row.
     float ang = (float)p * invf[d >> 1];

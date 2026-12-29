@@ -38,11 +38,13 @@ __device__ __forceinline__ V decode(uint32_t lo, uint32_t hi, Scale s) {
   return v;
 }
 
+// Each packed weight stripe streams past once. Keep the shared activation
+// and the frequently revisited KV ring on the normal cache policy.
 struct Fragments {
   vu4 hdr, codes[4];
-  __device__ __forceinline__ Fragments(const Group& g, int lane) : hdr(g.header[lane & 15]) {
+  __device__ __forceinline__ Fragments(const Group& g, int lane) : hdr(__builtin_nontemporal_load(&g.header[lane & 15])) {
     #pragma unroll
-    for (int j = 0; j < 4; ++j) codes[j] = g.codes[j][lane];
+    for (int j = 0; j < 4; ++j) codes[j] = __builtin_nontemporal_load(&g.codes[j][lane]);
   }
 };
 
@@ -82,7 +84,7 @@ extern "C" __global__ void draft_gemv_q4_k(const float* __restrict__ x,
   float acc = 0;
   for (int sb = sk * nsb / splits; sb < (sk+1) * nsb / splits; ++sb) {
     const auto& g = w[rb*nsb+sb];
-    vu4 hdr = g.header[lane & 15];
+    vu4 hdr = __builtin_nontemporal_load(&g.header[lane & 15]);
     auto dot = [&](int u, float8 a) {
       const float* b = x + sb*256 + u*16 + (lane >> 4)*8;
       #pragma unroll
@@ -90,7 +92,7 @@ extern "C" __global__ void draft_gemv_q4_k(const float* __restrict__ x,
     };
     #pragma unroll 1
     for (int j = 0; j < 4; ++j)
-      draft_fast::visit64<float8>(hdr, g.codes[j][lane], j, dot);
+      draft_fast::visit64<float8>(hdr, __builtin_nontemporal_load(&g.codes[j][lane]), j, dot);
   }
   acc += __shfl_xor(acc, 16, 32);
   if (lane < 16) y[sk*rows + rb*16 + lane] = acc;
@@ -99,33 +101,116 @@ extern "C" __global__ void draft_gemv_q4_k(const float* __restrict__ x,
 extern "C" __global__ void __launch_bounds__(256, 4)
 draft_gemm_v16_q4_k(const _Float16* __restrict__ x, const draft_fast::Group* __restrict__ w,
                     float* __restrict__ y, int T, int rows, int K, int splits) {
-  __shared__ half8 tile[16][33];
+  __shared__ half8 tile[2][16][33];
   int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   int c = lane & 15, h = lane >> 4, rb = blockIdx.x * 8 + warp;
   int nsb = K / 256, sk = blockIdx.z, end = (sk+1)*nsb / splits;
   float8 acc = {};
+  // Publish this K256 tile and retire the previous bank's readers with
+  // one local barrier. No workgroup reads the other waves' global writes.
   for (int sb = sk*nsb / splits; sb < end; ++sb) {
+    auto& bank = tile[sb & 1];
     // Unused columns of a short injection may repeat the last valid token.
     const half8* p = reinterpret_cast<const half8*>(x + sb*256) + lane;
     half8 x0 = p[min(warp, T-1)*(K/8)], x1 = p[min(warp+8, T-1)*(K/8)];
     draft_fast::Fragments f(w[rb*nsb+sb], lane);
-    tile[warp][lane] = x0;
-    tile[warp+8][lane] = x1;
-    __syncthreads();
+    bank[warp][lane] = x0;
+    bank[warp+8][lane] = x1;
+    lc::lds_barrier();
     #pragma unroll
     for (int j = 0; j < 4; ++j) {
       draft_fast::visit64<half8>(f.hdr, f.codes[j], j, [&](int u, half8 a) {
-        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(tile[c][2*u+h], a, acc);
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(bank[c][2*u+h], a, acc);
       });
       __builtin_amdgcn_sched_barrier(0);
     }
-    if (sb+1 < end) __syncthreads();
   }
   #pragma unroll
   for (int i = 0; i < 8; ++i) {
     int t = h*8 + i;
     if (t < T) y[(sk*T + t)*rows + rb*16 + c] = acc[i];
   }
+}
+
+namespace draft_fast {
+// Proposal only. Each block owns 128 output channels, all 16 tokens and
+// one *original* split. XOR the low three half8 index bits instead of
+// padding the LDS row. Two banks now fit in 16 KiB.
+using Tile = half8[16][32];
+__device__ __forceinline__ int col(int t, int k8) { return k8 ^ (t & 7); }
+
+__device__ __forceinline__ void stage(Tile& bank, const half8* x, int stride, int lane, int wave) {
+  half8 a = x[wave*stride + lane], b = x[(wave+8)*stride + lane];
+  bank[wave][col(wave, lane)] = a;
+  bank[wave+8][col(wave+8, lane)] = b;
+}
+
+__device__ __forceinline__ void full16(const half8* __restrict__ x, const Group* __restrict__ w,
+                                       float* __restrict__ y, int rb0, int rows, int nsb,
+                                       int begin, int end) {
+  __shared__ Tile tile[2];
+  const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int c = lane & 15, h = lane >> 4, rb = rb0 + wave;
+  float8 acc = {};
+  #pragma unroll 1
+  for (int sb = begin; sb < end; ++sb) {
+    auto& bank = tile[sb & 1];
+    Fragments f(w[rb*nsb+sb], lane);
+    stage(bank, x + sb*32, nsb*32, lane, wave);
+    lc::lds_barrier(); // publishes this bank, retires the other one
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      visit64<half8>(f.hdr, f.codes[j], j, [&](int u, half8 a) {
+        int k8 = 8*j + col(c, 2*(u&3)+h);
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(bank[c][k8], a, acc);
+        if (u & 1) __builtin_amdgcn_sched_barrier(0);
+      });
+    }
+  }
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) y[(h*8+i)*rows + rb*16 + c] = acc[i];
+}
+
+constexpr int nq = 16*Q_DIM, nk = 16*1024, nf = 16*19968;
+struct Span {
+  int matrix, plane, rb0, rows, begin, end;
+};
+
+// 32 x 8 Q blocks, then 8 x 26 each for K and V. K/V split into
+// single K256s; Q's 26 K256s divide unevenly and must stay that way.
+__device__ __forceinline__ Span qkv_span(int block) {
+  if (block < 256) {
+    int sk = block / 32;
+    return {0, sk*nq, (block%32)*8, Q_DIM, sk*26/8, (sk+1)*26/8};
+  }
+  int s = (block-256)/8, sk = s >= 26 ? s-26 : s;
+  return {1 + (s >= 26), 8*nq + s*nk, (block%8)*8, 1024, sk, sk+1};
+}
+} // namespace draft_fast
+
+extern "C" __global__ void __launch_bounds__(256, 4)
+draft_qkv16(const half8* __restrict__ x, const draft_fast::Group* __restrict__ q,
+            const draft_fast::Group* __restrict__ k, const draft_fast::Group* __restrict__ v,
+            float* __restrict__ parts) {
+  auto p = draft_fast::qkv_span(blockIdx.x);
+  draft_fast::full16(x, p.matrix == 0 ? q : p.matrix == 1 ? k : v,
+                     parts+p.plane, p.rb0, p.rows, 26, p.begin, p.end);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4)
+draft_gate_up16(const half8* __restrict__ x, const draft_fast::Group* __restrict__ gate,
+                const draft_fast::Group* __restrict__ up, float* __restrict__ parts) {
+  int s = blockIdx.z;
+  draft_fast::full16(x, s < 2 ? gate : up, parts+s*draft_fast::nf, blockIdx.x*8,
+                     19968, 26, (s&1)*13, (s&1)*13+13);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4)
+draft_out16(const half8* __restrict__ x, const draft_fast::Group* __restrict__ w,
+            float* __restrict__ parts, unsigned nsb) {
+  unsigned s = blockIdx.z; // O: 16 K256s, down: 78 K256s
+  draft_fast::full16(x, w, parts+s*16*H_DIM, blockIdx.x*8, H_DIM, nsb,
+                     s*nsb/8, (s+1)*nsb/8);
 }
 
 // Injection above T16: reuse each decoded K64 stripe across 256 tokens.
@@ -156,7 +241,7 @@ draft_gemm_pre64_q4_k(const _Float16* __restrict__ x, const draft_fast::Group* _
         uint32_t lo = q[2*i] >> (side*4), hi = q[2*i+1] >> (side*4);
         A[r][(side*4 + i*2 + h) ^ (r & 7)] = draft_fast::decode<false,half8>(lo, hi, s);
       }
-      __syncthreads();
+      lc::lds_barrier();
       #pragma unroll 1
       for (int u = 0; u < 4; ++u) {
         int b = (2*u+h) ^ (c & 7);
@@ -167,7 +252,7 @@ draft_gemm_pre64_q4_k(const _Float16* __restrict__ x, const draft_fast::Group* _
             acc[i][t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
                 B[bt+t*16][b], A[ar+i*16][b], acc[i][t]);
       }
-      __syncthreads();
+      lc::lds_barrier();
     }
   }
   #pragma unroll
@@ -205,7 +290,8 @@ extern "C" __global__ void draft_rms_bf16(const draft_f32x4* __restrict__ x,
     auto v = x[start+i];
     ss += v.x*v.x + v.y*v.y + v.z*v.z + v.w*v.w;
   }
-  float inv = rsqrtf(block_reduce_sum_shfl(ss) / float(H_DIM) + eps);
+  __shared__ float waves[8];
+  float inv = rsqrtf(raw_norm::sum(ss, waves) / float(H_DIM) + eps);
   for (int i = threadIdx.x; i < H_DIM/4; i += 256) {
     auto v = x[start+i] * inv * w[i];
     asm volatile("" : "+v"(v)); // BF16 residual must start from the rounded RMS output
@@ -242,36 +328,49 @@ extern "C" __global__ void draft_conv_half(const float* __restrict__ x, const fl
   y[i] = (_Float16)v;
 }
 
-extern "C" __global__ void draft_conv_add(const float* __restrict__ x, const float* __restrict__ dyn,
-                                          const float* __restrict__ base, float* __restrict__ residual) {
-  int i = blockIdx.x*256 + threadIdx.x;
-  float v = draft_fast::conv<1>(x, dyn, base, i);
-  asm volatile("" : "+v"(v)); // preserve the FP32 rounding before residual addition
-  residual[i] += v;
+// O and down both use eight ordered FP32 planes. Reuse each reduced
+// channel as the previous tap of the next token within a four-row strip.
+extern "C" __global__ void draft_sum_conv_add(const float* __restrict__ part, const float* __restrict__ dyn,
+                                              const float* __restrict__ base, float* __restrict__ residual) {
+  static_assert(H_DIM % 256 == 0);
+  int col = blockIdx.x * 256 + threadIdx.x, first = blockIdx.y * 4;
+  auto sum8 = [&](int t) {
+    const float* x = part + t * H_DIM + col;
+    float v = x[0];
+    #pragma unroll
+    for (int s = 1; s < 8; ++s) v += x[s * 16 * H_DIM];
+    return v;
+  };
+  base += 2 * H_DIM + col;
+  dyn += 832 + col / 16;
+  float prev = first ? sum8(first - 1) : 0.f;
+  #pragma unroll
+  for (int t = first; t < first + 4; ++t) {
+    int i = t * H_DIM + col;
+    float cur = sum8(t);
+    // The original contraction rounds the previous tap before the FMA.
+    float tap = t ? prev * (base[H_DIM] + dyn[t*1664 + 416]) : 0.f;
+    float v = fmaf(cur, base[0] + dyn[t*1664], tap);
+    residual[i] += r3::keep_f32(v);
+    prev = cur;
+  }
 }
 
-// Fuse ordered split reduction, head normalization and RoPE. The original
-// 128-wide tree ends in a descending XOR reduction within wave zero.
-extern "C" __global__ void draft_sum_rope(const float* __restrict__ part,
-                                          const float* __restrict__ w, const float* __restrict__ invf,
-                                          float* __restrict__ q, _Float16* __restrict__ k,
-                                          const int* __restrict__ pos, int heads, int splits) {
-  __shared__ float sh[128];
-  int tid = threadIdx.x, t = blockIdx.x / heads, i = blockIdx.x*128 + tid;
-  float v = draft_fast::sum(part+i, 16*heads*128, splits);
-  sh[tid] = v*v;
-  __syncthreads();
-  if (tid < 64) sh[tid] += sh[tid+64];
-  __syncthreads();
-  if (tid < 32) {
-    float ss = wave32_sum_xor(sh[tid]+sh[tid+32]);
-    if (!tid) sh[0] = ss;
-  }
-  __syncthreads();
-  float inv = 1.0f / sqrtf(sh[0]*(1.0f/128.0f)+1e-5f);
-  __syncthreads();
+namespace draft_fast {
+// Both injection and proposal retain the original 128-wide tree.
+__device__ __forceinline__ void rope(float v, int i, int t, const float* w, const float* invf,
+                                     float* q, _Float16* k, const int* pos) {
+  __shared__ float sq[128], sh[128];
+  int tid = threadIdx.x;
+  sq[tid] = v*v;
+  lc::lds_barrier();
+  int lane = tid & 31;
+  float ss = (sq[lane] + sq[lane+64]) + (sq[lane+32] + sq[lane+96]);
+  ss = wave32_sum_xor(ss);
+  ss = __builtin_bit_cast(float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, ss)));
+  float inv = 1.0f / sqrtf(ss*(1.0f/128.0f)+1e-5f);
   sh[tid] = v*inv*w[tid];
-  __syncthreads();
+  lc::lds_barrier();
   int p = *pos+t;
   float ang = float(p)*invf[tid&63], c = cosf(ang), sn = sinf(ang), other = sh[tid^64];
   float y = tid >= 64 ? sh[tid]*c + other*sn : sh[tid]*c - other*sn;
@@ -279,74 +378,169 @@ extern "C" __global__ void draft_sum_rope(const float* __restrict__ part,
   if (k) k[(p%2064)*1024 + i%1024] = (_Float16)y;
   else q[i] = y;
 }
+} // namespace draft_fast
+
+extern "C" __global__ void draft_sum_rope(const float* __restrict__ part,
+                                          const float* __restrict__ w, const float* __restrict__ invf,
+                                          float* __restrict__ q, _Float16* __restrict__ k,
+                                          const int* __restrict__ pos, int heads, int splits) {
+  int i = blockIdx.x*128 + threadIdx.x;
+  float v = draft_fast::sum(part+i, gridDim.x*128, splits);
+  draft_fast::rope(v, i, blockIdx.x/heads, w, invf, q, k, pos);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+draft_qkv_finish(const float* __restrict__ part, const float* __restrict__ qw,
+                 const float* __restrict__ kw, const float* __restrict__ invf,
+                 float* __restrict__ q, _Float16* __restrict__ k, _Float16* __restrict__ v,
+                 const int* __restrict__ pos) {
+  using namespace draft_fast;
+  int t = blockIdx.y, head = blockIdx.x, d = threadIdx.x;
+  bool query = head < 32;
+  int i = query ? t*Q_DIM + head*128 + d : t*1024 + (head&7)*128 + d;
+  if (head >= 40) {
+    v[((*pos+t)%2064)*1024 + i%1024] = (_Float16)r6::sum26<nk>(part + 8*nq + 26*nk + i);
+    return;
+  }
+  float x = query ? draft_fast::sum(part+i, nq, 8) : r6::sum26<nk>(part + 8*nq + i);
+  draft_fast::rope(x, i, t, query ? qw : kw, invf, q, query ? nullptr : k, pos);
+}
 
 extern "C" __global__ void draft_sum_store(const float* __restrict__ part, _Float16* __restrict__ v,
                                            const int* __restrict__ pos, int splits) {
   int i = blockIdx.x*256 + threadIdx.x;
-  v[((*pos+i/1024)%2064)*1024 + i%1024] = (_Float16)draft_fast::sum(part+i, 16*1024, splits);
+  v[((*pos+i/1024)%2064)*1024 + i%1024] = (_Float16)draft_fast::sum(part+i, gridDim.x*256, splits);
 }
 
-extern "C" __global__ void draft_sum_silu(const float* __restrict__ gate, const float* __restrict__ up,
-                                          _Float16* __restrict__ y, int n, int splits) {
-  int i = blockIdx.x*256 + threadIdx.x;
-  float g = gate[i], u = draft_fast::sum(up+i, n, splits);
-  y[i] = (_Float16)((g / (1.0f + expf(-g))) * u);
+namespace draft_fast {
+using Half4 = _Float16 __attribute__((ext_vector_type(4)));
+using F4 = draft_f32x4;
+struct State {
+  float m = -INFINITY, z = 0.f;
+  F4 y = {};
+};
+struct Range { int slot, len; };
+
+__device__ __forceinline__ Range range(int pos, int t, int wave) {
+  int lo = max(0, pos+t-2047), hi = pos+16, chunk = (hi-lo+7) >> 3;
+  int first = lo + wave*chunk;
+  return {first%2064, min(chunk, hi-first)};
 }
 
-// One block handles adjacent query heads at the same timestep. Both use the
-// same four-key loads, but keep draft_att2's eight ordered chunks per head.
+// The original ISA rounds q1*k1, then contracts q0, q2, q3 in order.
+// Keep Q in FP32. A half WMMA here would change both inputs and the tree.
+__device__ __forceinline__ float dot4(F4 q, Half4 k) {
+  float d = fmaf(q[0], float(k[0]), q[1]*float(k[1]));
+  return fmaf(q[3], float(k[3]), fmaf(q[2], float(k[2]), d));
+}
+
+__device__ __forceinline__ __attribute__((convergent)) float reduce_dot(float v) {
+  v += attn_xor16(v);
+  asm("v_add_f32_dpp %0, %0, %0 row_xmask:8" : "+v"(v));
+  asm("v_add_f32_dpp %0, %0, %0 row_xmask:4" : "+v"(v));
+  asm("v_add_f32_dpp %0, %0, %0 row_xmask:2" : "+v"(v));
+  asm("v_add_f32_dpp %0, %0, %0 row_xmask:1" : "+v"(v));
+  return v;
+}
+
+__device__ __forceinline__ void step(State& s, float dot, Half4 v) {
+  float nm = fmaxf(s.m, dot*ATTN_SCALE);
+  float a = exp2f((s.m-nm)*LOG2E);
+  // The old compiler contracts the scale into (score - nm), even at a new max.
+  float b = exp2f(fmaf(dot, ATTN_SCALE, -nm)*LOG2E);
+  s.m = nm;
+  s.z = fmaf(s.z, a, b);
+  #pragma unroll
+  for (int d = 0; d < 4; ++d) s.y[d] = fmaf(s.y[d], a, b*float(v[d]));
+}
+
+// Most complete groups see no new max. Then a == 1 at every step, and
+// four independent normal-range exponents replace eight general exp2fs.
+// Keep the product rounded *before* the sum, including in this fast path.
+__device__ __forceinline__ void step4(State& s, F4 dots, const Half4* v) {
+  F4 x;
+  #pragma unroll
+  for (int i = 0; i < 4; ++i) x[i] = fmaf(dots[i], ATTN_SCALE, -s.m)*LOG2E;
+  if (__all((__builtin_reduce_maximum(x) <= 0.f) & (__builtin_reduce_minimum(x) >= -125.f))) [[likely]] {
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      float b = __builtin_amdgcn_exp2f(x[i]);
+      s.z += b;
+      #pragma unroll
+      for (int d = 0; d < 4; ++d) s.y[d] += r3::keep_f32(b*float(v[i][d]));
+    }
+  } else {
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) step(s, dots[i], v[i]);
+  }
+}
+
+__device__ __forceinline__ int wrap(int slot) { return slot >= 2064 ? slot-2064 : slot; }
+} // namespace draft_fast
+
+// Two heads per block share a KV stream. Wave-uniform bounds keep the
+// wrap and loop control scalar. A short tail never reads a padded slot.
 extern "C" __global__ void draft_att_half(const float* __restrict__ q,
                                           const _Float16* __restrict__ K,
                                           const _Float16* __restrict__ V,
                                           _Float16* __restrict__ out, const int* __restrict__ pos0p) {
   int pos = *pos0p, h = (blockIdx.x & 15)*2, t = blockIdx.x >> 4;
-  int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-  int lo = max(0, pos+t-2047), hi = pos+16, chunk = (hi-lo+7) >> 3;
-  int j0 = lo + warp*chunk, len = min(chunk, hi-j0);
-  const float* qp = q + blockIdx.x*256 + lane*4;
-  float qv[2][4] = {{qp[0], qp[1], qp[2], qp[3]},
-                    {qp[128], qp[129], qp[130], qp[131]}};
-  int koff = (h >> 2)*128 + lane*4;
-  float m[2] = {-INFINITY, -INFINITY}, z[2] = {}, y[2][4] = {};
-  using half4v = _Float16 __attribute__((ext_vector_type(4)));
-  int slot = j0 % 2064;
-  for (int j = 0; j < len; j += 4) {
-    half4v kp[4], vp[4];
+  using namespace draft_fast;
+  int warp = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5), lane = threadIdx.x & 31;
+  auto [slot, len] = range(pos, t, warp);
+  const F4* qp = reinterpret_cast<const F4*>(q) + blockIdx.x*64 + lane;
+  F4 qv[2] = {qp[0], qp[32]};
+  const unsigned koff = (h >> 2)*32 + lane;
+  const Half4* keys = reinterpret_cast<const Half4*>(K);
+  const Half4* vals = reinterpret_cast<const Half4*>(V);
+  State state[2];
+  struct Four { Half4 k[4], v[4]; };
+  auto load = [&](int first) {
+    Four f;
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
-      // Clamp the tail to a live slot; padded entries never enter softmax.
-      int r = slot + min(i, len-j-1);
-      int off = (r >= 2064 ? r-2064 : r)*1024 + koff;
-      kp[i] = *reinterpret_cast<const half4v*>(K + off);
-      vp[i] = *reinterpret_cast<const half4v*>(V + off);
+      unsigned off = wrap(first+i)*256u + koff;
+      __builtin_assume(off < 2064u*256);
+      f.k[i] = keys[off];
+      f.v[i] = vals[off];
     }
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      if (j+i >= len) break;
+    return f;
+  };
+  if (len >= 4) {
+    Four current = load(slot);
+    for (; len >= 4; len -= 4) {
+      // Keep a full group in flight even on the final iteration. Reuse
+      // this group's live addresses there so the compiler needn't drain
+      // loadcnt at a conditional prefetch join.
+      int next_slot = wrap(slot+4);
+      Four next = load(len >= 8 ? next_slot : slot);
+      __builtin_amdgcn_sched_barrier(0);
+      F4 dots[2];
       #pragma unroll
       for (int r = 0; r < 2; ++r) {
-        float s = qv[r][0]*float(kp[i][0]) + qv[r][1]*float(kp[i][1]) +
-                  qv[r][2]*float(kp[i][2]) + qv[r][3]*float(kp[i][3]);
-        s = wave32_sum_xor(s) * ATTN_SCALE;
-        float nm = fmaxf(m[r], s), a = exp2f((m[r]-nm)*LOG2E), b = exp2f((s-nm)*LOG2E);
-        z[r] = z[r]*a+b;
-        m[r] = nm;
-        // Match the single-head ISA: round b*V before fusing y*a + (b*V).
         #pragma unroll
-        for (int d = 0; d < 4; ++d) y[r][d] = fmaf(y[r][d], a, b*float(vp[i][d]));
+        for (int i = 0; i < 4; ++i) dots[r][i] = reduce_dot(dot4(qv[r], current.k[i]));
       }
+      step4(state[0], dots[0], current.v);
+      step4(state[1], dots[1], current.v);
+      current = next;
+      slot = next_slot;
     }
-    slot += 4;
-    if (slot >= 2064) slot -= 2064;
+  }
+  for (; len > 0; --len) {
+    Half4 k = keys[slot*256u+koff], v = vals[slot*256u+koff];
+    #pragma unroll
+    for (int r = 0; r < 2; ++r) step(state[r], reduce_dot(dot4(qv[r], k)), v);
+    slot = wrap(slot+1);
   }
   __shared__ float sm[2][8], sz[2][8], sy[2][8][128];
   #pragma unroll
   for (int r = 0; r < 2; ++r) {
-    if (!lane) { sm[r][warp] = m[r]; sz[r][warp] = z[r]; }
+    if (!lane) { sm[r][warp] = state[r].m; sz[r][warp] = state[r].z; }
     #pragma unroll
-    for (int i = 0; i < 4; ++i) sy[r][warp][lane*4+i] = y[r][i];
+    for (int i = 0; i < 4; ++i) sy[r][warp][lane*4+i] = state[r].y[i];
   }
-  __syncthreads();
+  lc::lds_barrier();
   int r = threadIdx.x >> 7, d = threadIdx.x & 127;
   float mm = -INFINITY, zz = 0.f, yy = 0.f;
   #pragma unroll
@@ -354,8 +548,135 @@ extern "C" __global__ void draft_att_half(const float* __restrict__ q,
   #pragma unroll
   for (int i = 0; i < 8; ++i) {
     float w = exp2f((sm[r][i]-mm)*LOG2E);
-    zz += sz[r][i]*w;
-    yy += sy[r][i][d]*w;
+    zz = fmaf(sz[r][i], w, zz);
+    yy = fmaf(sy[r][i][d], w, yy);
   }
   out[blockIdx.x*256 + threadIdx.x] = (_Float16)(zz > 0.f ? yy/zz : 0.f);
+}
+
+// Only tokens 1..15 need the last RMS and logits. Keep rms_norm(mode=1)'s
+// float4 grouping, wave tree and FP32 rounding before converting to half.
+extern "C" __global__ void draft_head_rms(const float4* __restrict__ x, const float4* __restrict__ w,
+                                          draft_fast::Half4* __restrict__ out, float eps) {
+  constexpr int n = H_DIM/4;
+  int start = (blockIdx.x+1)*n;
+  float ss = 0;
+  for (int i = threadIdx.x; i < n; i += 256) ss += raw_norm::squares(x[start+i]);
+  __shared__ float partial[8];
+  float inv = rsqrtf(raw_norm::sum(ss, partial) / float(H_DIM) + eps);
+  for (int i = threadIdx.x; i < n; i += 256) {
+    float4 v = x[start+i], a = w[i];
+    out[start+i] = {(_Float16)r3::keep_f32(v.x*inv*a.x), (_Float16)r3::keep_f32(v.y*inv*a.y),
+                    (_Float16)r3::keep_f32(v.z*inv*a.z), (_Float16)r3::keep_f32(v.w*inv*a.w)};
+  }
+}
+
+namespace draft_fast {
+constexpr int vocab = 202048, picks = (vocab+1023)/1024;
+static_assert(vocab%128 == 64 && H_DIM == 26*256 && picks <= 256);
+
+// The shared teacher head stays in its word-transposed r16 layout.
+// One byte indexes both exact signed codebook values, low then high.
+__device__ __forceinline__ half2v iq_pair(int byte) {
+  return {(_Float16)ggml_hip::iq4nl_val_alu(byte & 15), (_Float16)ggml_hip::iq4nl_val_alu(byte >> 4)};
+}
+
+struct IQHeader {
+  float d;
+  unsigned high, low;
+};
+__device__ __forceinline__ IQHeader iq_header(const uint16_t* p, int c) {
+  return {ggml_hip::rd_f16_r16(p, 0, c), p[16+c], p[32+c] | (unsigned(p[48+c]) << 16)};
+}
+
+__device__ __forceinline__ void iq32(const uint16_t* words, IQHeader hdr, int ib,
+                                     const half2v* lut, half8& lo, half8& hi) {
+  int sc = ((hdr.low >> (4*ib)) & 15) | (((hdr.high >> (2*ib)) & 3) << 4);
+  float scale = hdr.d * (sc-32);
+  #pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    unsigned word = words[j];
+    #pragma unroll
+    for (int b = 0; b < 2; ++b) {
+      half2v pair = lut[(word >> (8*b)) & 255];
+      lo[2*j+b] = (_Float16)(scale * float(pair[0]));
+      hi[2*j+b] = (_Float16)(scale * float(pair[1]));
+    }
+  }
+}
+} // namespace draft_fast
+
+// A T16 WMMA still costs one tile for 15 rows. Duplicate token 1 into
+// the unused input and suppress its row-0 store. Only the last four waves
+// have dummy weights. They still participate in every local barrier.
+extern "C" __global__ void __launch_bounds__(256, 4)
+draft_head_iq4_xs(const half8* __restrict__ x, const uint16_t* __restrict__ w,
+                  float* __restrict__ logits) {
+  using namespace draft_fast;
+  __shared__ Tile tile[2];
+  __shared__ half2v lut[256];
+  int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  int c = lane & 15, h = lane >> 4, rb = blockIdx.x*8 + wave;
+  int row = rb*16+c;
+  const uint16_t* base = w + min(rb, vocab/16-1)*26*(68*16);
+  lut[threadIdx.x] = iq_pair(threadIdx.x);
+  float8 acc = {};
+  #pragma unroll 1
+  for (int sb = 0; sb < 26; ++sb) {
+    auto& bank = tile[sb&1];
+    const uint16_t* p = base + sb*(68*16);
+    IQHeader hdr = iq_header(p, c);
+    uint16_t words[8][4];
+    #pragma unroll
+    for (int ib = 0; ib < 8; ++ib) {
+      #pragma unroll
+      for (int j = 0; j < 4; ++j) words[ib][j] = p[(4+ib*8+h*4+j)*16+c];
+    }
+    const half8* src = x + sb*32 + lane;
+    half8 a = src[max(wave, 1)*(H_DIM/8)], b = src[(wave+8)*(H_DIM/8)];
+    bank[wave][col(wave, lane)] = a;
+    bank[wave+8][col(wave+8, lane)] = b;
+    lc::lds_barrier();
+    #pragma unroll
+    for (int ib = 0; ib < 8; ++ib) {
+      half8 lo, hi;
+      iq32(words[ib], hdr, ib, lut, lo, hi);
+      int k8 = (ib&1)*4 + h;
+      acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(bank[c][(ib/2)*8 + col(c, k8)], lo, acc);
+      acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(bank[c][(ib/2)*8 + col(c, k8+2)], hi, acc);
+      if (ib & 1) __builtin_amdgcn_sched_barrier(0);
+    }
+  }
+  if (row < vocab) {
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      int t = h*8+i;
+      if (t) logits[t*vocab + row] = acc[i];
+    }
+  }
+}
+
+// Give each 1024 consecutive IDs to a block. Both stages use increasing
+// ID order, including the last 320 columns and ties across block edges.
+extern "C" __global__ void draft_pick_blocks(const float4* __restrict__ logits,
+                                             raw_pick::Pick* __restrict__ parts) {
+  using namespace draft_fast;
+  int i = blockIdx.x*1024 + threadIdx.x*4;
+  raw_pick::Pick p{};
+  if (i < vocab) {
+    float4 a = logits[((blockIdx.y+1)*vocab+i)/4];
+    p.visit(a.x, i);
+    p.visit(a.y, i+1);
+    p.visit(a.z, i+2);
+    p.visit(a.w, i+3);
+  }
+  raw_pick::reduce<false>(p, parts + blockIdx.y*picks, nullptr, nullptr);
+}
+
+extern "C" __global__ void draft_pick_final(const raw_pick::Pick* __restrict__ parts,
+                                            int* __restrict__ ids, float* __restrict__ values) {
+  using namespace draft_fast;
+  raw_pick::Pick p{};
+  if (threadIdx.x < picks) p = parts[blockIdx.x*picks + threadIdx.x];
+  raw_pick::reduce<true>(p, nullptr, ids + blockIdx.x+1, values + blockIdx.x+1);
 }

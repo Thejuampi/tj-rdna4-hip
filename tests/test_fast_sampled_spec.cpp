@@ -1,0 +1,306 @@
+// CPU only. Replay the two HIP selection passes, then use the engine's
+// target-first loop and sampler. The oracle always sees the whole vocabulary.
+#include "sampler.h"
+#include "suffix_draft.h"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstdio>
+#include <limits>
+#include <numeric>
+#include <stdexcept>
+#include <string>
+
+namespace {
+using namespace rdna4;
+using IDs = std::vector<int>;
+using Floats = std::vector<float>;
+using topk::Entry;
+#define CHECK(x) do { if (!(x)) throw std::runtime_error("line " + std::to_string(__LINE__) + ": " #x); } while (0)
+static_assert(VOCAB == 202048 && topk::width == 128 && topk::rows == 16);
+
+SamplerParams params(double t, uint64_t seed, int k = 64) {
+  return {.temp=t, .top_p=0.95, .min_p=0.05, .top_k=k, .seed=seed, .has_seed=true};
+}
+
+// Same stripe addressing, padding, radix walk, rank and scatter predicate.
+// Serialize the atomics in reverse thread order so output is not ID-sorted.
+template<int N, bool Final, class Load>
+void block(int valid, Load load, Entry* out, float* excluded = nullptr) {
+  constexpr int lanes = topk::threads, items = (N + lanes - 1) / lanes;
+  std::array<uint64_t, items * lanes> keys{};
+  for (int i = 0; i < valid; ++i) {
+    const Entry e = load(i);
+    keys[i] = topk::key(e.raw, e.id);
+  }
+  auto histogram = [&](topk::Cut cut, int shift, unsigned rank) -> topk::Bucket {
+    unsigned bins[8][257]{};
+    for (size_t i = 0; i < keys.size(); ++i)
+      if (cut.matches(keys[i])) ++bins[i & 7][(keys[i] >> shift) & 255];
+    unsigned above = 0;
+    for (unsigned tid = 0; tid < lanes; ++tid) {
+      const unsigned digit = 255 - tid;
+      unsigned count = 0;
+      for (auto& stripe : bins) count += stripe[digit];
+      if (above < rank && rank <= above + count) return {digit, above, count};
+      above += count;
+    }
+    throw std::runtime_error("radix rank lost");
+  };
+  const auto cut = topk::select(histogram);
+  int matches = 0, dst = 0;
+  for (int tid = lanes - 1; tid >= 0; --tid) {
+    unsigned selected = 0;
+    for (int j = 0; j < items; ++j) {
+      const int i = tid + j * lanes;
+      if (cut.matches(keys[i])) {
+        CHECK(i < valid);
+        ++matches;
+        if constexpr (Final) *excluded = load(i).raw;
+      }
+      if (cut.take(keys[i], Final)) selected |= 1u << j;
+    }
+    while (selected) {
+      const int i = tid + std::countr_zero(selected) * lanes;
+      CHECK(i < valid && dst < topk::keep - int(Final));
+      out[dst++] = load(i);
+      selected &= selected - 1;
+    }
+  }
+  CHECK(matches == 1 && dst == topk::keep - int(Final));
+}
+
+void extract(const float* raw, topk::Batch& batch, int r) {
+  std::array<Entry, topk::tiles * topk::keep> parts;
+  for (int t = 0; t < topk::tiles; ++t) {
+    const int base = t * topk::tile;
+    block<topk::tile, false>(std::min(topk::tile, VOCAB - base),
+      [&](int i) { return Entry{raw[base+i], base+i}; }, parts.data() + t * topk::keep);
+  }
+  std::array<Entry, topk::width> winners;
+  block<topk::tiles * topk::keep, true>(int(parts.size()), [&](int i) { return parts[i]; },
+                                       winners.data(), &batch.row[r].excluded);
+  for (int i = 0; i < topk::width; ++i) batch.row[r].store(i, winners[i]);
+
+  // Independent comparison, without the radix key or its tie logic.
+  IDs ids(VOCAB);
+  std::iota(ids.begin(), ids.end(), 0);
+  auto better = [&](int a, int b) {
+    if (std::isnan(raw[a]) != std::isnan(raw[b])) return std::isnan(raw[a]);
+    if (raw[a] > raw[b]) return true;
+    if (raw[b] > raw[a]) return false;
+    return a < b;
+  };
+  std::partial_sort(ids.begin(), ids.begin() + topk::keep, ids.end(), better);
+  auto bits = [](float v) { return std::bit_cast<uint32_t>(v); };
+  CHECK(bits(batch.row[r].excluded) == bits(raw[ids[topk::width]]));
+  std::sort(ids.begin(), ids.begin() + topk::width);
+  std::array<int, topk::width> got;
+  for (int i = 0; i < topk::width; ++i) {
+    auto e = batch.row[r].load(i);
+    CHECK(bits(e.raw) == bits(raw[e.id]));
+    got[i] = e.id;
+  }
+  std::sort(got.begin(), got.end());
+  CHECK(std::equal(got.begin(), got.end(), ids.begin()));
+}
+
+void reference_logits(const float* raw, float* capped) {
+  for (int i = 0; i < VOCAB; ++i)
+    capped[i] = 20.0f * std::tanh(raw[i] * 0.19611613513818404f / 20.0f);
+}
+
+struct Trace {
+  Sampler sequential, live;
+  IDs expected_history, resident;
+  int anchor = 17;
+  std::array<int, 16> expected{};
+  std::array<std::mt19937_64, 16> states;
+  explicit Trace(SamplerParams p) : sequential(p), live(p) {
+    // Exercise both sides of the rolling 2048-token penalty window.
+    for (int i = 0; i < 2351; ++i) resident.push_back((i*37) % 251);
+    expected_history = resident;
+    expected_history.push_back(anchor);
+  }
+  void reference(int row, const float* capped, const IDs* allowed) {
+    expected[row] = sequential.pick(capped, VOCAB, expected_history, allowed);
+    expected_history.push_back(expected[row]);
+    states[row] = sequential.rng_state();
+  }
+  void round(int number, int reach, const topk::Batch* compact, float* full,
+             const std::array<IDs, 16>* masks = nullptr) {
+    DraftProposal draft;
+    const bool bonus = reach == 16 || number % 3 == 1;
+    const bool cancel = !bonus && number % 3 == 2;
+    draft.size = bonus ? reach - 1 : 15;
+    std::copy_n(expected.begin(), std::min(reach, 15), draft.ids.begin());
+    if (!bonus && !cancel) draft.ids[reach-1] = (expected[reach-1] + 1) % VOCAB;
+    int draws = 0, emits = 0, reads = 0;
+    const int committed = commit_target_first(draft, [&](int r) {
+      CHECK(r == draws++ && r < reach); // no work past the first invalid row
+      resident.push_back(r ? draft.ids[r-1] : anchor);
+      const IDs* allowed = masks ? &(*masks)[r] : nullptr;
+      const int tok = live.sample_row(compact, r, resident, allowed, [&](int row) {
+        CHECK(full && row == reads++);
+        return full + row * VOCAB;
+      });
+      CHECK(live.rng_state() == states[r]);
+      return tok;
+    }, [&](int tok) {
+      CHECK(tok == expected[emits++]);
+      anchor = tok;
+      return !cancel || emits < reach;
+    });
+    CHECK(committed == reach && draws == reach && emits == reach);
+    CHECK(reads == (compact ? 0 : reach));
+    CHECK(expected_history.size() == resident.size() + 1 && expected_history.back() == anchor);
+    CHECK(std::equal(resident.begin(), resident.end(), expected_history.begin()));
+    CHECK(live.rng_state() == sequential.rng_state());
+  }
+};
+
+void compact_traces() {
+  std::mt19937_64 random(0xe241);
+  Trace traces[] = {Trace(params(0.35, 17)), Trace(params(0.7, 101)), Trace(params(1.0, 17))};
+  topk::Batch batch{};
+  Floats raw(VOCAB), capped(VOCAB);
+  int steps = 0;
+  for (int n = 0; steps < 2048; ++n) {
+    const int reach = std::min(1 + n % 16, 2048 - steps);
+    for (int r = 0; r < reach; ++r, ++steps) {
+      for (float& x : raw) x = float(int(random() & 0xfffff) - 524288) / 32768.f;
+      // Alternate dense rows and sparse, partly tied leaders. Some rounds
+      // put all global winners in the final, short tile.
+      if (steps % 3 != 0) {
+        const int base = int(random() % VOCAB);
+        for (int i = 0; i < 160; ++i) {
+          const int id = steps % 3 == 1 ? (base + 7907*i) % VOCAB : VOCAB - 1 - i;
+          raw[id] = 55.f - float(i / 3) * 0.70f;
+        }
+      }
+      extract(raw.data(), batch, r);
+      reference_logits(raw.data(), capped.data());
+      for (auto& trace : traces) trace.reference(r, capped.data(), nullptr);
+    }
+    for (auto& trace : traces) trace.round(n, reach, &batch, nullptr);
+  }
+  std::printf("PASS %d raw top-128 sets + rank 129, %d compact ID and MT19937-64 comparisons, zero full reads\n",
+              steps, 3*steps);
+}
+
+void penalty_traces() {
+  auto p = params(0.7, 101);
+  p.penalty = 1.21;
+  p.frequency = 0.16;
+  p.presence = 0.37;
+  CHECK(!p.can_use_top128(nullptr));
+  Trace trace(p);
+  Floats raw(16 * VOCAB), capped(VOCAB);
+  std::array<IDs, 16> masks;
+  std::mt19937 random(46);
+  int steps = 0;
+  for (int n = 0; steps < 1088; ++n) {
+    const int reach = 1 + n % 16;
+    for (int r = 0; r < reach; ++r, ++steps) {
+      float* row = raw.data() + r * VOCAB;
+      std::fill_n(row, VOCAB, -55.f);
+      // The unmasked top 128 are forbidden. Include negative scores, live
+      // history, duplicate and invalid mask IDs, and many viable alternatives.
+      std::fill_n(row + 800, 128, 88.f);
+      auto& mask = masks[r];
+      mask = {-1, VOCAB, 13, 13, trace.expected_history.back()};
+      for (int i = 0; i < 251; ++i) {
+        row[i] = float(int(random() % 120) - 50) / 10.f;
+        if ((i + steps) % 3) mask.push_back(i);
+      }
+      row[trace.expected_history.back()] = 9.0f;
+      reference_logits(row, capped.data());
+      trace.reference(r, capped.data(), &mask);
+    }
+    trace.round(n, reach, nullptr, raw.data(), &masks);
+  }
+  std::printf("PASS %d masked, penalized ID and MT19937-64 comparisons, only reached rows sampled\n", steps);
+}
+
+void boundaries() {
+  Floats raw(VOCAB, -50.f), capped(VOCAB);
+  topk::Batch batch{};
+  auto check = [&](SamplerParams p, const IDs* mask, bool need_full) {
+    extract(raw.data(), batch, 0);
+    reference_logits(raw.data(), capped.data());
+    const IDs history{42, 42, 123, 13, 0};
+    Sampler a(p), b(p);
+    const int expected = a.pick(capped.data(), VOCAB, history, mask);
+    int reads = 0;
+    Floats copy = raw;
+    const int got = b.sample_row(&batch, 0, history, mask, [&](int row) {
+      CHECK(row == 0 && ++reads == 1 && b.rng_state() == std::mt19937_64(p.seed));
+      return copy.data();
+    });
+    CHECK(got == expected && a.rng_state() == b.rng_state() && reads == int(need_full));
+  };
+  auto p = params(1, 101);
+  for (int i = 0; i < 260; ++i) raw[VOCAB-1-i] = 48.f - i * 0.25f;
+  const IDs empty, mask{13, 0, 42, 42, -1, VOCAB};
+  CHECK(!p.can_use_top128(&empty) && !p.can_use_top128(&mask));
+  // A late constraint with no valid IDs must fail just as it does on decode1.
+  extract(raw.data(), batch, 0);
+  const IDs invalid{-1, VOCAB};
+  for (const auto* denied : {&empty, &invalid}) {
+    Sampler live(p);
+    const auto before = live.rng_state();
+    Floats copy = raw;
+    bool rejected = false;
+    try {
+      live.sample_row(&batch, 0, {}, denied, [&](int) { return copy.data(); });
+    } catch (const std::invalid_argument&) {
+      rejected = true;
+    }
+    CHECK(rejected && live.rng_state() == before);
+  }
+  check(p, &mask, true); // a constraint appeared after compact readback
+  for (int k : {0, 1, 63, 64, 127, 128, 129, VOCAB}) {
+    p.top_k = k;
+    CHECK(p.can_use_top128(nullptr) == (k >= 1 && k <= 128));
+    check(p, nullptr, !p.can_use_top128(nullptr));
+  }
+  p = params(0.35, 17);
+  for (auto field : {&SamplerParams::penalty, &SamplerParams::frequency, &SamplerParams::presence}) {
+    auto q = p;
+    q.*field = field == &SamplerParams::penalty ? 0.8 : -2.0;
+    CHECK(!q.can_use_top128(nullptr));
+    check(q, nullptr, true);
+  }
+  p.temp = 0;
+  p.penalty = 1.25;
+  check(p, nullptr, true);
+  p = params(0.7, 17);
+  for (int i = 0; i < VOCAB; ++i) raw[i] = i & 1 ? -0.f : 0.f;
+  check(p, nullptr, true);
+  for (int i = 0; i < VOCAB; ++i) raw[i] = 2000.f + i * 0.01f;
+  check(p, nullptr, true); // distinct raw logits collapse after FP32 tanh
+  p.top_k = 128;
+  check(p, nullptr, true);
+  std::fill(raw.begin(), raw.end(), -std::numeric_limits<float>::infinity());
+  raw.back() = std::numeric_limits<float>::infinity();
+  check(p, nullptr, true);
+  raw[203] = std::numeric_limits<float>::quiet_NaN();
+  check(p, nullptr, true);
+  std::puts("PASS K boundaries, single penalties, late mask, signed zeros, saturation, infinities and NaN");
+}
+} // namespace
+
+int main() {
+  try {
+    boundaries();
+    compact_traces();
+    penalty_traces();
+    std::puts("PASS CPU-only fast sampled speculation");
+    return 0;
+  } catch (const std::exception& error) {
+    std::fprintf(stderr, "FAIL %s\n", error.what());
+    return 1;
+  }
+}

@@ -8,16 +8,18 @@ Model: `ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF` (`IQ3_XXS`, 9.24 GiB GPU)
 
 | Workload | Speed | Notes |
 |---|---:|---|
-| **Prefill (short ctx)** | **2,225 tok/s** | `115.1 ms` / 256 tok |
-| **Prefill (16K ctx)** | **1,986 tok/s** | `128.9 ms` / 256 tok (`1,884 tok/s` full 16K needle prompt) |
-| **80K ctx (needle)** | **176.5 tok/s dec** | `1,653 tok/s` prefill (`12.83 GiB` VRAM w/ DFlash, `0.089 GiB` non-local) |
-| **142K ctx (needle)** | **145.4 tok/s dec** | `1,473 tok/s` prefill (`13.03 GiB` VRAM w/ DFlash, `0.089 GiB` non-local; `30.1 ms` verify16) |
-| **Code / edit (DFlash-2 + SAM)** | **419–628 tok/s** | `24.2 ms` verify16 (`736` launches), lossless exact match |
-| **Tool calling (DFlash-2 + SAM)** | **218–382 tok/s** | Thinking → commentary → tool call |
-| **Raw decode (original, no draft)** | **46.35 tok/s on prose** | `45.27 → 46.35 tok/s` (`+2.39%` vs v0.7.0, `631` launches + `V_FMA_MIX_F32`). [Benchmarks and Radeon GPU profiles](tests/RAW_DECODE.md) |
-| **VRAM footprint (16K KV)** | **12.12 GiB** | Q8 paged full KV (`1.65 MiB/page`), `0.089 GiB` non-local, up to 295K ctx |
+| **Prefill (short ctx)** | **2,255 tok/s** | `113.52 ms` / 256 tok (`4`-wave `64×64` direct-B GEMM across 174 projections) |
+| **Prefill (16K ctx)** | **2,024 tok/s** | `126.48 ms` / 256 tok (`1,913 tok/s` full 16K needle prompt) |
+| **80K ctx (needle)** | **179.5 tok/s dec** | `1,687 tok/s` prefill (`162.10 ms` / 256 tok; `12.83 GiB` VRAM w/ DFlash, `0.090 GiB` non-local) |
+| **142K ctx (needle)** | **153.8 tok/s dec** | `1,505 tok/s` prefill (`197.07 ms` / 256 tok; `13.03 GiB` VRAM w/ DFlash, `0.090 GiB` non-local; `29.27 ms` verify16) |
+| **Code / edit (DFlash-2 + SAM)** | **425–628 tok/s** | `23.52 ms` verify16 (`685` launches), `4.60–5.37 ms` propose15 (`89` launches), lossless exact match |
+| **Tool calling (DFlash-2 + SAM)** | **217–391 tok/s** | Thinking → commentary → tool call |
+| **Sampled decode (`T=0.35–1.0`, K=64, P=0.95)** | **77.8–79.6 tok/s** | **2.0×** vs non-speculative (`39.8 → 79.6 tok/s`, `--spec-sample=wmma` with `14 KiB` GPU top-128 readback, exact target distribution) |
+| **Raw decode (original, no draft)** | **47.51 tok/s** | `21.05 ms` @ 0K, `44.41 tok/s` @ 80K, `42.64 tok/s` @ 142K (`631` launches, `0 global_inv`, `V_FMA_MIX_F32`). [Benchmarks and Radeon GPU profiles](tests/RAW_DECODE.md) |
+| **Patched (`GLMDLT01`) raw / verify16** | **45.88 tok/s raw** | `+7.1%` raw decode (`699` launches), `24.34–29.72 ms` verify16 (`758` launches, `-2.2 to -3.25 ms` full cycle vs v0.9.0) |
+| **VRAM footprint (16K KV)** | **12.12 GiB** | Q8 paged full KV (`1.65 MiB/page`), `0.090 GiB` non-local, up to 295K ctx |
 
-All **243 compiled kernels** report `0` VGPR/SGPR spills. **13/13 GGML formats** and paired projections match the reference GPU, and [bitwise comparisons](tests/RAW_DECODE.md) verify all 202,048 FP32 logits across `decode1`, sliding/ring attention boundaries, and `verify16` through `294,896` tokens.
+All **261 compiled kernels** (`260` main + `1` weight-delta) pass `build\audit_hsaco.exe` with **`0` VGPR/SGPR spills**, **`0` private bytes**, and **`0` `global_inv`** across all hot graphs. **13/13 GGML formats** (raw, paired, and `--verify16`) pass GPU reference checks, and all 5 quality gates (`6/6` at `16K/80K` + `142K` needle on Base and patched `GLMDLT01`) pass with `NON_LOCAL = 0.090 GiB`.
 
 ## Switching conversations
 
@@ -28,12 +30,12 @@ The default budget for inactive chats is 2,304 MiB. Set `--context-cache-mib 0` 
 ## Key Engineering
 
 - **Zero-copy GGUF + load-time lane-major vectorized repacking (`B128/B64`):** eliminates 84–93% of VMEM load instructions across `Q3_K`, `Q2_K`, `IQ3_S`, `IQ3_XXS`, `IQ2_S`, and `Q8_0` with `+0 bytes` VRAM.
-- **Direct-to-register B prefill (`64×256`):** packs FP16 activations directly into VGPRs with double-buffered `Ash` (16–24 KiB LDS) and a single workgroup-local barrier (zero `global_inv`).
-- **Bit-exact packed `half2` + `V_FMA_MIX_F32` dequantization:** uses `v_perm_b32` + `v_pk_fma_f16` on RDNA4 WMMA paths, native `V_FMA_MIX_F32` mixed-precision IQ decode1, and 631-launch paired Q+K / Gate+V raw decode.
-- **Fused 736-launch `verify16` + Byte-Aligned Suffix Automaton (`SAM`) + DFlash-2:** cuts `verify16` from 1,149 → 736 launches (`24.2 ms` @ 0K, `30.1 ms` @ 142K) with 16-query shared Q8 KV tiles, pairs DFlash-2 with a request-local byte-aligned SAM + edit drafter, and keeps DFlash resident at 142K via trim-first WDDM VRAM guarding.
-- **DPP16 prefill attention:** replaces `__shfl_xor_sync` with 1-cycle RDNA4 `mov_dpp` and hoists persistent `Q` fragments outside the KV loop.
-- **Native Muse-Glimmer-1.5 reasoning & OpenAI protocol parity:** supports native `<self> → <user>` multi-round reasoning on both plain and tool requests (`high=256`, `xhigh=512`, raised `self_budget` up to `8,192`/`12,288` tok), UTF-8 multi-byte SSE buffering, `response_format` JSON-schema instructions, and qualified namespaced tool routing — lifting 60-task hard deterministic accuracy from **`38.3% → 85.0%`** (`+46.7 pp`, exact McNemar `p = 1.9e-6`) on `glimmer 1.5` (`100%` on 16K multi-hop & tool reasoning, `91.7%` on competition math).
-- **Native HIP Graph DFlash-2 drafter + OpenAI-compatible HTTP/SSE server:** zero-dependency Win32/Winsock2 server with BF16 host embeddings (0 VRAM) and automatic KV-pool VRAM guard.
+- **4-wave `64×64` direct-to-register B prefill (`174` projections) + split-K WMMA FlashAttention-2:** halves logical LDS A reads across plain, `direct_silu`, and `direct_sig` `IQ3_XXS`/`IQ3_S`/`IQ2_S` prefill GEMMs (`-1.2 ms`), paired with double-buffered split-K `prefill_wmma_attn` (`-2.9 ms` @ 142K, `-8.38%` better Q8 RMS, `7.7e-15` needle precision).
+- **Bit-exact `V_FMA_MIX_F32` raw decode (`631` Base / `699` patched launches, `0 global_inv`):** extends mixed-precision `V_FMA_MIX_F32` across `IQ3_XXS`, `IQ3_S`, `IQ2_S`, `IQ4_XS`, `IQ1_S`, `IQ1_M`, and `Q8_0` (paired & standalone), with `0 B` LDS sliding decode attention and `192`-VGPR Q8 decode attention.
+- **Fused `685`-launch Base / `758`-launch patched `verify16` + `89`-launch DFlash-2 + Byte-Aligned `SAM`:** double-buffered `lc_attn_ver16_q8` & `lc_attn_ver16_slide`, paired `Q8_0` K/V (`-52` launches), paired-codebook `IQ4_XS` `lm_head`, 2-pass argmax, exact HIP graphs for `inject(1..16)`, and `114 → 89` launch DFlash `propose15` (`-10.9%` @ 16K, `-9.8%` @ 80K).
+- **Fast WMMA Target-First Sampled Speculation (`--spec-sample=wmma`):** runs `verify16` with two `0`-VRAM-overhead GPU radix top-128 kernels (`14.06 KiB` D2H) and an exact full-logit fallback when penalties/masks apply, doubling sampled throughput (`39.8 → 79.6 tok/s`) with exact target distribution.
+- **Native Muse-Glimmer-1.5 reasoning & hardened OpenAI/ATEM serving:** `<self> → <user>` multi-round reasoning with `min(2048, max(512, remaining/4))` answer reserve (**`0` truncations**, lifting 60-task hard deterministic accuracy from **`38.3% → 85.0%`** on `glimmer 1.5` and up to **`93.3%`** with `GLMDLT01` patch), plus **230/230** passing CPU protocol, Winsock, UTF-8 streaming, stop-sequence, multi-tool ATEM, disconnect cancellation, and KV-prefix replay regression tests.
+- **Native C++20 HSACO/ISA spill auditor (`build\audit_hsaco.exe`):** verifies ELF kernel descriptors, `0/0` VGPR/SGPR spills, and `0 global_inv` in ~3 ms.
 
 ## Build & Run (Windows + ROCm)
 

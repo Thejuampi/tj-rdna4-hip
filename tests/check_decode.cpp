@@ -1,6 +1,7 @@
 // Record or replay the full vector of next-token scores with an independent build.
 // The host copy on every step is intentional. Do not time this test.
 #include "chat_template.h"
+#include "draft.h"
 #include "engine.h"
 #include "sampler.h"
 #include "tokenizer.h"
@@ -60,6 +61,16 @@ struct Trace {
       }
     }
   }
+
+  void ring(const std::vector<uint16_t>& values) {
+    const size_t bytes = values.size() * sizeof(uint16_t);
+    if (record) file.write(reinterpret_cast<const char*>(values.data()), bytes);
+    else {
+      std::vector<uint16_t> saved(values.size());
+      file.read(reinterpret_cast<char*>(saved.data()), bytes);
+      if (saved != values) throw std::runtime_error("Draft KV ring differs");
+    }
+  }
 };
 
 void run(Engine& engine, const Tokenizer& tokenizer, Trace& trace,
@@ -90,8 +101,31 @@ void run(Engine& engine, const Tokenizer& tokenizer, Trace& trace,
   std::printf("[TRACE] prompt=%d generated=%d last=%d stop=%d\n", n, count, token, is_stop_token(token));
 }
 
-// Short prompt tails share the split attention kernels with decode. Cross
-// both window boundaries with verify16 and compare each of its output rows.
+// Advance a single deterministic prefix once, independent of previous picks.
+// Exercise the graph at the requested positions, including the first key of
+// a new page and the neighbors of the logical and physical window edges.
+void trace_long_decode(Engine& engine, Trace& trace) {
+  std::vector<int> ids(145409);
+  for (int i = 0; i < int(ids.size()); ++i) ids[i] = 256 + (7919 * i) % 100000;
+  std::vector<float> scores(VOCAB);
+  engine.clear_prefix_ckpt();
+  engine.reset();
+  int pos = 0;
+  for (int target : {0, 255, 256, 2040, 2047, 2048, 2303, 2304, 16384, 81920, 145408}) {
+    while (pos < target) {
+      int n = std::min(engine.config().max_t, target - pos);
+      engine.forward_tokens(ids.data() + pos, n, pos);
+      pos += n;
+    }
+    int token = engine.decode1(ids[pos], pos, scores.data());
+    trace.step(pos, token, scores);
+    std::printf("[DECODE] pos=%d token=%d\n", pos, token);
+    ++pos;
+  }
+}
+
+// Cover generic prompt tails and cross both window boundaries with verify16.
+// The default decode trace covers the specialized one-token kernels.
 void trace_attention(Engine& engine, Trace& trace) {
   constexpr int tail = 15 * 16 / 2;  // One chunk of each width from 1 through 15.
   std::vector<int> ids(WINP + 32);
@@ -146,22 +180,61 @@ void trace_verify_sweep(Engine& engine, Trace& trace) {
     pos += 16;
   }
 }
+
+// Phase 2 only. Force every commit width, crossing the 2064-row ring in
+// the middle of a partial commit. Compare all 15 proposal rows before the
+// teacher reuses its logits buffer, then the teacher scores and final rings.
+void trace_draft(Engine& engine, Trace& trace) {
+  auto& draft = *engine.draft();
+  constexpr int start = WIN + 16 - 32;
+  std::vector<int> prompt(start);
+  for (int i = 0; i < start; ++i) prompt[i] = 256 + (7919 * i) % 100000;
+  engine.reset();
+  for (int p = 0; p < start;) {
+    int n = std::min(start - p, engine.config().max_t);
+    engine.forward_tokens(prompt.data() + p, n, p);
+    draft.inject(engine, p, n);
+    p += n;
+  }
+  int ids[16] = {954}, picks[16], pos = start;
+  std::vector<float> logits(16 * VOCAB);
+  for (int n = 1; n <= 16; ++n) {
+    draft.propose(engine, ids[0], pos, ids + 1);
+    CK_HIP(hipMemcpy(logits.data(), engine.d_logits_batch(), logits.size() * sizeof(float), hipMemcpyDeviceToHost));
+    for (int i = 1; i < 16; ++i) trace.step(pos+i, ids[i], {logits.data()+i*VOCAB, VOCAB});
+    engine.verify16(ids, pos, picks, logits.data());
+    for (int i = 0; i < 16; ++i) trace.step(pos+i, picks[i], {logits.data()+i*VOCAB, VOCAB});
+    draft.inject(engine, pos, n);
+    ids[0] = picks[n-1];
+    pos += n;
+  }
+  CK_HIP(hipStreamSynchronize(engine.stream()));
+  std::vector<std::vector<uint16_t>> keys, values;
+  draft.save_kv_to_host(keys, values);
+  for (const auto& k : keys) trace.ring(k);
+  for (const auto& v : values) trace.ring(v);
+}
 }  // namespace
 
 int main(int argc, char** argv) {
   try {
-    bool attention = false, sweep = false, graphs = true;
+    bool decode = false, long_decode = false, attention = false, sweep = false, graphs = true;
+    EngineConfig config;
     for (int i = 5; i < argc; ++i) {
-      if (!std::strcmp(argv[i], "--attention")) attention = true;
+      if (!std::strcmp(argv[i], "--decode")) decode = true;
+      else if (!std::strcmp(argv[i], "--long")) long_decode = true;
+      else if (!std::strcmp(argv[i], "--attention")) attention = true;
       else if (!std::strcmp(argv[i], "--verify-sweep")) sweep = true;
       else if (!std::strcmp(argv[i], "--no-graphs")) graphs = false;
+      else if (!std::strcmp(argv[i], "--weight-delta") && i+1 < argc) config.weight_delta_path = argv[++i];
+      else if (!std::strcmp(argv[i], "--draft-sweep") && i+1 < argc) config.draft_path = argv[++i];
       else throw std::runtime_error("Unrecognized option: " + std::string(argv[i]));
     }
-    if (argc < 5 || (attention && sweep) || (std::strcmp(argv[3], "--record") && std::strcmp(argv[3], "--compare"))) {
-      std::fprintf(stderr, "Usage: check_decode MODEL.gguf KERNELS.hsaco --record|--compare TRACE [--no-graphs] [--attention|--verify-sweep]\n");
+    if (argc < 5 || (long_decode && !decode) || decode + attention + sweep + !config.draft_path.empty() > 1 ||
+        (std::strcmp(argv[3], "--record") && std::strcmp(argv[3], "--compare"))) {
+      std::fprintf(stderr, "Usage: check_decode MODEL.gguf KERNELS.hsaco --record|--compare TRACE [--weight-delta PATCH] [--no-graphs] [--decode [--long]|--attention|--verify-sweep|--draft-sweep DRAFT]\n");
       return 2;
     }
-    EngineConfig config;
     config.model_dir = argv[1];
     config.hsaco_path = argv[2];
     config.use_spec = false;
@@ -173,10 +246,14 @@ int main(int argc, char** argv) {
     Engine engine;
     if (!engine.init(config, &error)) throw std::runtime_error(error);
     Trace trace(!std::strcmp(argv[3], "--record"), argv[4]);
-    if (sweep) {
+    if (!config.draft_path.empty()) {
+      trace_draft(engine, trace);
+    } else if (sweep) {
       trace_verify_sweep(engine, trace);
     } else if (attention) {
       trace_attention(engine, trace);
+    } else if (long_decode) {
+      trace_long_decode(engine, trace);
     } else {
       run(engine, tokenizer, trace,
           "Write a scene in literary prose about a lighthouse keeper restoring a map after a storm. "

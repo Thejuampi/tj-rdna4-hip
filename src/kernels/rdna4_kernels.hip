@@ -3,7 +3,7 @@
 //   - Ternary weights: P2PERM (bit-striped 2-bit) + packed uint32_t gs (g16 | s8<<16) + float r[rows]
 //     -> hardware v_perm_b32 unpack, ZERO LUT LDS, 100% BIT-EXACT to FP32 scales!
 //   - KV cache: K row-major, V NATIVELY TRANSPOSED (full: [page][kv][d][0..255], slide: [kv][d][0..2303])
-//     -> ZERO global transpose kernel, ZERO vt scratch, vector K & Vt loads, __syncwarp only!
+//     -> No global transpose kernel or Vt scratch. Prefill shares tiles through LDS.
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 #include <cstdint>
@@ -155,45 +155,36 @@ extern "C" __global__ void repack_p2perm_gs(const uint8_t* __restrict__ q2,
   }
 }
 
-// DPP16 row_xmask exchanges bits within each 16-lane row.
-template<int CTRL>
-__device__ __forceinline__ float pre16_xor(float x) {
-  int bits = __builtin_bit_cast(int, x);
-  return __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(bits, CTRL, 0xf, 0xf, false));
-}
-
-// RMSNorm and draft attention reduce in descending XOR order. Only XOR16
-// crosses a DPP row boundary.
-__device__ __forceinline__ float wave32_sum_xor(float v) {
-  v += __shfl_xor_sync(0xFFFFFFFFull, v, 16);
-  v += pre16_xor<0x168>(v);
-  v += pre16_xor<0x164>(v);
-  v += pre16_xor<0x162>(v);
-  v += pre16_xor<0x161>(v);
-  return v;
-}
+#include "wave_ops.hip"
 
 // =========================================================================
 // 2. Norms, elementwise, fused QK-norm + RoPE + K/native-Vt write
 // =========================================================================
-__device__ __forceinline__ float block_reduce_sum_shfl(float v) {
-  v = wave32_sum_xor(v);
-  __shared__ float sh[8];
-  int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-  if (lane == 0) sh[warp] = v;
-  __syncthreads();
-  float sum = (warp == 0 && lane < 8) ? sh[lane] : 0.f;
-  if (warp == 0) {
-    sum += pre16_xor<0x164>(sum);
-    sum += pre16_xor<0x162>(sum);
-    sum += pre16_xor<0x161>(sum);
-    if (lane == 0) sh[0] = sum;
-  }
-  __syncthreads();
-  return sh[0];
+namespace raw_norm {
+__device__ __forceinline__ __attribute__((convergent))
+float sum(float ss, float* partial) {
+  const int tid = threadIdx.x;
+  float wave = wave32_sum_xor(ss);
+  if ((tid & 31) == 0) partial[tid >> 5] = wave;
+  lc::lds_barrier();
+
+  // Replicate the original wave-zero tree in every wave. Only lane zero
+  // supplies the answer, so the final LDS store and barrier disappear.
+  float v = partial[tid & 7];
+  v += pre16_xor<0x164>(v);
+  v += pre16_xor<0x162>(v);
+  v += pre16_xor<0x161>(v);
+  return __builtin_bit_cast(float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, v)));
 }
 
-// Vectorized float4 RMSNorm (block=256, warp-shuffle reduce -> 2 barriers vs 8!)
+} // namespace raw_norm
+
+__device__ __forceinline__ float block_reduce_sum_shfl(float v) {
+  __shared__ float partial[8];
+  return raw_norm::sum(v, partial);
+}
+
+// Vectorized float4 RMSNorm, 256 threads.
 extern "C" __global__ void rms_norm(const float* __restrict__ x,
                                     const float* __restrict__ w,
                                     float* __restrict__ y, int N, float eps, int mode) {
@@ -269,6 +260,28 @@ extern "C" __global__ void sigmoid_mul(const float* __restrict__ attn,
   if (i < n) { float g = gate[i]; out[i] = attn[i] * (1.0f / (1.0f + expf(-g))); }
 }
 
+namespace r3 {
+// Keep FP32 rounding and prevent reuse across expressions that have
+// different contraction requirements. This emits no GPU instruction.
+__device__ __forceinline__ float keep_f32(float v) {
+  asm("" : "+v"(v));
+  return v;
+}
+} // namespace r3
+
+// Reproduce the stride 64, 32, 16, ... 1 tree in every wave. The first
+// two strides cross waves. Each lane then owns a 4-term partial sum.
+__device__ __forceinline__ __attribute__((convergent)) float qk_squares_128(float val) {
+  static_assert(HD == 128);
+  __shared__ float sh[HD];
+  const int d = threadIdx.x, u = d & 31;
+  sh[d] = val * val;
+  lc::lds_barrier();
+  float v = (sh[u] + sh[u + 64]) + (sh[u + 32] + sh[u + 96]);
+  v = wave32_sum_xor(v);
+  return __builtin_bit_cast(float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, v)));
+}
+
 // FUSED: qk_norm(Q, K) + optional RoPE + K write + NATIVELY TRANSPOSED Vt write!
 // Saves 3 kernel launches per layer (156 launches per forward pass)!
 // grid = T * 34, block = 128. head 0..31 -> Q; head 32..33 -> K + V(native Vt).
@@ -281,8 +294,7 @@ extern "C" __global__ void qk_norm_rope_kv_write(float* __restrict__ q,
                                                  const float* __restrict__ invf,
                                                  const int* __restrict__ pos0p,
                                                  int wphys, int do_rope, float q_scale) {
-  __shared__ float sh[128];
-  __shared__ float vv[128];
+  __shared__ float vv[HD];
   int bid = blockIdx.x;
   int tok = bid / 34;
   int head = bid - tok * 34;
@@ -293,29 +305,22 @@ extern "C" __global__ void qk_norm_rope_kv_write(float* __restrict__ q,
   float* ptr = (head < 32) ? (q + (int64_t)tok * Q_DIM + head * HD)
                            : (k + (int64_t)tok * KV_DIM + (head - 32) * HD);
   float val = ptr[d];
-  sh[d] = val * val;
-  __syncthreads();
-  for (int stride = 64; stride > 0; stride >>= 1) {
-    if (d < stride) sh[d] += sh[d + stride];
-    __syncthreads();
-  }
-  float scale = (head < 32) ? q_scale : 1.0f;
-  float normed = val * (scale / sqrtf(sh[0] * (1.0f / 128.0f) + 1e-5f));
+  float scale = (head < HEADS) ? q_scale : 1.f;
+  float normed = val * (scale / sqrtf(qk_squares_128(val) * (1.f / HD) + 1e-5f));
 
-  if (do_rope == 1) {
-    vv[d] = normed;
-    __syncthreads();
-    float ang = (float)p * invf[d & 63];
-    float c = cosf(ang), s = sinf(ang);
-    float part = vv[d ^ 64];
-    normed = (d >= 64) ? (vv[d] * c + part * s) : (vv[d] * c - part * s);
-  } else if (do_rope == 2) {
-    vv[d] = normed;
-    __syncthreads();
-    float ang = (float)p * invf[d >> 1];
-    float c = cosf(ang), s = sinf(ang);
-    float part = vv[d ^ 1];
-    normed = (d & 1) ? (vv[d] * c + part * s) : (vv[d] * c - part * s);
+  if (do_rope == 1 || do_rope == 2) {
+    const bool adjacent = do_rope == 2;
+    float part;
+    if (adjacent) {
+      part = pre16_xor<0x161>(normed);
+    } else {
+      vv[d] = normed;
+      lc::lds_barrier();
+      part = vv[d ^ 64];
+    }
+    float ang = (float)p * invf[adjacent ? d >> 1 : d & 63];
+    float ca = r3::keep_f32(normed * cosf(ang)), sn = r3::keep_f32(part * sinf(ang));
+    normed = (d & (adjacent ? 1 : 64)) ? ca + sn : ca - sn;
   }
 
   if (head < 32) {
@@ -338,21 +343,16 @@ extern "C" __global__ void qk_norm_rope_kv_write(float* __restrict__ q,
 
 // Full layers have no RoPE. Keep the same 128-lane RMS summation tree
 // for both projection paths and quantize K and V independently per head.
-__device__ __forceinline__ float block_max_128(float x) {
-  __shared__ float waves[4];
-  int d = threadIdx.x;
-  #pragma unroll
-  for (int off = 16; off; off >>= 1)
-    x = fmaxf(x, __shfl_xor_sync(0xffffffffull, x, off));
-  if (!(d & 31)) waves[d >> 5] = x;
-  __syncthreads();
-  float result = fmaxf(fmaxf(waves[0], waves[1]), fmaxf(waves[2], waves[3]));
-  __syncthreads(); // All waves must finish reading before the next reduction.
-  return result;
+__device__ __forceinline__ float wave_abs_max(float v) {
+  v = fabsf(v);
+  v = fmaxf(v, attn_xor16(v));
+  v = fmaxf(v, pre16_xor<0x168>(v));
+  v = fmaxf(v, pre16_xor<0x164>(v));
+  v = fmaxf(v, pre16_xor<0x162>(v));
+  return fmaxf(v, pre16_xor<0x161>(v));
 }
 
-__device__ __forceinline__ int8_t quantize_kv_q8(float val, _Float16* scale) {
-  float amax = block_max_128(fabsf(val));
+__device__ __forceinline__ int8_t quantize_kv_q8(float val, float amax, _Float16* scale) {
   float sc = amax > 0.f ? amax / 127.f : 1.f;
   float inv = amax > 0.f ? 127.f / amax : 0.f;
   if (!threadIdx.x) *scale = (_Float16)sc;
@@ -362,16 +362,9 @@ __device__ __forceinline__ int8_t quantize_kv_q8(float val, _Float16* scale) {
 __device__ __forceinline__ void write_full_q8(
     float* q, float val, float v, int8_t* kpool, int8_t* vtp, _Float16* ks, _Float16* vs,
     const int* ptable, const int* pos0p, float q_scale, int tok, int head) {
-  __shared__ float sh[HD];
   int d = threadIdx.x;
-  sh[d] = val * val;
-  __syncthreads();
-  for (int stride = HD / 2; stride; stride >>= 1) {
-    if (d < stride) sh[d] += sh[d + stride];
-    __syncthreads();
-  }
   float scale = head < HEADS ? q_scale : 1.f;
-  float normed = val * (scale / sqrtf(sh[0] * (1.f / HD) + 1e-5f));
+  float normed = val * (scale / sqrtf(qk_squares_128(val) * (1.f / HD) + 1e-5f));
   if (head < HEADS) {
     q[tok * Q_DIM + head * HD + d] = normed;
     return;
@@ -380,9 +373,16 @@ __device__ __forceinline__ void write_full_q8(
   int64_t page = ptable[pos >> PAGE_SHIFT];
   int64_t key = (page * PAGE_TOKENS + off) * KVH + kv;
   int64_t group = page * KVH + kv;
-  kpool[key * HD + d] = quantize_kv_q8(normed, ks + key);
+  // Disjoint K and V maxima share one publication. No scratch reuse.
+  __shared__ float2 peaks[4];
+  const float2 peak = {wave_abs_max(normed), wave_abs_max(v)};
+  if (!(d & 31)) peaks[d >> 5] = peak;
+  lc::lds_barrier();
+  const float km = fmaxf(fmaxf(peaks[0].x, peaks[1].x), fmaxf(peaks[2].x, peaks[3].x));
+  const float vm = fmaxf(fmaxf(peaks[0].y, peaks[1].y), fmaxf(peaks[2].y, peaks[3].y));
+  kpool[key * HD + d] = quantize_kv_q8(normed, km, ks + key);
   vtp[(group * HD + d) * PAGE_TOKENS + off] =
-      quantize_kv_q8(v, vs + group * PAGE_TOKENS + off);
+      quantize_kv_q8(v, vm, vs + group * PAGE_TOKENS + off);
 }
 
 extern "C" __global__ void __launch_bounds__(128)
@@ -432,7 +432,7 @@ __device__ __forceinline__ float4 fwht512_reg_sh(float4 r, int tid, float4* a4) 
                           : float4{p.x - r.x, p.y - r.y, p.z - r.z, p.w - r.w};
   }
   a4[tid] = r;
-  __syncthreads();
+  lc::lds_barrier();
   #pragma unroll
   for (int st = 0; st < 4; st++) {
     int xord = 8 << st, bit = 32 << st;
@@ -441,7 +441,7 @@ __device__ __forceinline__ float4 fwht512_reg_sh(float4 r, int tid, float4* a4) 
       a4[tid] = {u.x + v.x, u.y + v.y, u.z + v.z, u.w + v.w};
       a4[tid + xord] = {u.x - v.x, u.y - v.y, u.z - v.z, u.w - v.w};
     }
-    __syncthreads();
+    lc::lds_barrier();
   }
   float4 v = a4[tid];
   return {v.x * INV_SQRT_512, v.y * INV_SQRT_512, v.z * INV_SQRT_512, v.w * INV_SQRT_512};
@@ -953,7 +953,7 @@ __device__ __forceinline__ void gemv_q4_nosk_body(const float* __restrict__ z,
   #pragma unroll
   for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFull, acc, off);
   if (lane == 0) sh[rm][ks] = acc;
-  __syncthreads();
+  lc::lds_barrier();
   if (tid < 2 && blockIdx.x * 2 + tid < rows) {
     y[blockIdx.x * 2 + tid] = sh[tid][0] + sh[tid][1] + sh[tid][2] + sh[tid][3];
   }
@@ -1486,14 +1486,16 @@ attention_vt_sk(const float* __restrict__ Q,
   }
 }
 
-namespace r3 {
-// Keep FP32 rounding and prevent reuse across expressions that have
-// different contraction requirements. This emits no GPU instruction.
-__device__ __forceinline__ float keep_f32(float v) {
-  asm("" : "+v"(v));
-  return v;
+// Pick the low or high half of each interleaved K scale pair without a branch.
+__device__ __forceinline__ half8 q8_scale_pack(const _Float16* p, int kv) {
+  const vu4 a = *(const vu4*)p, b = *(const vu4*)(p + 8);
+  const uint32_t sel = kv ? 0x07060302u : 0x05040100u;
+  const vu4 scales = {__builtin_amdgcn_perm(a[1], a[0], sel),
+                      __builtin_amdgcn_perm(a[3], a[2], sel),
+                      __builtin_amdgcn_perm(b[1], b[0], sel),
+                      __builtin_amdgcn_perm(b[3], b[2], sel)};
+  return __builtin_bit_cast(half8, scales);
 }
-} // namespace r3
 
 #include "longctx_attn.hip"
 
@@ -1649,13 +1651,6 @@ attention_vt_pre16(const float* __restrict__ Q,
       for (int d = 0; d < 8; d++) od[d * 16 + c] = accO[d][i] * invl;
     }
   }
-}
-
-// Identity selectors in the opposite 16-lane row give lane ^ 16.
-__device__ __forceinline__ float attn_xor16(float value) {
-  const uint32_t x = __builtin_bit_cast(uint32_t, value);
-  const uint32_t peer = __builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false);
-  return __builtin_bit_cast(float, peer);
 }
 
 // One wave owns a token and the 16 query heads of one KV group. Multiplying
@@ -1836,17 +1831,6 @@ __device__ __forceinline__ __attribute__((convergent)) void q8_tile_barrier() {
   __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
   __builtin_amdgcn_s_barrier();
   __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-}
-
-// Pick the low or high half of each interleaved K scale pair without a branch.
-__device__ __forceinline__ half8 q8_scale_pack(const _Float16* p, int kv) {
-  const vu4 a = *(const vu4*)p, b = *(const vu4*)(p + 8);
-  const uint32_t sel = kv ? 0x07060302u : 0x05040100u;
-  const vu4 scales = {__builtin_amdgcn_perm(a[1], a[0], sel),
-                      __builtin_amdgcn_perm(a[3], a[2], sel),
-                      __builtin_amdgcn_perm(b[1], b[0], sel),
-                      __builtin_amdgcn_perm(b[3], b[2], sel)};
-  return __builtin_bit_cast(half8, scales);
 }
 
 template<bool Split, bool Cooperative = false>
@@ -2207,13 +2191,13 @@ extern "C" __global__ void draft_argmax(const float* __restrict__ scores,
   __shared__ int indices[256];
   vals[l] = best;
   indices[l] = index;
-  __syncthreads();
+  lc::lds_barrier();
   for (int s = 128; s > 0; s >>= 1) {
     if (l < s && (vals[l + s] > vals[l] || (vals[l + s] == vals[l] && indices[l + s] < indices[l]))) {
       vals[l] = vals[l + s];
       indices[l] = indices[l + s];
     }
-    __syncthreads();
+    lc::lds_barrier();
   }
   if (l == 0) {
     ids[row] = indices[0];
@@ -2244,11 +2228,11 @@ extern "C" __global__ void draft_norm_rope(const float* __restrict__ x,
   const float* xr = x + (int64_t)blockIdx.x * 128;
   float v = xr[tid];
   sh[tid] = v * v;
-  __syncthreads();
-  for (int stride = 64; stride > 0; stride >>= 1) { if (tid < stride) sh[tid] += sh[tid + stride]; __syncthreads(); }
+  lc::lds_barrier();
+  for (int stride = 64; stride > 0; stride >>= 1) { if (tid < stride) sh[tid] += sh[tid + stride]; lc::lds_barrier(); }
   float inv = 1.0f / sqrtf(sh[0] * (1.0f / 128.0f) + 1e-5f);
   vv[tid] = v * inv * w[tid];
-  __syncthreads();
+  lc::lds_barrier();
   float ang = (float)(pos0 + tok) * invf[tid & 63];
   float c = cosf(ang), sn = sinf(ang), part = vv[tid ^ 64];
   y[(int64_t)blockIdx.x * 128 + tid] = (tid >= 64) ? (vv[tid] * c + part * sn) : (vv[tid] * c - part * sn);
@@ -2346,7 +2330,7 @@ extern "C" __global__ void draft_att2(const float* __restrict__ q,
   if (lane == 0) { sh_m[warp] = m; sh_z[warp] = z; }
   #pragma unroll
   for (int i = 0; i < 4; i++) sh_y[warp][lane * 4 + i] = y[i];
-  __syncthreads();
+  lc::lds_barrier();
   if (threadIdx.x < 128) {
     int d = threadIdx.x;
     float mm = -INFINITY;
@@ -2485,7 +2469,8 @@ gemm_q4_i8_r128_f16(const int8_t* __restrict__ qa,
   }
 }
 
+#include "prefill_wmma_attn.hip"
 #include "ggml_kernels.hip"
 #include "prefill_fused.hip"
-#include "draft_fast.hip"
 #include "raw_decode.hip"
+#include "draft_fast.hip"

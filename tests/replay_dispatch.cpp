@@ -1,0 +1,661 @@
+// Compile the real forward and draft bodies against a CPU launch recorder.
+// Internal linkage discards unused loader/runtime code. No HIP import library.
+#include "common.h"
+#include "server.h"
+#include "suffix_draft.h"
+#include "sampler.h"
+#include "npz_reader.h"
+#include "weight_delta.h"
+#include "gguf_reader.h"
+#include "safetensors.h"
+#include <algorithm>
+#include <bit>
+#include <climits>
+#include <cmath>
+#include <condition_variable>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <list>
+#include <mutex>
+#include <map>
+#include <stdexcept>
+#include <thread>
+#include <unordered_set>
+
+namespace {
+namespace rdna4 { using namespace ::rdna4; }
+#include "engine.h"
+#include "draft.h"
+
+#define CHECK(c) do { if (!(c)) throw std::runtime_error("line " + std::to_string(__LINE__) + ": " #c); } while (0)
+struct Launch {
+  std::string name;
+  int grid, gy, gz, block;
+  const void* buffer = nullptr;
+  const void* side = nullptr;
+  const void* dst = nullptr;
+  int rows = 0, k = 0;
+  const void* gains = nullptr;
+  int layout = -1;
+  bool operator==(const Launch&) const = default;
+};
+using Trace = std::vector<Launch>;
+Trace trace, capture;
+bool capturing = false;
+int replays = 0;
+
+const void* pointer(void* arg) {
+  const void* p;
+  std::memcpy(&p, arg, sizeof p);
+  return p;
+}
+
+hipError_t record(const char* name, int gx, int gy, int gz, int bx, void** args) {
+  Launch l{name, gx, gy, gz, bx};
+#ifndef REPLAY_V090
+  if (l.name.starts_with("ggml_gemm_pre64_")) {
+    l.buffer = pointer(args[0]);
+    bool fused = l.name.starts_with("ggml_gemm_pre64_direct_silu_") ||
+                 l.name.starts_with("ggml_gemm_pre64_direct_sig_");
+    if (fused) l.side = pointer(args[2]);
+    l.dst = pointer(args[fused ? 3 : 2]);
+    l.rows = *static_cast<int*>(args[4]);
+    l.k = *static_cast<int*>(args[5]);
+  }
+  if (l.name.starts_with("ggml_gemm_v16_")) {
+    const int rows = *static_cast<int*>(args[4]);
+    CHECK(bx == 256 && gx == (rows + 127) / 128 && gy == 1 && gz == *static_cast<int*>(args[6]));
+    if (rows == rdna4::VOCAB) CHECK((l.name == "ggml_gemm_v16_full_IQ4_XS" || l.name == "ggml_gemm_v16_sk_Q4_K") && gz == 1);
+  }
+  if (l.name == "ver16_kv_q8_0") {
+    CHECK(gx == 4 && gy == 1 && gz == 26 && bx == 256);
+    CHECK(pointer(args[4]) == static_cast<const float*>(pointer(args[3])) + 26 * 16 * rdna4::KV_DIM);
+  }
+  if (l.name == "lc_attn_ver16_q8" || l.name == "lc_attn_ver16_slide")
+    CHECK(gx == 64 && gy == 1 && gz == 1 && bx == 512);
+#endif
+  if (l.name == "weight_delta") {
+    l.buffer = pointer(args[1]);
+    l.gains = pointer(args[2]);
+    l.layout = *static_cast<int*>(args[5]);
+  }
+  if (l.name.ends_with("_norm_delta") || l.name.ends_with("_norm_split4"))
+    l.buffer = pointer(args[1]);
+  if (l.name == "draft_gemm_v16_q4_k") l.buffer = pointer(args[2]); // partial destination
+  if (l.name == "prefill_wmma_full_q8" || l.name == "prefill_wmma_slide_f16") {
+    const bool full = l.name == "prefill_wmma_full_q8";
+    l.buffer = pointer(args[full ? 6 : 3]);
+    l.gains = pointer(args[full ? 9 : 4]);  // device position
+    l.layout = *static_cast<int*>(args[full ? 10 : 5]);
+  }
+  if (l.name == "attention_merge_gqa") {
+    l.buffer = pointer(args[0]);
+    l.gains = pointer(args[3]);
+    l.layout = *static_cast<int*>(args[5]);
+  }
+  if (l.name == "draft_qkv16") l.buffer = pointer(args[4]);
+  if (l.name == "draft_qkv_finish" || l.name == "draft_pick_blocks" || l.name == "draft_pick_final")
+    l.buffer = pointer(args[0]);
+  if (l.name == "draft_gate_up16") l.buffer = pointer(args[3]);
+  if (l.name == "draft_out16") {
+    l.buffer = pointer(args[2]);
+    l.layout = int(*static_cast<unsigned*>(args[3]));
+  }
+  if (l.name == "draft_head_iq4_xs") l.buffer = pointer(args[2]);
+  (capturing ? capture : trace).push_back(l);
+  return hipSuccess;
+}
+
+hipError_t begin_capture() {
+  CHECK(!capturing);
+  capture.clear();
+  capturing = true;
+  return hipSuccess;
+}
+hipError_t end_capture(hipGraph_t* g) {
+  CHECK(capturing);
+  capturing = false;
+  *g = reinterpret_cast<hipGraph_t>(&capture);
+  return hipSuccess;
+}
+hipError_t instantiate(hipGraphExec_t* exec, hipGraph_t g) {
+  *exec = reinterpret_cast<hipGraphExec_t>(new Trace(*reinterpret_cast<Trace*>(g)));
+  return hipSuccess;
+}
+hipError_t replay(hipGraphExec_t exec) {
+  ++replays;
+  const auto& graph = *reinterpret_cast<const Trace*>(exec);
+  trace.insert(trace.end(), graph.begin(), graph.end());
+  return hipSuccess;
+}
+
+#define hipFree(...) hipSuccess
+#include "weights.cpp"
+// Engine::launch_kernel receives the name before HIP would resolve a handle.
+#define hipModuleLaunchKernel(...) record(name, gx, gy, gz, bx, args)
+#define hipModuleGetFunction(...) hipSuccess
+#define hipMemsetAsync(...) hipSuccess
+#define hipStreamBeginCapture(...) begin_capture()
+#define hipStreamEndCapture(st, g) end_capture(g)
+#define hipGraphInstantiate(exec, g, ...) instantiate(exec, g)
+#define hipGraphLaunch(exec, st) replay(exec)
+#define hipGraphExecDestroy(exec) (delete reinterpret_cast<Trace*>(exec), hipSuccess)
+#define hipGraphDestroy(...) hipSuccess
+#define hipMemcpyAsync(...) hipSuccess
+#define hipStreamSynchronize(...) hipSuccess
+#define hipEventSynchronize(...) hipSuccess
+#define hipEventElapsedTime(...) hipSuccess
+#define hipEventRecord(...) hipSuccess
+#define hipEventDestroy(...) hipSuccess
+#define hipGetErrorString(...) "CPU recorder"
+#define hipHostFree(...) hipSuccess
+#define hipModuleUnload(...) hipSuccess
+#define hipStreamDestroy(...) hipSuccess
+#include "engine.cpp"
+#include "draft.cpp"
+
+using namespace rdna4;
+int count(std::string_view prefix) {
+  return int(std::count_if(trace.begin(), trace.end(), [&](const Launch& l) { return l.name.starts_with(prefix); }));
+}
+
+void bind_model(Engine& e, const GgufFile& model) {
+  auto bind = [&](const std::string& key) {
+    const auto& t = model.require(key + ".weight");
+    return GgufWeight{nullptr, t.type, int(t.dims.at(1)), int(t.dims.at(0))};
+  };
+  e.weights_.is_gguf = true;
+  e.weights_.g_head = bind("output");
+  for (int i = 0; i < LAYERS; ++i) {
+    auto& l = e.weights_.layers[i];
+    auto p = "blk." + std::to_string(i) + ".";
+    l.g_q = bind(p+"attn_q"); l.g_k = bind(p+"attn_k"); l.g_v = bind(p+"attn_v");
+    l.g_gate = bind(p+"attn_gate"); l.g_o = bind(p+"attn_output");
+    l.g_mlp_gate = bind(p+"ffn_gate"); l.g_mlp_up = bind(p+"ffn_up");
+    l.g_mlp_down = bind(p+"ffn_down");
+  }
+}
+
+// Match each launch to the actual serialized slot in execution order, including
+// consecutive deltas and a possible patch on the final, non-chained down.
+void check_slots(Engine& e, int t) {
+  int boundary = 0, applied = 0;
+  for (size_t i = 0; i < trace.size(); ++i) {
+    const auto& l = trace[i];
+    const bool delta = l.name == "weight_delta";
+    if (!delta && !l.name.ends_with("_norm_split4")) continue;
+    CHECK(boundary < 2*LAYERS);
+    int layer = boundary / 2, branch = boundary % 2;
+    auto slot = e.delta_->slots[layer][branch];
+    CHECK(bool(slot.rank) == delta);
+    if (delta) {
+      CHECK(i > 0 && trace[i-1].name == "sum_partials" && l.grid == t);
+      CHECK(l.gains == e.delta_->data + slot.offset);
+      CHECK(l.layout == (!e.delta_->residual ? 0 : t == 1 ? 1 : 2));
+      CHECK(l.buffer == (t == 1 ? (void*)(branch ? e.d_act_ : e.d_gatedbuf_) : (void*)e.d_zh_));
+      const auto& next = trace.at(i+1);
+      if (boundary == 2*LAYERS-1) CHECK(next.name == "rms_norm_add");
+      else {
+        CHECK(next.name == (t == 1 ? "raw_norm_delta" : "ver16_norm_delta"));
+        CHECK(next.buffer == (branch ? e.d_downbuf_ : e.d_obuf_));
+      }
+      ++applied;
+    } else {
+      CHECK(l.name == (t == 1 ? "raw_norm_split4" : "ver16_norm_split4"));
+      CHECK(l.buffer == e.d_part_);
+    }
+    ++boundary;
+  }
+  CHECK(boundary == 2*LAYERS-1 + int(e.delta_->slots.back()[1].rank != 0));
+  CHECK(count("weight_delta") == applied);
+}
+
+#ifndef REPLAY_V090
+void check_raw(const char* variant) {
+  CHECK(count("lc_attn_dec1_q8") == FULL_LAYERS && count("lc_attn_dec1_slide") == SLIDE_LAYERS);
+  CHECK(count("raw_merge_gate") == LAYERS && count("ggml_sum_silu_f32") == LAYERS);
+  CHECK(count("raw_pair_") == 2*LAYERS && count("raw_input_") == LAYERS);
+  CHECK(count("ggml_gemv_sk_IQ4_XS") >= 1 && count("raw_pick_") == 2);
+  std::map<std::string, int> calls;
+  for (const auto& l : trace) {
+    if (l.name.starts_with("lc_attn_dec1_")) {
+      CHECK(l.grid == (l.name == "lc_attn_dec1_q8" ? 32 : 8));
+      CHECK(l.gy == 1 && l.gz == 1 && l.block == 256);
+    }
+    ++calls[l.name];
+  }
+  std::printf("%s decode1: %zu launches, %zu symbols\n", variant, trace.size(), calls.size());
+  for (const auto& [name, n] : calls)
+    std::printf("  %3d %s\n", n, name.c_str());
+}
+
+bool e2(uint32_t qt) {
+  return qt == GGML_TYPE_IQ3_XXS || qt == GGML_TYPE_IQ3_S || qt == GGML_TYPE_IQ2_S;
+}
+
+// Compare the actual graph against the GGUF's projection order and check the
+// FP32 side operands and packed intermediates on both sides of each fusion.
+void prefill_gemm(Engine& e, WeightDeltaFile& patch) {
+  std::vector<_Float16> packed(256 * INTER);
+  std::vector<float> parts(8 * 16 * INTER);
+  float slots[4]{};
+  e.d_zh_ = packed.data();
+  e.d_part_ = parts.data();
+  e.d_attnbuf_ = slots; e.d_gatebuf_ = slots+1;
+  e.d_m1_ = slots+2; e.d_m2_ = slots+3;
+  auto run = [&](int t) {
+    trace.clear();
+    e.run_forward_body(t, false);
+  };
+  constexpr auto prefix = "ggml_gemm_pre64_direct_";
+  for (int t = 17; t < 256; ++t) {
+    run(t);
+    CHECK(count(prefix) == 0 && count("ggml_gemm_pre64_") == 8 * LAYERS);
+    for (const auto& l : trace)
+      if (l.name.starts_with("ggml_gemm_pre64_")) CHECK(l.block == 256);
+  }
+  for (bool patched : {false, true}) {
+    if (patched) {
+      e.delta_ = std::make_unique<Engine::DeviceDelta>();
+      e.delta_->slots = patch.slots;
+      e.delta_->data = patch.payload.data();
+      e.delta_->residual = patch.residual;
+    }
+    run(256);
+    CHECK(count("weight_delta") == (patched ? 34 : 0));
+    CHECK(count("r3_q8_kv256") == LAYERS);
+    Trace direct;
+    for (const auto& l : trace) if (l.name.starts_with(prefix)) direct.push_back(l);
+    CHECK(direct.size() == 6 * LAYERS);
+    int plain = 0, sig = 0, silu = 0;
+    size_t n = 0;
+    auto check = [&](const GgufWeight& w, const char* op, const void* in,
+                     const void* side = nullptr, const void* out = nullptr) {
+      const auto& l = direct.at(n++);
+      CHECK(l.name == std::string(prefix) + op + ggml_kernel_suffix(w.type));
+      CHECK(l.rows == w.rows && l.k == w.K && l.grid * 64 == w.rows && l.gy == 1 && l.gz == 1);
+      CHECK(l.buffer == in && l.side == side);
+      if (side) CHECK(l.dst == out);
+      bool small = e2(w.type);
+      CHECK(l.block == (small ? 128 : 256));
+      return int(small);
+    };
+    for (const auto& l : e.weights_.layers) {
+      plain += check(l.g_q, "", e.d_zh_);
+      sig += check(l.g_gate, "sig_", e.d_zh_, e.d_attnbuf_, e.d_gatebuf_);
+      plain += check(l.g_o, "", e.d_gatebuf_);
+      plain += check(l.g_mlp_gate, "", e.d_zh_);
+      silu += check(l.g_mlp_up, "silu_", e.d_zh_, e.d_m1_, e.d_m2_);
+      plain += check(l.g_mlp_down, "", e.d_m2_);
+    }
+    CHECK(plain == 121);
+    CHECK(silu == 38 && sig == 15);
+    std::printf("PASS T=256 patch=%d: %zu direct, 128-thread plain=%d silu=%d sig=%d, 256-thread=%zu\n",
+                patched, n, plain, silu, sig, n-plain-silu-sig);
+    if (!patched) {
+      auto direct_run = trace;
+      e.ensure_graphs();
+      CHECK(*reinterpret_cast<Trace*>(e.graph_pre256_) == direct_run);
+      e.destroy_graphs();
+    }
+    e.delta_.reset();
+  }
+
+  // A broken attention chain may still pack a whole FFN. A partial down
+  // projection must in turn disable that layer's SiLU packing.
+  auto& layer = e.weights_.layers.front();
+  const auto old_k = layer.g_k.type;
+  layer.g_k.type = GGML_TYPE_Q4_K;
+  run(256);
+  CHECK(count("ggml_gemm_pre64_direct_sig_") == 0);
+  CHECK(count("ggml_gemm_pre64_direct_silu_") == LAYERS);
+  --layer.g_mlp_down.rows;
+  run(256);
+  CHECK(count("ggml_gemm_pre64_direct_silu_") == LAYERS-1);
+  ++layer.g_mlp_down.rows;
+  layer.g_k.type = old_k;
+
+  int cases = 0;
+  for (uint32_t qt : {8,42,10,11,12,13,14,16,17,22,18,21,19,29,23})
+  for (int t : {17,64,255,256,257,512})
+  for (int rows : {64,256,511,512,576,4096,6656,19968,202048})
+  for (int k : {256,257,512,4096,6656,19968})
+  for (bool pack : {false,true}) {
+    trace.clear();
+    e.run_gguf_linear({nullptr,qt,rows,k}, nullptr, nullptr, t, true, 2, pack ? packed.data() : nullptr);
+    bool full = pack && t == 256 && rows % 64 == 0 && k % 256 == 0 && (rows > 512 || k == 256);
+    CHECK(trace.at(0).name.starts_with(prefix) == full);
+    CHECK(trace.at(0).block == (full && e2(qt) ? 128 : 256));
+    ++cases;
+  }
+  std::printf("PASS graph capture, T=17..255, mixed chain and %d packed/plain dispatch cases\n", cases);
+  e.d_zh_ = nullptr;
+  e.d_part_ = e.d_attnbuf_ = e.d_gatebuf_ = e.d_m1_ = e.d_m2_ = nullptr;
+}
+
+void prefill_attention(Engine& e) {
+  float output, partials;
+  int device_pos = 0, host_pos = 0;
+  e.d_attnbuf_ = &output;
+  e.d_attn_acc_ = &partials;
+  e.d_pos_ = &device_pos;
+  e.h_pos_[0] = &host_pos;
+  e.ensure_graphs();
+  auto check = [&](int t) {
+    CHECK(count("prefill_wmma_slide_f16") == SLIDE_LAYERS);
+    CHECK(count("prefill_wmma_full_q8") == FULL_LAYERS);
+    CHECK(count("attention_merge_gqa") == FULL_LAYERS);
+    int layer = 0;
+    for (size_t i = 0; i < trace.size(); ++i) {
+      const auto& l = trace[i];
+      if (!l.name.starts_with("prefill_wmma_")) continue;
+      const bool full = is_full_layer(layer++);
+      CHECK(l.name == (full ? "prefill_wmma_full_q8" : "prefill_wmma_slide_f16"));
+      CHECK(l.grid == 2*((t+15)/16) && l.block == 512 && l.gz == 1);
+      CHECK(l.gains == &device_pos && l.layout == t);
+      CHECK(l.buffer == (full ? &partials : &output));
+      CHECK(l.gy == (full ? int(std::bit_floor(unsigned(512/t))) : 1));
+      if (full) {
+        const auto& merge = trace.at(i+1);
+        CHECK(merge.name == "attention_merge_gqa" && merge.layout == l.gy);
+        CHECK(merge.grid == t*HEADS && merge.block == HD);
+        CHECK(merge.buffer == &partials && merge.gains == &output);
+      }
+    }
+    CHECK(layer == LAYERS);
+  };
+  for (int t = 17; t <= 256; ++t) {
+    trace.clear();
+    replays = 0;
+    e.submit_prefill(0, 81920, t);
+    CHECK(host_pos == 81920 && replays == (t == 256));
+    check(t);
+  }
+  const auto captured = trace;
+  for (int pos : {0, 17, 2040, 16384, 145408}) {
+    trace.clear();
+    e.submit_prefill(0, pos, 256);
+    CHECK(trace == captured && host_pos == pos);
+  }
+  e.destroy_graphs();
+  trace.clear();
+  e.run_forward_body(256, false);
+  CHECK(trace == captured);
+  // The ternary projection path has the same KVPool and attention ABI.
+  e.weights_.is_gguf = false;
+  for (auto& layer : e.weights_.layers) {
+    auto shape = [](auto& w, int rows, int k) { w.rows = rows; w.K = k; };
+    shape(layer.q_proj, Q_DIM, H); shape(layer.gate_proj, Q_DIM, H);
+    shape(layer.k_proj, KV_DIM, H); shape(layer.v_proj, KV_DIM, H);
+    shape(layer.o_proj, H, Q_DIM);
+    shape(layer.mlp_gate, INTER, H); shape(layer.mlp_up, INTER, H);
+    shape(layer.mlp_down, H, INTER);
+  }
+  for (int t : {17, 32, 63, 256}) {
+    trace.clear();
+    e.run_forward_body(t, false);
+    check(t);
+  }
+  e.weights_.is_gguf = true;
+  e.d_attnbuf_ = e.d_attn_acc_ = nullptr;
+  e.d_pos_ = e.h_pos_[0] = nullptr;
+  std::puts("prefill 17..256: 39 ring, 13 paged, 13 merges, graph replay matches eager, ternary shapes pass");
+}
+#endif
+
+void teacher(Engine& e, WeightDeltaFile& patch) {
+  std::vector<float> parts(8 * 16 * INTER);
+  float markers[6]{};
+  _Float16 half{};
+  e.d_part_ = parts.data();
+  e.d_gatedbuf_ = markers; e.d_act_ = markers+1; e.d_zh_ = &half;
+  e.d_obuf_ = markers+2; e.d_downbuf_ = markers+3; e.d_x_ = markers+4;
+#ifndef REPLAY_V090
+  prefill_attention(e);
+#endif
+  auto run = [&](int t, bool taps, bool grouped = true) {
+    e.d_draft_feats_ = taps ? markers+5 : nullptr;
+    trace.clear();
+    e.run_forward_body(t, grouped);
+    if (t == 16) e.run_head_t16(); else e.run_head_t1(t);
+    CHECK(count("capture_feat") == (taps ? 5 : 0));
+    return int(trace.size());
+  };
+  CHECK(run(1, false) == 631);
+#ifndef REPLAY_V090
+  check_raw("base");
+#endif
+#ifdef REPLAY_V090
+  CHECK(run(16, false) == 736);
+#else
+  auto check_verify = [&] {
+    CHECK(count("ggml_gemm_v16_full_IQ3_XXS") == 61 && count("ggml_gemm_v16_full_IQ3_S") == 65);
+    CHECK(count("ggml_gemm_v16_full_IQ2_S") == 48 && count("ggml_gemm_v16_full_IQ4_XS") == 9);
+    CHECK(count("ggml_gemm_v16_sk_") == 0 && count("ggml_gemm_v16_full_Q8_0") == 0);
+    CHECK(count("ver16_kv_q8_0") == LAYERS && count("ver16_qk_write") == LAYERS);
+    CHECK(count("lc_attn_ver16_q8") == FULL_LAYERS && count("lc_attn_ver16_slide") == SLIDE_LAYERS);
+    CHECK(count("draft_argmax") == 0 && count("raw_pick_") == 2);
+    const auto& first = trace.at(trace.size()-2);
+    const auto& last = trace.back();
+    CHECK(first.name == "raw_pick_blocks" && first.grid == 198 && first.gy == 16 && first.block == 256);
+    CHECK(last.name == "raw_pick_final" && last.grid == 1 && last.gy == 16 && last.block == 256);
+  };
+  const int base = run(16, false);
+  CHECK(base == 736 - LAYERS + 1);
+  check_verify();
+  const int base_taps = run(16, true);
+  CHECK(base_taps == base + 5);
+  check_verify();
+  std::printf("Base verify16 without/with taps: %d/%d\n", base, base_taps);
+#endif
+  e.delta_ = std::make_unique<Engine::DeviceDelta>();
+  e.delta_->slots = patch.slots;
+  e.delta_->data = patch.payload.data();
+  e.delta_->residual = patch.residual;
+
+  // The prefill-tail switch takes the original ungrouped forward route.
+  // Invoke the same head separately for an apples-to-apples kernel count.
+  int old = run(16, true, false);
+  CHECK(count("weight_delta") == 34 && count("ver16_") == 0);
+  int verify = run(16, true);
+  std::printf("verify16 with taps + delta: ungrouped %d, selected %d\n", old, verify);
+#ifdef REPLAY_V090
+  CHECK(old == verify);
+  std::printf("v0.9.0 patched decode1: %d\n", run(1, false));
+#else
+  check_verify();
+  check_slots(e, 16);
+  CHECK(count("ver16_qk_write") == 52 && count("ver16_merge_gate") == 52);
+  CHECK(count("ver16_norm_split4") == 69 && count("ver16_norm_delta") == 34);
+  CHECK(count("weight_delta") == 34 && count("ggml_sum_silu_f16") == 52);
+  CHECK(count("sum_partials") == 35 && count("f32_to_f16_plain") == 2);
+  // Separate the historical grouped comparison from actual dispatch totals.
+  // Per layer: 4 separate QKVG sums -> 1, two FFN sums + SiLU -> 1.
+  // The ungrouped path also uses the new two-pass head. Remove its extra
+  // pick launch when reconstructing the original W1-A comparison.
+  int grouped = old - 1 - 5*LAYERS - count("weight_delta");
+  int consumers = grouped - count("ver16_qk_write") - count("ver16_merge_gate") -
+                  3*count("ver16_norm_split4");
+  int w1 = consumers - 2*34 + 34;
+  CHECK(grouped == 1154 && consumers == 843 && w1 == 809);
+  CHECK(verify == w1 - LAYERS + 1 && verify == 758);
+  const int patched = run(16, false);
+  CHECK(patched == 753);
+  check_verify();
+  check_slots(e, 16);
+  std::printf("v1 verify16 without/with taps: %d/%d (W1-A %d minus 52 K/V launches plus 1 pick)\n",
+              patched, verify, w1);
+  std::puts("256-thread IQ3_XXS/IQ3_S/IQ2_S and IQ4_XS, 52 K/V pairs, 13 full + 39 sliding, 34 delta boundaries");
+  for (bool taps : {false, true}) {
+    int n = run(1, taps);
+    check_slots(e, 1);
+    CHECK(count("raw_pair_") == 104 && count("raw_input_") == 52);
+    CHECK(count("raw_norm_split4") == 69 && count("raw_norm_delta") == 34);
+    CHECK(n == (taps ? 703 : 699));
+    if (!taps) check_raw("patched v1");
+    std::printf("patched decode1 taps=%d: %d (104 pairs, 52 input fusions)\n", taps, n);
+  }
+  // The shipped patch pairs its branches. Exercise asymmetric O-only and
+  // down-only layers, residual layouts 1/2 and the unchained last down too.
+  e.delta_->residual = true;
+  e.delta_->slots = {};
+  for (int i : {0,51}) e.delta_->slots[i] = {DeltaSlot{8,1},DeltaSlot{12,1}};
+  e.delta_->slots[1][0] = {16,1};
+  e.delta_->slots[2][1] = {20,1};
+  for (int t : {1,16}) {
+    run(t, true);
+    check_slots(e, t);
+    CHECK(count("weight_delta") == 6);
+  }
+  e.weights_.layers[7].g_k.type = GGML_TYPE_Q4_K;
+  run(1, false);
+  CHECK(count("raw_pair_") == 102 && count("ggml_sum_qkvg") == 1);
+  check_slots(e, 1);
+  run(16, false);
+  CHECK(count("ver16_kv_q8_0") == 51 && count("ggml_gemm_v16_full_Q8_0") == 1);
+  check_slots(e, 16);
+#endif
+  e.delta_.reset();
+  e.d_draft_feats_ = nullptr;
+  e.d_part_ = e.d_x_ = e.d_obuf_ = e.d_downbuf_ = e.d_act_ = e.d_gatedbuf_ = nullptr;
+  e.d_zh_ = nullptr;
+}
+
+void drafter(Engine& e) {
+  DFlashDraft d;
+  auto linear = [](int rows, int k, DraftLinear::Format fmt = DraftLinear::Q4_K) {
+    return DraftLinear{fmt, nullptr, nullptr, rows, k};
+  };
+  d.fc_ = linear(H, 5*H);
+  for (auto& l : d.layers_) {
+    l.q = linear(Q_DIM, H);
+    l.k = l.v = linear(1024, H);
+    l.o = linear(H, Q_DIM);
+    l.gate = l.up = linear(INTER, H);
+    l.down = linear(H, INTER);
+    l.attn_conv_proj = l.ffn_conv_proj = linear(1664, H, DraftLinear::BF16);
+  }
+  std::vector<float> parts(4*16*INTER);
+  d.d_part_ = parts.data();
+  std::vector<float> logits(16*VOCAB);
+  e.d_logits_batch_ = logits.data();
+  // Real outputs must be distinct from both nullptr (leave split planes)
+  // and d_part_ (the v0.9.0 sentinel). The recorder never reads tensor data.
+  float outputs[8]{};
+  d.d_dd_ = outputs; d.d_denc_ = outputs+1; d.d_dencn_ = outputs+2;
+  d.d_dq_ = outputs+3; d.d_dout_ = outputs+4; d.d_dm1_ = outputs+5;
+  d.d_dkraw_ = outputs+6; d.d_dvraw_ = outputs+7;
+  int pos[2]{};
+  for (int i = 0; i < 2; ++i) d.h_pos_[i] = pos+i;
+  d.ready_ = true;
+  d.ensure_graphs(e);
+  trace.clear();
+  d.run_propose_body(e);
+  CHECK(trace == *reinterpret_cast<Trace*>(d.graph_propose_));
+  std::printf("GGUF propose15: %zu kernel nodes\n", trace.size());
+  CHECK(count("draft_bf16_sum13") == 10);
+#ifdef REPLAY_V090
+  CHECK(count("draft_gemm_v16_q4_k") == 35);
+  CHECK(trace.size() == 129 && count("sum_partials") == 15);
+#else
+  CHECK(trace.size() == 89 && count("sum_partials") == 0);
+  CHECK(count("draft_gemm_v16_q4_k") == 0 && count("draft_qkv16") == 5 && count("draft_qkv_finish") == 5);
+  CHECK(count("draft_gate_up16") == 5 && count("draft_out16") == 10 && count("draft_att_half") == 5);
+  CHECK(count("ggml_sum_silu_f16") == 5 && count("draft_sum_conv_add") == 10);
+  auto check = [&](size_t i, const char* name, int x, int y, int z, int threads) {
+    const auto& l = trace.at(i);
+    CHECK(l.name == name && l.grid == x && l.gy == y && l.gz == z && l.block == threads);
+  };
+  for (size_t i = 0; i < trace.size(); ++i) {
+    const auto& l = trace[i];
+    if (l.name == "draft_qkv16") {
+      check(i, "draft_qkv16", 672, 1, 1, 256);
+      check(i+1, "draft_qkv_finish", 48, 16, 1, 128);
+      check(i+2, "draft_att_half", 256, 1, 1, 256);
+      CHECK(l.buffer == logits.data() && trace[i+1].buffer == logits.data());
+    }
+    if (l.name == "draft_sum_conv_add") {
+      CHECK(l.grid * l.block == H && l.gy == 4 && l.gz == 1);
+      check(i-1, "draft_out16", H/128, 1, 8, 256);
+      CHECK(trace[i-1].buffer == d.d_part_);
+      CHECK(trace[i-1].layout == (trace[i-2].name == "draft_att_half" ? 16 : 78));
+    }
+    if (l.name == "ggml_sum_silu_f16") {
+      check(i-1, "draft_gate_up16", INTER/128, 1, 4, 256);
+      CHECK(trace[i-1].buffer == d.d_part_);
+    }
+  }
+  check(85, "draft_head_rms", 15, 1, 1, 256);
+  check(86, "draft_head_iq4_xs", 1579, 1, 1, 256);
+  check(87, "draft_pick_blocks", 198, 15, 1, 256);
+  check(88, "draft_pick_final", 15, 1, 1, 256);
+  CHECK(trace[86].buffer == logits.data() && trace[87].buffer == logits.data() && trace[88].buffer == parts.data());
+  auto saved = e.weights_.g_head.type;
+  e.weights_.g_head.type = GGML_TYPE_Q4_K;
+  trace.clear();
+  d.run_propose_body(e);
+  CHECK(count("draft_head_") == 0 && count("ggml_gemm_v16_sk_Q4_K") == 1 && count("draft_argmax") == 1);
+  e.weights_.g_head.type = saved;
+#endif
+  for (int t = 1; t <= 256; ++t) {
+    trace.clear();
+    d.run_inject_body(e, t);
+    const auto expected = trace;
+    trace.clear();
+    replays = 0;
+    d.inject(e, 2063, t);
+    CHECK(trace == expected);
+    CHECK(pos[(d.h2d_slot_-1)&1] == 2063);
+#ifdef REPLAY_V090
+    CHECK(replays == int(t == 1 || t == 16 || t == 256));
+#else
+    CHECK(replays == int(t <= 16 || t == 256));
+    CHECK(trace.size() == (t == 1 ? 23 : t <= 16 ? 25 : 24));
+    CHECK(count("draft_sum_store") == 5 && count("draft_sum_rope") == 5);
+    for (const auto& l : trace) {
+      if (l.name == "draft_sum_store" || l.name == "draft_sum_rope")
+        CHECK(l.grid * l.block == t*1024);
+    }
+#endif
+    if (t <= 2 || t == 16 || t == 256)
+      std::printf("inject(%d): %zu kernel nodes, %d graph submissions\n", t, trace.size(), replays);
+  }
+  d.destroy_graphs();
+  d.destroy_graphs();
+#ifndef REPLAY_V090
+  // After graph teardown use the direct path, including at a captured width.
+  trace.clear();
+  replays = 0;
+  d.inject(e, 2063, 7);
+  CHECK(!replays && trace.size() == 25);
+  // At max_t=16 there must be no aliasing/double destruction of the last graph.
+  d.maxt_ = 16;
+  d.ensure_graphs(e);
+  CHECK(!d.graph_inject_max_ && d.graph_inject_.back());
+  d.destroy_graphs();
+#endif
+  e.d_logits_batch_ = nullptr;
+}
+int run(int argc, char** argv) {
+  CHECK(argc == 3);
+  GgufFile model;
+  std::string error;
+  if (!model.open(argv[1], &error)) throw std::runtime_error(error);
+  auto patch = read_weight_delta(argv[2], argv[1]);
+  Engine e;
+  bind_model(e, model);
+#ifndef REPLAY_V090
+  prefill_gemm(e, patch);
+#endif
+  teacher(e, patch);
+  drafter(e);
+  std::puts("PASS CPU dispatch replay");
+  return 0;
+}
+} // namespace
+
+int main(int argc, char** argv) {
+  try { return run(argc, argv); }
+  catch (const std::exception& e) { std::fprintf(stderr, "FAIL %s\n", e.what()); return 1; }
+}

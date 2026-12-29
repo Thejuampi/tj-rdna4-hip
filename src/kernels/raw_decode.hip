@@ -7,31 +7,16 @@ __device__ __forceinline__ float squares(float4 v) {
   return fmaf(v.w, v.w, fmaf(v.z, v.z, xy));
 }
 
-__device__ __forceinline__ __attribute__((convergent))
-float sum(float ss, float* partial) {
-  const int tid = threadIdx.x;
-  float wave = wave32_sum_xor(ss);
-  if ((tid & 31) == 0) partial[tid >> 5] = wave;
-  lc::lds_barrier();
-
-  // Replicate the original wave-zero tree in every wave. Only lane zero
-  // supplies the answer, so the final LDS store and barrier disappear.
-  float v = partial[tid & 7];
-  v += pre16_xor<0x164>(v);
-  v += pre16_xor<0x162>(v);
-  v += pre16_xor<0x161>(v);
-  return __builtin_bit_cast(float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, v)));
-}
-
-// Keep the one-token kernel below independent. Inlining a shared T=1/16
-// specialization adds branches and waits to the captured decode1 graph.
-__device__ __forceinline__ void verify_split4(float* __restrict__ x, const float* __restrict__ src,
-                                              const float* __restrict__ post, const float* __restrict__ pre,
-                                              r3::half4* __restrict__ out4) {
-  constexpr int T = 16;
+// Specialize away both the split loop and output type at compile time.
+// A patched row already contains sum_partials followed by weight_delta.
+template<int T, int Splits, class Out4>
+__device__ __forceinline__ void finish(float* __restrict__ x, const float* __restrict__ src,
+                                        const float* __restrict__ post, const float* __restrict__ pre,
+                                        Out4* __restrict__ out4) {
+  static_assert((T == 1 || T == 16) && (Splits == 1 || Splits == 4));
   static_assert(H_DIM == 6656);
   constexpr int n4 = H_DIM / 4, items = (n4 + 255) / 256;
-  const int base = blockIdx.x * n4;
+  const int base = T == 1 ? 0 : blockIdx.x * n4;
   const auto* s4 = reinterpret_cast<const float4*>(src) + base;
   const auto* post4 = reinterpret_cast<const float4*>(post);
   const auto* pre4 = reinterpret_cast<const float4*>(pre);
@@ -47,7 +32,7 @@ __device__ __forceinline__ void verify_split4(float* __restrict__ x, const float
       float4 v = s4[i];
       // Same initialization and ordered FP32 additions as sum_partials.
       #pragma unroll
-      for (int s = 1; s < 4; ++s) {
+      for (int s = 1; s < Splits; ++s) {
         float4 p = s4[i + s * T * n4];
         v.x += p.x; v.y += p.y; v.z += p.z; v.w += p.w;
       }
@@ -86,14 +71,20 @@ __device__ __forceinline__ void verify_split4(float* __restrict__ x, const float
       float4 v = values[j], w = scale[j];
       float4 z = {v.x * norm * (1.f + w.x), v.y * norm * (1.f + w.y),
                   v.z * norm * (1.f + w.z), v.w * norm * (1.f + w.w)};
-      // Materialize the four FP32 products before f32_to_f16_plain's rounding.
-      out4[base + i] = {(_Float16)r3::keep_f32(z.x), (_Float16)r3::keep_f32(z.y),
-                        (_Float16)r3::keep_f32(z.z), (_Float16)r3::keep_f32(z.w)};
+      if constexpr (T == 16) {
+        // Round to FP32 before f32_to_f16_plain's conversion.
+        out4[base + i] = {(_Float16)r3::keep_f32(z.x), (_Float16)r3::keep_f32(z.y),
+                          (_Float16)r3::keep_f32(z.z), (_Float16)r3::keep_f32(z.w)};
+      } else {
+        out4[i] = z;
+      }
     }
   }
 }
 } // namespace raw_norm
 
+// Keep the one-token fast path independent. Inlining the common helper
+// changes branches and waits on the original 631-launch graph.
 extern "C" __global__ void __launch_bounds__(256)
 raw_norm_split4(float* __restrict__ x, const float* __restrict__ src,
                 const float* __restrict__ post, const float* __restrict__ pre,
@@ -162,10 +153,22 @@ raw_norm_split4(float* __restrict__ x, const float* __restrict__ src,
 extern "C" __global__ void __launch_bounds__(256)
 ver16_norm_split4(float* __restrict__ x, const float* __restrict__ src,
                   const float* __restrict__ post, const float* __restrict__ pre, r3::half4* __restrict__ out) {
-  raw_norm::verify_split4(x, src, post, pre, out);
+  raw_norm::finish<16, 4>(x, src, post, pre, out);
 }
 
-// T=1 argmax. Every lane, wave and block covers a contiguous interval of
+extern "C" __global__ void __launch_bounds__(256)
+raw_norm_delta(float* __restrict__ x, const float* __restrict__ src,
+               const float* __restrict__ post, const float* __restrict__ pre, float4* __restrict__ out) {
+  raw_norm::finish<1, 1>(x, src, post, pre, out);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+ver16_norm_delta(float* __restrict__ x, const float* __restrict__ src,
+                 const float* __restrict__ post, const float* __restrict__ pre, r3::half4* __restrict__ out) {
+  raw_norm::finish<16, 1>(x, src, post, pre, out);
+}
+
+// One argmax per grid row. Every lane, wave and block covers a contiguous interval of
 // increasing IDs. The first lane matching the maximum wins all ties.
 namespace raw_pick {
 struct alignas(8) Pick {
@@ -179,24 +182,30 @@ struct alignas(8) Pick {
 template<bool Final>
 __device__ __forceinline__ void reduce(Pick p, Pick* parts, int* ids, float* values) {
   const int tid = threadIdx.x;
-  __shared__ float scores[8];
-  __shared__ int indices[8];
-  float m = softmax_row_max(p.score);
-  m = fmaxf(m, attn_xor16(m));
+  // visit() discards NaNs. Maximum needs no NaN repair on the shuffle
+  // results. Read both fields of the winning lane with one LDS load.
+  __shared__ uint64_t winners[8];
+  auto max8 = [](float v) {
+    v = __builtin_elementwise_maximum(v, pre16_xor<0x161>(v));
+    v = __builtin_elementwise_maximum(v, pre16_xor<0x162>(v));
+    return __builtin_elementwise_maximum(v, pre16_xor<0x164>(v));
+  };
+  float m = max8(p.score);
+  m = __builtin_elementwise_maximum(m, pre16_xor<0x168>(m));
+  m = __builtin_elementwise_maximum(m, attn_xor16(m));
   const int first = __ffs((unsigned)__ballot(p.score == m)) - 1;
   if ((tid & 31) == first) {
-    scores[tid >> 5] = p.score;  // Keep the selected score's original zero sign.
-    indices[tid >> 5] = p.id;
+    winners[tid >> 5] = __builtin_bit_cast(uint64_t, p); // Preserve signed zero.
   }
   lc::lds_barrier();
   if (tid < 32) {
-    float v = scores[tid & 7];
-    float top = fmaxf(v, pre16_xor<0x161>(v));
-    top = fmaxf(top, pre16_xor<0x162>(top));
-    top = fmaxf(top, pre16_xor<0x164>(top));
-    int winner = __ffs((unsigned)__ballot(v == top)) - 1;
+    uint64_t pair = winners[tid & 7];
+    asm("" : "+v"(pair)); // Keep the ID load out of the final divergent branch.
+    Pick w = __builtin_bit_cast(Pick, pair);
+    float v = w.score;
+    int winner = __ffs((unsigned)__ballot(v == max8(v))) - 1;
     if (tid == winner) {
-      int id = indices[tid & 7];
+      int id = w.id;
       if constexpr (Final) {
         ids[0] = id;
         values[0] = v;
@@ -211,6 +220,8 @@ __device__ __forceinline__ void reduce(Pick p, Pick* parts, int* ids, float* val
 // The graph launches ceil(n/1024) groups of 256, then one group of 256.
 extern "C" __global__ void __launch_bounds__(256)
 raw_pick_blocks(const float* __restrict__ scores, raw_pick::Pick* __restrict__ parts, int n) {
+  scores += blockIdx.y * n;
+  parts += blockIdx.y * gridDim.x;
   int i = 1024 * blockIdx.x + 4 * threadIdx.x;
   raw_pick::Pick p{};
   if (i + 3 < n) {
@@ -228,9 +239,117 @@ raw_pick_blocks(const float* __restrict__ scores, raw_pick::Pick* __restrict__ p
 extern "C" __global__ void __launch_bounds__(256)
 raw_pick_final(const raw_pick::Pick* __restrict__ parts, int* __restrict__ ids,
                float* __restrict__ values, int blocks) {
+  parts += blockIdx.y * blocks;
   raw_pick::Pick p{};
   if (threadIdx.x < blocks) p = parts[threadIdx.x];
-  raw_pick::reduce<true>(p, nullptr, ids, values);
+  raw_pick::reduce<true>(p, nullptr, ids + blockIdx.y, values + blockIdx.y);
+}
+
+#include "../sample_topk.h"
+
+// Sampled verify16 only. Each tile keeps its best 129 entries. No discarded
+// entry can reach global rank 129, so the second pass sees the exact cutoff.
+namespace rdna4::topk {
+struct Scratch {
+  unsigned bins[8][257]; // stripe hot exponent buckets across LDS banks
+  unsigned waves[8];
+  Bucket chosen;
+  unsigned cursor;
+};
+
+template<int N>
+struct Histogram {
+  Scratch* s;
+  uint64_t keys[N];
+
+  __device__ __forceinline__ Bucket operator()(Cut cut, int shift, unsigned rank) {
+    const unsigned tid = threadIdx.x, lane = tid & 31;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) s->bins[i][tid] = 0;
+    lc::lds_barrier();
+    #pragma unroll
+    for (int j = 0; j < N; ++j) {
+      if (cut.matches(keys[j]))
+        atomicAdd(&s->bins[tid & 7][(keys[j] >> shift) & 255], 1u);
+    }
+    lc::lds_barrier();
+    // One lane per byte value, high to low. The two-level scan gives the
+    // number of strictly better keys before this bin.
+    const unsigned digit = 255 - tid;
+    unsigned count = 0;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) count += s->bins[i][digit];
+    unsigned sum = count;
+    #pragma unroll
+    for (unsigned d = 1; d < 32; d <<= 1) {
+      const unsigned prev = __shfl_up_sync(0xffffffffull, sum, d);
+      if (lane >= d) sum += prev;
+    }
+    if (lane == 31) s->waves[tid >> 5] = sum;
+    lc::lds_barrier();
+    unsigned above = sum - count;
+    #pragma unroll
+    for (int i = 0; i < 7; ++i)
+      if ((tid >> 5) > i) above += s->waves[i];
+    if (above < rank && rank <= above + count) s->chosen = {digit, above, count};
+    lc::lds_barrier();
+    return s->chosen;
+  }
+};
+
+template<bool Final>
+__device__ __forceinline__ void extract(const float* raw, Entry* parts, Batch* out) {
+  constexpr int n = Final ? tiles * keep : tile;
+  constexpr int items = (n + threads - 1) / threads;
+  static_assert(items <= 32);
+  const int tid = threadIdx.x, row = blockIdx.y, start = blockIdx.x * tile;
+  __shared__ Scratch s;
+  if (!tid) s.cursor = 0;
+  Histogram<items> hist;
+  hist.s = &s;
+  #pragma unroll
+  for (int j = 0; j < items; ++j) {
+    const int i = tid + j * threads;
+    uint64_t k = 0; // padding sorts below every real key, including -inf
+    if constexpr (Final) {
+      if (i < n) {
+        Entry e = parts[row * n + i];
+        k = key(e.raw, e.id);
+      }
+    } else {
+      if (start + i < VOCAB) k = key(raw[row * VOCAB + start + i], start + i);
+    }
+    hist.keys[j] = k;
+  }
+  const Cut cut = select(hist);
+  // Order within the compact list is immaterial. The host restores token-ID
+  // order before the original Sampler applies its FP32-softcapped tie break.
+  unsigned selected = 0;
+  #pragma unroll
+  for (int j = 0; j < items; ++j) {
+    if (cut.take(hist.keys[j], Final)) selected |= 1u << j;
+    if constexpr (Final) {
+      if (cut.matches(hist.keys[j])) out->row[row].excluded = parts[row * n + tid + j * threads].raw;
+    }
+  }
+  unsigned dst = selected ? atomicAdd(&s.cursor, unsigned(__popc(selected))) : 0;
+  while (selected) {
+    const int i = tid + (__ffs(selected) - 1) * threads;
+    if constexpr (Final) out->row[row].store(dst++, parts[row * n + i]);
+    else parts[(row * tiles + blockIdx.x) * keep + dst++] = {raw[row * VOCAB + start + i], start + i};
+    selected &= selected - 1;
+  }
+}
+} // namespace rdna4::topk
+
+extern "C" __global__ void __launch_bounds__(256)
+sample_top128_tiles(const float* raw, rdna4::topk::Entry* parts) {
+  rdna4::topk::extract<false>(raw, parts, nullptr);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+sample_top128_rows(rdna4::topk::Entry* parts, rdna4::topk::Batch* out) {
+  rdna4::topk::extract<true>(nullptr, parts, out);
 }
 
 // Consume the ordered Q[4], K[26], V[26] and gate[4] split planes directly.
@@ -264,22 +383,11 @@ __device__ __forceinline__ void finish(
   if constexpr (Full) {
     write_full_q8(q, val, v, fk, fv, ks, vs, pt, pos, qs, 0, head);
   } else {
-    // Replicate the original stride 64, 32, 16, 8, 4, 2, 1 tree in each wave.
-    __shared__ float sh[HD];
-    sh[d] = val * val;
-    lc::lds_barrier();
-    int u = d & 31;
-    float ss = (sh[u] + sh[u + 64]) + (sh[u + 32] + sh[u + 96]);
-    ss += attn_xor16(ss);
-    ss += pre16_xor<0x168>(ss);
-    ss += pre16_xor<0x164>(ss);
-    ss += pre16_xor<0x162>(ss);
-    ss += pre16_xor<0x161>(ss);
-    ss = __builtin_bit_cast(float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, ss)));
+    float ss = qk_squares_128(val);
     float scale = query ? qs : 1.f;
     float n = val * (scale / sqrtf(ss * (1.f / HD) + 1e-5f));
     float a = (float)*pos * invf[d >> 1];
-    float other = __shfl_xor_sync(0xffffffffull, n, 1);
+    float other = pre16_xor<0x161>(n);
     float c = cosf(a), s = sinf(a);
     // Match qk_norm_rope_kv_write. Contracting either product changes logits.
     float ca = r3::keep_f32(n * c), sn = r3::keep_f32(other * s);

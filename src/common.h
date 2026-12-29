@@ -1,5 +1,6 @@
 #pragma once
 
+#include "logits.h"
 #include <hip/hip_runtime.h>
 #include <cstdint>
 #include <cstdio>
@@ -19,7 +20,6 @@ inline constexpr int HD = 128;
 inline constexpr int Q_DIM = HEADS * HD;   // 4096
 inline constexpr int KV_DIM = KVH * HD;    // 256
 inline constexpr int INTER = 19968;
-inline constexpr int VOCAB = 202048;
 inline constexpr int WIN = 2048;
 inline constexpr int WINP = 2304;          // physical ring >= WIN + MAXT
 inline constexpr int PAGE_TOKENS = 256;    // paged full KV block size
@@ -29,8 +29,6 @@ inline constexpr int BOS_ID = 200000;
 inline constexpr int EOS_ID = 200001;
 inline constexpr int EOM_ID = 200007;
 inline constexpr int EOT_ID = 200008;
-inline constexpr float SOFTMULT = 0.19611613513818404f;
-inline constexpr float SOFTCAP = 20.0f;
 inline constexpr float ROPE_THETA = 500000.0f;
 inline constexpr float Q_SCALE = 3.87f;
 inline constexpr float RMS_EPS = 1e-5f;

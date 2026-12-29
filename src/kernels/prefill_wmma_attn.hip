@@ -1,0 +1,266 @@
+#pragma once
+#include "prefill_wmma_layout.h"
+
+// 16 tokens x 16 GQA heads x 32 keys. A wave owns one token, so column
+// c of K Q^T is head c. Its eight key probabilities per half wave are
+// already the B fragment of V^T P^T. Neither P nor O goes through LDS.
+namespace prefill_wmma {
+static_assert(HD == 128 && HEADS == 32 && KVH == 2 && KV_DIM == 2 * HD);
+static_assert(PAGE_TOKENS == page && WIN_LOGICAL == window && keys * HD == threads * 8);
+
+struct Bank {
+  half8 k[keys][HD / 8];
+  half8 v[HD][keys / 8];
+};
+
+// For finite inputs nm bounds every score from above. Test only the
+// minimum difference before using v_exp_f32 directly. The slow path keeps
+// exp2f's subnormal handling and the original FP32 expression for each key.
+__device__ __forceinline__ float probabilities(float8& a, float8& b, float m, float nm) {
+  const float low = __builtin_reduce_minimum(__builtin_elementwise_minimum(a, b));
+  const bool seen = m > -1e29f;
+  const float delta = seen ? m - nm : 0.f;
+  if (__all(((low - nm) * LOG2E >= -125.f) & (delta * LOG2E >= -125.f) & isfinite(nm))) [[likely]] {
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      a[i] = __builtin_amdgcn_exp2f((a[i] - nm) * LOG2E);
+      b[i] = __builtin_amdgcn_exp2f((b[i] - nm) * LOG2E);
+    }
+    return seen ? __builtin_amdgcn_exp2f(delta * LOG2E) : 0.f;
+  }
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    a[i] = exp2f((a[i] - nm) * LOG2E);
+    b[i] = exp2f((b[i] - nm) * LOG2E);
+    if (i & 1) __builtin_amdgcn_sched_barrier(0);
+  }
+  return seen ? exp2f(r3::keep_f32(m - nm) * LOG2E) : 0.f;
+}
+
+template<bool Q8, bool Sliding>
+__device__ __forceinline__ void run(
+    const float* __restrict__ q, const lc::KV<Q8>* __restrict__ kb,
+    const lc::KV<Q8>* __restrict__ vt, const _Float16* __restrict__ ks,
+    const _Float16* __restrict__ vs, const int* __restrict__ ptable,
+    float* __restrict__ out, float* __restrict__ pm, float* __restrict__ pl,
+    const int* __restrict__ posp, int t) {
+  constexpr int stride = Sliding ? ring : page;
+  const int tid = threadIdx.x, c = tid & 15, h = (tid >> 4) & 1;
+  const int kv = blockIdx.x & 1, base = rows * (blockIdx.x >> 1);
+  const int tok = base + __builtin_amdgcn_readfirstlane(tid >> 5);
+  const int pos = *posp, end = pos + tok + 1, lo = Sliding ? lower(end) : 0;
+  const int split = blockIdx.y, count = gridDim.y;
+  const Range span = range<Sliding>(pos, base, t, split, count);
+  if (span.first == span.stop) {
+    if constexpr (!Sliding) {
+      if (tok < t) store_empty_attn_split(pm, pl, split, t, tok, kv);
+    }
+    return;  // Uniform, before any LDS barrier.
+  }
+
+  // Incomplete groups still need every producer. Inactive waves use a
+  // safe Q address, do no attention math and never store an output.
+  const int head = kv * 16 + c;
+  const int row = min(tok, t - 1) * Q_DIM + head * HD + 8*h;
+  half8 query[8];
+  float8 o[8] = {};
+  #pragma unroll
+  for (int u = 0; u < 8; ++u)
+    query[u] = __builtin_convertvector(*(const float8*)(q + row + 16*u), half8);
+
+  __shared__ Bank banks[2];
+  __shared__ alignas(32) float key_scale[2][Q8 ? keys : 1];
+  const int key = tid >> 4, d8 = tid & 15, dim = tid >> 2, k8 = tid & 3;
+  using Pack = std::conditional_t<Q8, lc::word2, half8>;
+  Pack pk, pv;
+  half8 sv;
+  _Float16 sk;
+  int physical = 0, slot = Sliding ? span.first % ring : 0;
+  auto fetch = [&](int start) {
+    // Aligned tiles cannot straddle a page or the end of the physical ring.
+    // A split can begin partway through a non-identity page.
+    if constexpr (!Sliding) {
+      if (start == span.first || !(start & PAGE_MASK)) physical = ptable[start >> PAGE_SHIFT];
+      slot = start & PAGE_MASK;
+    }
+    const TileAddress<HD, KVH, stride> addr{physical, slot, kv};
+    pk = *(const Pack*)(kb + addr.k(key, 8*d8));
+    pv = *(const Pack*)(vt + addr.v(dim, 8*k8));
+    if constexpr (Q8) {
+      if (tid < keys) sk = ks[addr.ks(tid)];
+      sv = *(const half8*)(vs + addr.vs(8*k8));
+    }
+    if constexpr (Sliding) slot = slot + keys == ring ? 0 : slot + keys;
+  };
+  fetch(span.first);
+
+  float m = -1e30f, l = 0.f;
+  int best = 0;
+  #pragma unroll 1
+  for (int start = span.first; start < span.stop; start += keys) {
+    const int bank = (start / keys) & 1;
+    Bank& tile = banks[bank];
+    if constexpr (Q8) {
+      // Signed bytes are exact in half. Apply the per-key K multiplier
+      // once to the FP32 score. Dequantize V here, never fold Vs into P.
+      tile.k[key][kpack(key, d8)] = lc::unpack8(pk);
+      tile.v[dim][vpack(dim, k8)] = lc::unpack8(pv) * sv;
+      if (tid < keys) key_scale[bank][tid] = (float)sk * ATTN_SCALE;
+    } else {
+      tile.k[key][kpack(key, d8)] = pk;
+      tile.v[dim][vpack(dim, k8)] = pv;
+    }
+    // Publish this bank and retire the previous one. Only LDS crosses
+    // waves. Preload the next compressed tile while consuming this one.
+    lc::lds_barrier();
+    if (start + keys < span.stop) fetch(start + keys);
+    if (tok >= t || start >= end || start + keys <= lo) continue;
+
+    float8 a = {}, b = {};
+    #pragma unroll
+    for (int u = 0; u < 8; ++u) {
+      const int col = kpack(c, 2*u + h);
+      a = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(tile.k[c][col], query[u], a);
+      b = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(tile.k[c+16][col], query[u], b);
+      // Bound live fragments without a hardware fence.
+      if (u & 1) asm volatile("" : : "v"(a), "v"(b) : "memory");
+    }
+    if constexpr (Q8) {
+      const float8* s = (const float8*)(key_scale[bank] + 8*h);
+      a *= s[0];
+      // Consume the first scale pack before loading the second.
+      asm volatile("" : : "v"(a) : "memory");
+      b *= s[2];
+    } else {
+      a *= ATTN_SCALE;
+      b *= ATTN_SCALE;
+    }
+    const bool edge = start < lo || start + keys > end;
+    vu4 mask0, mask1;
+    if (edge) {
+      lc::mask8 keep0, keep1;
+      #pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int k = start + 8*h + i;
+        keep0[i] = -(k >= lo && k < end);
+        keep1[i] = -(k + 16 >= lo && k + 16 < end);
+        if (!keep0[i]) a[i] = -1e30f;
+        if (!keep1[i]) b[i] = -1e30f;
+      }
+      mask0 = __builtin_bit_cast(vu4, keep0);
+      mask1 = __builtin_bit_cast(vu4, keep1);
+      asm("" : "+v"(mask0), "+v"(mask1));
+    }
+
+    const float nm = fmaxf(m, r3_attn_reduce<true>(a, b));
+    const float sf = probabilities(a, b, m, nm);
+    m = nm;
+    l = fmaf(l, sf, r3_attn_reduce<false>(a, b));
+    if (!__all(sf == 1.f)) {
+      if constexpr (Q8) {
+        // Only a new maximum can become the unique majority key. The
+        // other half wave owns the other eight rows of each fragment.
+        int hit = 0;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          if (a[i] == 1.f) hit = 8*h + i;
+          if (b[i] == 1.f) hit = 8*h + i + 16;
+        }
+        int peer = __builtin_amdgcn_permlanex16(hit, hit, 0x76543210u, 0xfedcba98u, false, false);
+        if (sf != 1.f) best = start + max(hit, peer);
+      }
+      #pragma unroll
+      for (int u = 0; u < 8; ++u) o[u] *= sf;
+    }
+    const half8 p0 = __builtin_convertvector(a, half8);
+    const half8 p1 = __builtin_convertvector(b, half8);
+    // Release the FP32 scores before issuing V reads.
+    asm volatile("" : : "v"(p0), "v"(p1) : "memory");
+    #pragma unroll
+    for (int u = 0; u < 8; u += 2) {
+      half8 v0[2], v1[2];
+      #pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        const half8* v = tile.v[16*(u+j) + c];
+        v0[j] = v[vpack(c, h)];
+        v1[j] = v[vpack(c, h + 2)];
+      }
+      if (edge) [[unlikely]] {
+        // A zero probability does not suppress a stale NaN in a masked slot.
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+          v0[j] = __builtin_bit_cast(half8, __builtin_bit_cast(vu4, v0[j]) & mask0);
+          v1[j] = __builtin_bit_cast(half8, __builtin_bit_cast(vu4, v1[j]) & mask1);
+        }
+      }
+      #pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        o[u+j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(v0[j], p0, o[u+j]);
+        o[u+j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(v1[j], p1, o[u+j]);
+      }
+      asm volatile("" : : "v"(o[u]), "v"(o[u+1]) : "memory");
+    }
+  }
+  if (tok >= t) return;
+  if constexpr (Q8) {
+    // If one key owns > 1/2 of this split, its unnormalized P is exactly
+    // one. Restore the residual lost when its byte * scale rounded to half.
+    // Use the cached byte and scale directly, with no extra KV plane.
+    if (l >= 1.f && l < 2.f) {
+      const int pg = Sliding ? 0 : ptable[best >> PAGE_SHIFT];
+      const int offset = Sliding ? best % stride : best & PAGE_MASK;
+      const TileAddress<HD, KVH, stride> addr{pg, offset, kv};
+      const int8_t* values = vt + addr.v(8*h, 0);
+      const float scale = (float)vs[addr.vs(0)];
+      #pragma unroll
+      for (int u = 0; u < 8; ++u) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const float value = (float)values[(16*u + i) * stride] * scale;
+          o[u][i] += value - (float)(_Float16)value;
+        }
+        if ((u & 3) == 3) asm volatile("" : : "v"(o[u]) : "memory");
+      }
+    }
+  }
+  const bool partial = !Sliding && count > 1;
+  if (partial && !h) {
+    const int idx = (split * t + tok) * HEADS + head;
+    pm[idx] = m;
+    pl[idx] = l;
+  }
+  if (l > 0.f) {
+    const float inv = partial ? 1.f : 1.f / l;
+    #pragma unroll
+    for (int u = 0; u < 8; ++u)
+      *(float8*)(out + split * t * Q_DIM + row + 16*u) = o[u] * inv;
+  }
+}
+} // namespace prefill_wmma
+
+// KVPool currently binds full Q8 and sliding FP16. Keep the other two
+// layout specializations callable without changing the cache allocation.
+extern "C" __global__ void __launch_bounds__(512)
+prefill_wmma_full_q8(const float* q, const int8_t* k, const int8_t* vt,
+    const _Float16* ks, const _Float16* vs, const int* pt,
+    float* out, float* m, float* l, const int* pos, int t) {
+  prefill_wmma::run<true, false>(q, k, vt, ks, vs, pt, out, m, l, pos, t);
+}
+
+extern "C" __global__ void __launch_bounds__(512)
+prefill_wmma_slide_f16(const float* q, const _Float16* k, const _Float16* vt,
+    float* out, const int* pos, int t) {
+  prefill_wmma::run<false, true>(q, k, vt, nullptr, nullptr, nullptr, out, nullptr, nullptr, pos, t);
+}
+
+extern "C" __global__ void __launch_bounds__(512)
+prefill_wmma_full_f16(const float* q, const _Float16* k, const _Float16* vt,
+    const int* pt, float* out, float* m, float* l, const int* pos, int t) {
+  prefill_wmma::run<false, false>(q, k, vt, nullptr, nullptr, pt, out, m, l, pos, t);
+}
+
+extern "C" __global__ void __launch_bounds__(512)
+prefill_wmma_slide_q8(const float* q, const int8_t* k, const int8_t* vt,
+    const _Float16* ks, const _Float16* vs, float* out, const int* pos, int t) {
+  prefill_wmma::run<true, true>(q, k, vt, ks, vs, nullptr, out, nullptr, nullptr, pos, t);
+}

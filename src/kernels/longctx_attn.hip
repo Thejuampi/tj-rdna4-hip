@@ -1,5 +1,6 @@
 #pragma once
 #include <type_traits>
+#include "verify16_layout.h"
 
 // Defined below the prefill kernel. Preserve its pairwise XOR reduction order.
 template<bool Max>
@@ -32,29 +33,41 @@ __device__ __forceinline__ half8 load8(const KV<IsQ8>* p) {
 __device__ __forceinline__ int kxor(int key) { return (key & 7) * 8; }
 __device__ __forceinline__ int vxor(int dim) { return (dim & 12) << 1; }
 
-__device__ __forceinline__ __attribute__((convergent)) void lds_barrier() {
-  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-  __builtin_amdgcn_s_barrier();
-  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-}
-
-// Both endpoints are monotone in the query position, including splits
-// whose chunk size changes within a batch. Stage the union, but only the
-// aligned intersection can bypass masking in *every* wave.
-struct VerifyTiles {
-  int first, stop, interior, limit;
-};
-
-__device__ __forceinline__ VerifyTiles verify_tiles(int pos, int split) {
-  const int first_chunk = (pos + 32) / 32, last_chunk = (pos + 16 + 31) / 32;
-  return {split * first_chunk, min(pos + 16, (split + 1) * last_chunk),
-          (split * last_chunk + 31) & ~31, min(pos + 1, (split + 1) * first_chunk) & ~31};
+// Preserve the FP32 delta for exp2f's underflow adjustment on exceptional tiles.
+__device__ __forceinline__ float adjusted_exp(float8& a, float8& b, float m, float nm) {
+  const bool seen = m > -1e29f;
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    a[i] = exp2f((a[i] - nm) * LOG2E);
+    b[i] = exp2f((b[i] - nm) * LOG2E);
+    if (i & 1) __builtin_amdgcn_sched_barrier(0);
+  }
+  return seen ? exp2f(r3::keep_f32(m - nm) * LOG2E) : 0.f;
 }
 
 // exp2f on this target adjusts exponents below -126 before v_exp_f32.
 // Keep its original expressions on the exceptional path so the adjustment
-// still contracts with the LOG2E multiply. IEEE min/max propagate NaNs.
+// still contracts with the LOG2E multiply. IEEE minimum propagates NaNs.
 __device__ __forceinline__ float verify_exp(float8& a, float8& b, float m, float nm) {
+  const float lowest = __builtin_reduce_minimum(__builtin_elementwise_minimum(a, b));
+  // nm already bounds every finite score and the previous maximum.
+  // IEEE minimum propagates NaNs, including inf - inf, to the slow path.
+  const bool seen = m > -1e29f;
+  const float floor = seen ? __builtin_elementwise_minimum(lowest, m) : lowest;
+  if (__all((floor - nm) * LOG2E >= -125.f)) [[likely]] {
+    const float8 x = (a - nm) * LOG2E, y = (b - nm) * LOG2E;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      a[i] = __builtin_amdgcn_exp2f(x[i]);
+      b[i] = __builtin_amdgcn_exp2f(y[i]);
+    }
+    return seen ? __builtin_amdgcn_exp2f((m - nm) * LOG2E) : 0.f;
+  }
+  return adjusted_exp(a, b, m, nm);
+}
+
+// Decode also sees partially masked tiles. Check both bounds after scaling.
+__device__ __forceinline__ float decode_exp(float8& a, float8& b, float m, float nm) {
   const float8 x = (a - nm) * LOG2E, y = (b - nm) * LOG2E;
   const float xmin = __builtin_reduce_minimum(__builtin_elementwise_minimum(x, y));
   const float xmax = __builtin_reduce_maximum(__builtin_elementwise_maximum(x, y));
@@ -68,18 +81,40 @@ __device__ __forceinline__ float verify_exp(float8& a, float8& b, float m, float
     }
     return seen ? __builtin_amdgcn_exp2f(sx) : 0.f;
   }
-  #pragma unroll
-  for (int i = 0; i < 8; ++i) {
-    a[i] = exp2f((a[i] - nm) * LOG2E);
-    b[i] = exp2f((b[i] - nm) * LOG2E);
-    if (i & 1) __builtin_amdgcn_sched_barrier(0);
-  }
-  // Reusing the guard's rounded sx here would turn the underflow FMA
-  // into an add. Recompute the multiply from the original FP32 delta.
-  return seen ? exp2f(r3::keep_f32(m - nm) * LOG2E) : 0.f;
+  return adjusted_exp(a, b, m, nm);
 }
 
-template<bool IsQ8, bool Verify>
+// Each permuted physical page holds 256 tokens. The largest byte offset
+// in the 294912-token cache fits in 32 bits. Unsigned indices also avoid
+// sign-extension chains in the VMEM address generation.
+struct PackedTile { word2 k, v; half8 vs; _Float16 ks; };
+
+__device__ __forceinline__ void load_tile(PackedTile& packed, unsigned tid,
+    unsigned kb, unsigned page, unsigned kv, const int8_t* Kb, const int8_t* Vtp,
+    const _Float16* Ks, const _Float16* Vs) {
+  const unsigned off = kb & PAGE_MASK, slot = page * PAGE_TOKENS + off;
+  const unsigned group = page * KVH + kv, vt = (tid & 3) * 8;
+  packed.k = *(const word2*)(Kb + ((slot + tid / 16) * KV_DIM + kv * HD + (tid & 15) * 8));
+  packed.v = *(const word2*)(Vtp + ((group * HD + tid / 4) * PAGE_TOKENS + off + vt));
+  packed.vs = *(const half8*)(Vs + (group * PAGE_TOKENS + off + vt));
+  if (tid < 32) packed.ks = Ks[(slot + tid) * KVH + kv];
+}
+
+template<bool Sliding>
+__device__ __forceinline__ void stage_tile(int tid, const PackedTile& packed,
+    const _Float16* k, const _Float16* v, half8* Ksh, half8* Vsh, float* factors) {
+  const int key = tid / 16, col = tid & 15, dim = tid / 4, t = tid & 3;
+  if constexpr (Sliding) {
+    Ksh[v16::kfrag(key, col)] = *(const half8*)(k + key * KV_DIM + col * 8);
+    Vsh[v16::vfrag(dim, t)] = *(const half8*)(v + dim * 2304 + t * 8);
+  } else {
+    if (tid < 32) factors[tid] = (float)packed.ks * ATTN_SCALE;
+    Ksh[v16::kfrag(key, col)] = unpack8(packed.k);
+    Vsh[v16::vfrag(dim, t)] = unpack8(packed.v) * packed.vs;
+  }
+}
+
+template<bool IsQ8, bool Verify, bool Sliding = false>
 __device__ __forceinline__ void split_k(
     const float* __restrict__ Q, const KV<IsQ8>* __restrict__ Kb,
     const KV<IsQ8>* __restrict__ Vtp, const _Float16* __restrict__ Ks,
@@ -88,25 +123,33 @@ __device__ __forceinline__ void split_k(
     const int* __restrict__ pos0p) {
   static_assert(HD == 128 && KVH == 2 && HEADS == 32 && PAGE_TOKENS == 256);
   constexpr bool DirectQ8 = IsQ8 && !Verify;
+  static_assert(!Sliding || (!IsQ8 && WIN_LOGICAL == 2048));
   constexpr bool SharedQ8 = IsQ8 && Verify;
-  constexpr int T = Verify ? 16 : 1, S = Verify ? 32 : 128;
-  constexpr int kstride = Verify ? HD : KV_DIM, vstride = Verify ? 32 : PAGE_TOKENS;
+  constexpr bool Shared16 = Verify && (IsQ8 || Sliding);
+  constexpr bool DirectSlide = Sliding && !Verify;
+  constexpr bool Decode = DirectQ8 || DirectSlide;
+  constexpr int ring = 2304;
+  static_assert(ring % 32 == 0);
+  constexpr int T = Verify ? 16 : 1, S = Verify || Sliding ? 32 : 128;
+  constexpr int kstride = Verify ? HD : KV_DIM, vstride = Verify ? 32 : Sliding ? ring : PAGE_TOKENS;
   const int tid = threadIdx.x, c = tid & 15, h = (tid >> 4) & 1;
   const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
   const int id = Verify ? blockIdx.x : blockIdx.x * 8 + wave;
-  const int split = id % S, kv = (id / S) & 1;
-  const int group = Verify && !IsQ8 ? (id / (2*S)) * 8 : 0;
+  // Adjacent Q8 waves consume both heads of the same key rows.
+  const int split = DirectQ8 ? id >> 1 : id % S, kv = DirectQ8 ? id & 1 : (id / S) & 1;
+  const int group = Verify && !Shared16 ? (id / (2*S)) * 8 : 0;
   const int tok = Verify ? group + wave : 0;
   const int head = kv * 16 + c;
   const int pos = *pos0p;
-  // Both endpoints increase with token index. Stage the union, but retain the
-  // original per-token chunking (even when ceil(visible/S) changes mid-group).
-  const int chunk = (pos + tok + S) / S;
-  const int lo = split * chunk, end = min(pos + tok + 1, lo + chunk);
-  const VerifyTiles tiles = SharedQ8 ? verify_tiles(pos, split) : VerifyTiles{};
-  const int first = SharedQ8 ? tiles.first : split * ((pos + group + S) / S);
+  const auto interval = v16::range<Sliding>(pos + tok, split);
+  const int base = DirectSlide ? max(0, pos + 1 - WIN_LOGICAL) : 0;
+  const int chunk = (pos + tok + S - base) / S;
+  const int lo = Shared16 ? interval.lo : base + split * chunk;
+  const int end = Shared16 ? interval.end : min(pos + tok + 1, lo + chunk);
+  const auto tiles = v16::tiles<Sliding>(pos, split);
+  const int first = !Verify ? lo : Shared16 ? tiles.first : split * ((pos + group + S) / S);
   const int visible = pos + group + (Verify ? 8 : 1);
-  const int stop = SharedQ8 ? tiles.stop : min(visible, (split + 1) * ((visible + S - 1) / S));
+  const int stop = !Verify ? end : Shared16 ? tiles.stop : min(visible, (split + 1) * ((visible + S - 1) / S));
   // Check the unrounded union before reading the page table.
   if (first >= stop) {
     store_empty_attn_split(pm, pl, split, T, tok, kv);
@@ -121,93 +164,107 @@ __device__ __forceinline__ void split_k(
 
   float8 O[8] = {};
   float m = -1e30f, l = 0.f;
-  // Sixteen query waves share one K32/V32 tile per split and KV head.
-  // Each lane supplies eight packed bytes of each operand. Only packed K
-  // crosses iterations in registers, leaving the LDS footprint unchanged.
-  __shared__ alignas(16) _Float16 Ksh[32][HD], Vsh[HD][32];
-  __shared__ alignas(16) _Float16 scales[64];
-  const int key = tid / 16, kcol = (tid & 15) * 8;
-  const int vdim = tid / 4, vt = (tid & 3) * 8;
-  word2 kpack;
+  // Publish K, V and scaled K factors together. Alternating banks by the
+  // absolute tile number also protects transitions between the three loops.
+  // At the next barrier every reader of the bank about to be reused is done.
+  __shared__ half8 Ksh[Shared16 ? 2 : 1][512], Vsh[Shared16 ? 2 : 1][512];
+  __shared__ alignas(32) float factors[2][32];
+  PackedTile packed;
   int next_page;
   auto prefetch = [&](int kb, int page) {
-    if constexpr (SharedQ8) {
-      next_page = page;
-      const int slot = next_page * PAGE_TOKENS + (kb & PAGE_MASK);
-      kpack = *(const word2*)(Kb + (int64_t)(slot + key) * KV_DIM + kv * HD + kcol);
-    }
+    next_page = page;
+    if constexpr (SharedQ8) load_tile(packed, tid, kb, page, kv, Kb, Vtp, Ks, Vs);
   };
   auto tile = [&]<bool Interior>(int kb, int page) {
     const int off = kb & PAGE_MASK;
     const int pagekv = page * KVH + kv;
-    const int slot = page * PAGE_TOKENS + off;
+    // Decode advances the ring slot directly. Verify shares a tile across waves.
+    const int slot = DirectSlide ? page : Sliding ? kb % ring : page * PAGE_TOKENS + off;
     const auto* Ksrc = Kb + (int64_t)slot * KV_DIM + kv * HD;
-    const auto* Vsrc = Vtp + (int64_t)pagekv * HD * PAGE_TOKENS + off;
+    const auto* Vsrc = Sliding ? Vtp + kv * HD * ring + slot
+                               : Vtp + (int64_t)pagekv * HD * PAGE_TOKENS + off;
+    const int bank = Shared16 ? (kb >> 5) & 1 : 0;
     const _Float16 *ks = nullptr, *vs = nullptr;
-    if constexpr (IsQ8) {
-      ks = Ks + slot * KVH + kv;
-      vs = Vs + pagekv * PAGE_TOKENS + off;
-    }
-
-    const KV<DirectQ8> *K, *V;
-    word2 vbytes;
-    if constexpr (Verify) {
-      if constexpr (IsQ8) {
-        // Keep V packed across QK. A boundary tile loads its own K.
-        const word2 kbytes = Interior ? kpack : *(const word2*)(Ksrc + key * KV_DIM + kcol);
-        vbytes = *(const word2*)(Vsrc + vdim * PAGE_TOKENS + vt);
-        if (tid < 32) {
-          scales[tid] = ks[tid * KVH];
-          scales[32 + tid] = vs[tid];
-        }
-        ks = scales;
-        vs = scales + 32;
-        *(half8*)&Ksh[key][kcol ^ kxor(key)] = unpack8(kbytes);
-        // Publish K and scales. The preceding tile's V readers have now finished.
-        lds_barrier();
+    const KV<DirectQ8> *K = nullptr, *V = nullptr;
+    if constexpr (Shared16) {
+      if constexpr (SharedQ8) {
+        if constexpr (!Interior) prefetch(kb, page);
+        stage_tile<false>(tid, packed, nullptr, nullptr, Ksh[bank], Vsh[bank], factors[bank]);
       } else {
-        #pragma unroll
-        for (int i = 0; i < 32 * HD; i += 256 * 8) {
-          const int j = i + tid * 8, key = j / HD, dim = j / 32;
-          const int col = j % HD, t = j % 32;
-          *(vu4*)&Ksh[key][col ^ kxor(key)] = *(const vu4*)(Ksrc + key * KV_DIM + col);
-          *(vu4*)&Vsh[dim][t ^ vxor(dim)] = *(const vu4*)(Vsrc + dim * PAGE_TOKENS + t);
-        }
-        __syncthreads();
+        stage_tile<true>(tid, packed, Ksrc, Vsrc, Ksh[bank], Vsh[bank], nullptr);
       }
-      K = &Ksh[0][0];
-      V = &Vsh[0][0];
+      lds_barrier();
+    } else if constexpr (Verify) {
+      #pragma unroll
+      for (int i = 0; i < 32 * HD; i += 256 * 8) {
+        const int j = i + tid * 8, key = j / HD, dim = j / 32;
+        const int col = j % HD, t = j % 32;
+        *(vu4*)((_Float16*)Ksh + key * HD + (col ^ kxor(key))) = *(const vu4*)(Ksrc + key * KV_DIM + col);
+        *(vu4*)((_Float16*)Vsh + dim * 32 + (t ^ vxor(dim))) = *(const vu4*)(Vsrc + dim * PAGE_TOKENS + t);
+      }
+      __syncthreads();
+      K = (const _Float16*)Ksh;
+      V = (const _Float16*)Vsh;
     } else {
       K = Ksrc;
       V = Vsrc;
+      if constexpr (IsQ8) {
+        ks = Ks + slot * KVH + kv;
+        vs = Vs + pagekv * PAGE_TOKENS + off;
+      }
     }
-
-    // Wave-uniform. Even empty waves participate in both workgroup barriers.
-    const bool active = Interior || (kb < end && kb + 32 > lo && lo < end);
+    if constexpr (Interior && SharedQ8) {
+      const int next = kb + 32;
+      if (next < tiles.limit)
+        prefetch(next, (next & PAGE_MASK) ? page : ptable[next >> PAGE_SHIFT]);
+    }
+    // Even empty waves have staged their share before this wave-uniform branch.
+    const bool active = !Verify || Interior || (kb < end && kb + 32 > lo && lo < end);
+    // Each K-scale load covers both KV heads, selected by a byte permutation.
+    word2 packed_k[8][2], packed_v[4][2];
+    half8 ks0, ks1, vs0, vs1;
+    if constexpr (DirectQ8) {
+      const auto* pairs = ks - kv + h * 8 * KVH;
+      ks0 = q8_scale_pack(pairs, kv);
+      ks1 = q8_scale_pack(pairs + 16 * KVH, kv);
+      // Issue all 16 packed K loads together. Unpack four pairs per WMMA group.
+      #pragma unroll
+      for (int u = 0; u < 8; ++u) {
+        const auto* k = K + c * kstride + 16*u + 8*h;
+        packed_k[u][0] = *(const word2*)k;
+        packed_k[u][1] = *(const word2*)(k + 16 * kstride);
+      }
+      __builtin_amdgcn_sched_barrier(0);
+    }
     float8 a = {}, b = {};
     if (active) {
       #pragma unroll
       for (int u = 0; u < 8; ++u) {
         const int col = (16*u + 8*h) ^ (Verify ? kxor(c) : 0);
-        const half8 k0 = load8<DirectQ8>(K + c * kstride + col);
-        const half8 k1 = load8<DirectQ8>(K + (c + 16) * kstride + col);
+        const half8 k0 = Shared16 ? Ksh[bank][v16::kfrag(c, 2*u + h)] :
+                         DirectQ8 ? unpack8(packed_k[u][0]) : load8<DirectQ8>(K + c * kstride + col);
+        const half8 k1 = Shared16 ? Ksh[bank][v16::kfrag(c + 16, 2*u + h)] :
+                         DirectQ8 ? unpack8(packed_k[u][1]) : load8<DirectQ8>(K + (c + 16) * kstride + col);
         a = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(k0, Qf[u], a);
         b = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(k1, Qf[u], b);
         if constexpr (Interior) {
           // Pin two QK pairs at a time. Otherwise LLVM hoists all 16
-          // LDS operands past the V barrier and holds 64 extra VGPRs.
+          // LDS operands and holds 64 extra VGPRs.
           if (u & 1) asm volatile("" : : "v"(a), "v"(b) : "memory");
-        } else if ((u + 1) % (IsQ8 ? 2 : 4) == 0) __builtin_amdgcn_sched_barrier(0);
+        } else if ((u + 1) % (SharedQ8 ? 2 : 4) == 0) __builtin_amdgcn_sched_barrier(0);
       }
 
+      float8 scale0, scale1;
+      if constexpr (SharedQ8) {
+        scale0 = *(const float8*)&factors[bank][8*h];
+        scale1 = *(const float8*)&factors[bank][8*h + 16];
+      }
       // K * Q^T puts keys 8*h+i and 16+8*h+i in head column c.
       #pragma unroll
       for (int i = 0; i < 8; ++i) {
-        const int k = h * 8 + i;
         if constexpr (IsQ8) {
-          constexpr int stride = Verify ? 1 : KVH;
-          a[i] *= (float)ks[k * stride] * ATTN_SCALE;
-          b[i] *= (float)ks[(k + 16) * stride] * ATTN_SCALE;
+          a[i] *= SharedQ8 ? scale0[i] : (float)ks0[i] * ATTN_SCALE;
+          b[i] *= SharedQ8 ? scale1[i] : (float)ks1[i] * ATTN_SCALE;
           if constexpr (Interior) {
             // The baseline mask materializes each FP32 score. Without it,
             // LLVM can fuse scaling with -nm in verify_exp, even though
@@ -218,24 +275,15 @@ __device__ __forceinline__ void split_k(
         } else {
           a[i] *= ATTN_SCALE;
           b[i] *= ATTN_SCALE;
+          if constexpr (Sliding && Verify) {
+            a[i] = r3::keep_f32(a[i]);
+            b[i] = r3::keep_f32(b[i]);
+          }
         }
       }
-    }
-    if constexpr (SharedQ8) {
-      const int sw = vxor(vdim);
-      *(half8*)&Vsh[vdim][vt ^ sw] = unpack8(vbytes) * *(const half8*)(vs + vt);
-      // Publish V and retire all K/scale reads before the next tile can overwrite them.
-      lds_barrier();
-      if constexpr (Interior) {
-        const int next = kb + 32;
-        if (next < tiles.limit)
-          prefetch(next, (next & PAGE_MASK) ? page : ptable[next >> PAGE_SHIFT]);
-      }
-    }
-    if (active) {
       // For a shared boundary use the same masks in all active waves.
       // A wave whose own interval covers the tile simply gets all ones.
-      const bool full = Interior || (!SharedQ8 && kb >= lo && kb + 32 <= end);
+      const bool full = Interior || (!Shared16 && kb >= lo && kb + 32 <= end);
       mask8 valid0 = {}, valid1 = {};
       if (!full) {
         #pragma unroll
@@ -247,9 +295,26 @@ __device__ __forceinline__ void split_k(
           if (!valid1[i]) b[i] = -1e30f;
         }
       }
-      const float nm = fmaxf(m, r3_attn_reduce<true>(a, b));
-      if constexpr (Interior) {
-        const float sf = verify_exp(a, b, m, nm);
+      if constexpr (DirectQ8) {
+        // Prefetch half the V rows ahead of softmax. Bound live packed data.
+        vs0 = *(const half8*)(vs + 8*h);
+        vs1 = *(const half8*)(vs + 8*h + 16);
+        #pragma unroll
+        for (int d = 0; d < 4; ++d) {
+          const auto* v = V + (16*d + c) * vstride + 8*h;
+          packed_v[d][0] = *(const word2*)v;
+          packed_v[d][1] = *(const word2*)(v + 16);
+        }
+        __builtin_amdgcn_sched_barrier(0);
+      }
+      const float peak = r3_attn_reduce<true>(a, b);
+      const float nm = fmaxf(m, peak);
+      if constexpr (Interior || Decode) {
+        const float sf = Decode ? decode_exp(a, b, m, nm) : verify_exp(a, b, m, nm);
+        if constexpr (Decode) {
+          // Match attention_vt_sk[_q8] for a degenerate tile.
+          if (!(peak > -1e29f)) a = b = float8{};
+        }
         if (!__all(sf == 1.f)) [[unlikely]] {
           #pragma unroll
           for (int d = 0; d < 8; ++d) O[d] *= sf;
@@ -272,46 +337,53 @@ __device__ __forceinline__ void split_k(
       const half8 p0 = __builtin_convertvector(a, half8);
       const half8 p1 = __builtin_convertvector(b, half8);
       vu4 keep0, keep1;
-      if constexpr (SharedQ8 && !Interior) {
+      if constexpr ((Shared16 && !Interior) || DirectSlide) {
+        if (full) valid0 = valid1 = (mask8)-1;
         // Pack once for all 16 V fragments. Per-half masking otherwise
-        // makes LLVM unpack and re-pack every LDS value in the PV loop.
+        // makes LLVM unpack and re-pack every V fragment in the PV loop.
         keep0 = __builtin_bit_cast(vu4, valid0);
         keep1 = __builtin_bit_cast(vu4, valid1);
         asm("" : "+v"(keep0), "+v"(keep1));
       }
-      half8 vs0, vs1;
       if constexpr (DirectQ8) {
-        vs0 = *(const half8*)(vs + 8*h);
-        vs1 = *(const half8*)(vs + 8*h + 16);
+        // Mask stale scales once, before all 16 V fragments.
+        if (!full) {
+          vs0 = __builtin_bit_cast(half8, __builtin_bit_cast(mask8, vs0) & valid0);
+          vs1 = __builtin_bit_cast(half8, __builtin_bit_cast(mask8, vs1) & valid1);
+        }
       }
       #pragma unroll
       for (int d = 0; d < 8; ++d) {
-        const auto* v = V + (16*d + c) * vstride;
+        const auto* v = Shared16 ? nullptr : V + (16*d + c) * vstride;
         const int sw = Verify ? vxor(c) : 0;
-        half8 v0 = load8<DirectQ8>(v + (8*h ^ sw));
-        half8 v1 = load8<DirectQ8>(v + ((16 + 8*h) ^ sw));
-        if constexpr (DirectQ8) {
-          v0 *= vs0;
-          v1 *= vs1;
+        half8 v0, v1;
+        if constexpr (Shared16) {
+          v0 = Vsh[bank][v16::vfrag(16*d + c, h)];
+          v1 = Vsh[bank][v16::vfrag(16*d + c, h + 2)];
+        } else if constexpr (DirectQ8) {
+          v0 = (d < 4 ? unpack8(packed_v[d][0]) : load8<true>(v + 8*h)) * vs0;
+          v1 = (d < 4 ? unpack8(packed_v[d][1]) : load8<true>(v + 8*h + 16)) * vs1;
+        } else {
+          v0 = load8<false>(v + (8*h ^ sw));
+          v1 = load8<false>(v + ((16 + 8*h) ^ sw));
         }
         // Mask stale values too: a zero probability cannot suppress a NaN.
-        if constexpr (SharedQ8 && !Interior) {
+        if constexpr ((Shared16 && !Interior) || DirectSlide) {
           v0 = __builtin_bit_cast(half8, __builtin_bit_cast(vu4, v0) & keep0);
           v1 = __builtin_bit_cast(half8, __builtin_bit_cast(vu4, v1) & keep1);
-        } else if (!full) {
+        } else if (!DirectQ8 && !full) {
           v0 = __builtin_bit_cast(half8, __builtin_bit_cast(mask8, v0) & valid0);
           v1 = __builtin_bit_cast(half8, __builtin_bit_cast(mask8, v1) & valid1);
         }
         O[d] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(v0, p0, O[d]);
         O[d] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(v1, p1, O[d]);
-        if (d & 1) asm volatile("" : : "v"(O[d-1]), "v"(O[d]) : "memory");
+        if ((d + 1) % (Decode ? 4 : 2) == 0) asm volatile("" : : "v"(O[d-1]), "v"(O[d]) : "memory");
       }
     }
-    if constexpr (Verify && !IsQ8) __syncthreads();
+    if constexpr (Verify && !Shared16) __syncthreads();
   };
 
-  // All three intervals are workgroup-uniform. Empty waves still stage
-  // their share and participate in both barriers on every boundary tile.
+  // Verify intervals and page lookups are uniform across the workgroup.
   int kb = first & ~31;
   if constexpr (SharedQ8) {
     for (; kb < stop && kb < tiles.interior; kb += 32)
@@ -324,8 +396,25 @@ __device__ __forceinline__ void split_k(
       } while (kb < tiles.limit);
     }
   }
-  for (; kb < stop; kb += 32)
-    tile.template operator()<false>(kb, ptable[kb >> PAGE_SHIFT]);
+  if constexpr (DirectSlide) {
+    int slot = kb % ring;
+    for (; kb < stop; kb += 32) {
+      tile.template operator()<false>(kb, slot);
+      slot += 32;
+      if (slot == ring) slot = 0;
+    }
+  } else if constexpr (DirectQ8) {
+    int page = ptable[kb >> PAGE_SHIFT];
+    for (;;) {
+      tile.template operator()<false>(kb, page);
+      kb += 32;
+      if (kb >= stop) break;
+      if (!(kb & PAGE_MASK)) page = ptable[kb >> PAGE_SHIFT];
+    }
+  } else {
+    for (; kb < stop; kb += 32)
+      tile.template operator()<false>(kb, Sliding ? 0 : ptable[kb >> PAGE_SHIFT]);
+  }
 
   // A wave with no keys still staged tiles for its peers. Its initial m,l
   // mark the split empty, and the merge will never read its previous O.
@@ -338,7 +427,7 @@ __device__ __forceinline__ void split_k(
   if (!h) {
     // Derive the scalar slot from the accumulator offset instead of
     // keeping a second per-lane output index live across all three loops.
-    const int idx = SharedQ8 ? out_row >> 7 : (split * T + tok) * HEADS + head;
+    const int idx = Shared16 ? out_row >> 7 : (split * T + tok) * HEADS + head;
     pm[idx] = m;
     pl[idx] = l;
   }
@@ -359,6 +448,12 @@ lc_attn_dec1_q8(const float* Q, const int8_t* Kb, const int8_t* Vtp,
 }
 
 extern "C" __global__ void __launch_bounds__(256, 2)
+lc_attn_dec1_slide(const float* Q, const _Float16* Kb, const _Float16* Vtp,
+    float* pacc, float* pm, float* pl, const int* pos0p) {
+  lc::split_k<false, false, true>(Q, Kb, Vtp, nullptr, nullptr, nullptr, pacc, pm, pl, pos0p);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2)
 lc_attn_ver16_fp16(const float* Q, const _Float16* Kb, const _Float16* Vtp,
     const int* ptable, float* pacc, float* pm, float* pl, const int* pos0p) {
   lc::split_k<false, true>(Q, Kb, Vtp, nullptr, nullptr, ptable, pacc, pm, pl, pos0p);
@@ -371,3 +466,8 @@ lc_attn_ver16_q8(const float* Q, const int8_t* Kb, const int8_t* Vtp,
   lc::split_k<true, true>(Q, Kb, Vtp, Ks, Vs, ptable, pacc, pm, pl, pos0p);
 }
 
+extern "C" __global__ void __launch_bounds__(512, 8)
+lc_attn_ver16_slide(const float* Q, const _Float16* Kb, const _Float16* Vtp,
+    float* pacc, float* pm, float* pl, const int* pos0p) {
+  lc::split_k<false, true, true>(Q, Kb, Vtp, nullptr, nullptr, nullptr, pacc, pm, pl, pos0p);
+}

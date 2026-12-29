@@ -14,3 +14,4 @@ build/
 *.rgp
 __pycache__/
 .vscode/
+kv_cache/

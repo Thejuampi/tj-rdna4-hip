@@ -32,9 +32,13 @@ namespace rdna4 { using namespace ::rdna4; }
 #include "draft.h"
 
 #define CHECK(c) do { if (!(c)) throw std::runtime_error("line " + std::to_string(__LINE__) + ": " #c); } while (0)
+hipError_t replay_copy(void* dst, const void* src, size_t n) {
+  if (dst && src) std::memcpy(dst, src, n);
+  return hipSuccess;
+}
 #define hipFree(...) hipSuccess
 #define hipMalloc(...) hipSuccess
-#define hipMemcpy(...) hipSuccess
+#define hipMemcpy(dst,src,n,kind) replay_copy(dst,src,n)
 #define hipMemset(...) hipSuccess
 #define hipDeviceSynchronize(...) hipSuccess
 #define hipDeviceGetDefaultMemPool(...) hipSuccess
@@ -79,8 +83,9 @@ void DFlashDraft::propose(Engine&,int,int p,int ids[15]) {
 }
 void DFlashDraft::save_kv_to_host(std::vector<std::vector<uint16_t>>& k,
                                     std::vector<std::vector<uint16_t>>& v) const {
-  k.resize(1); v.resize(1);
-  for (auto* a : {&k[0],&v[0]}) a->resize(draft_rows.size());
+  k.resize(5); v.resize(5);
+  for (int j=0; j<5; ++j)
+    for (auto* a : {&k[j],&v[j]}) a->resize(2064 * 1024);
   for (size_t i=0;i<draft_rows.size();++i) {
     k[0][i] = uint16_t(draft_rows[i]);
     v[0][i] = uint16_t(uint32_t(draft_rows[i]) >> 16);
@@ -100,6 +105,7 @@ struct Fixture {
   std::vector<float> rows = std::vector<float>(256*H);
   std::vector<_Float16> half_scratch = std::vector<_Float16>(2*H);
   int pos[2]{}, picks[16]{};
+  std::vector<uint8_t> full, slide;
   Engine e;
   Fixture(bool draft = false) {
     e.cfg_.use_graphs = e.cfg_.use_spec = false;
@@ -125,6 +131,28 @@ struct Fixture {
     }
   }
 
+  // Give transfer_full_prefix and the sliding-ring helpers real CPU buffers.
+  // The simulated kernels leave this known bit pattern in every plane.
+  void disk(const std::filesystem::path& dir, int ram_mib, uint8_t pattern) {
+    auto model = (dir / "fixture.gguf").string();
+    if (!std::filesystem::exists(model)) std::ofstream(model) << "GGUF fixture";
+    e.cfg_.context_cache_mib = ram_mib;
+    e.disk_cache_ = DiskKVCache::open(dir.string(), 768, {model, {}, e.draft_ ? model : ""});
+    CHECK(e.disk_cache_);
+    full.assign(4 * KVPool::bytes_per_page_all(), pattern);
+    auto* p = full.data();
+    for (int i=0; i<FULL_LAYERS; ++i) {
+      e.kv_.full_k[i] = reinterpret_cast<int8_t*>(p); p += 1024 * KV_DIM;
+      e.kv_.full_v[i] = reinterpret_cast<int8_t*>(p); p += 1024 * KV_DIM;
+      e.kv_.full_ks[i] = reinterpret_cast<_Float16*>(p); p += 1024 * KVH * 2;
+      e.kv_.full_vs[i] = reinterpret_cast<_Float16*>(p); p += 1024 * KVH * 2;
+    }
+    CHECK(p == full.data() + full.size());
+    slide.assign(4 * disk_kv::slide_words, pattern + 1);
+    e.kv_.slide_k_slab = reinterpret_cast<_Float16*>(slide.data());
+    e.kv_.slide_v_slab = e.kv_.slide_k_slab + disk_kv::slide_words;
+  }
+
   GenResult run(IDs ids, bool external=false, int count=1,
                 decltype(GenRequest::on_prefill) progress={}, std::function<bool(int)> emit={}) {
     GenRequest req;
@@ -147,6 +175,19 @@ struct Fixture {
   }
 };
 
+struct CacheDir {
+  std::filesystem::path path = std::filesystem::temp_directory_path() /
+      ("prefix-replay-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(GetTickCount64()));
+  CacheDir() { CHECK(std::filesystem::create_directory(path)); }
+  ~CacheDir() { std::error_code ec; std::filesystem::remove_all(path,ec); }
+  int tips() const {
+    int n = 0;
+    for (const auto& e : std::filesystem::directory_iterator(path / "tips"))
+      n += e.path().extension() == ".kvt";
+    return n;
+  }
+};
+
 int run_cases() {
   int passed=0, failed=0;
   auto test = [&](const char* name, auto body) {
@@ -154,6 +195,33 @@ int run_cases() {
     catch (const std::exception& e) { ++failed; std::fprintf(stderr,"FAIL %s: %s\n",name,e.what()); }
   };
   for (bool draft : {false,true}) {
+    test("disk shutdown, cold restart and earlier hot anchor", [=] {
+      CacheDir dir;
+      IDs a(1025,3), more = a;
+      more.resize(1600,4);
+      {
+        Fixture f(draft);
+        f.disk(dir.path, 0, 71);
+        CHECK(f.run(a,true).cached_tokens == 0);
+        CHECK(f.run(more,true).cached_tokens == 1025);
+        CHECK(f.e.replay_anchor_.aligned_pos == 1024 && !f.e.ckpt_.replayable);
+        CHECK(dir.tips() == 0 && !f.e.disk_cache_->stats().pages_written);
+      }
+      CHECK(dir.tips() == 1);
+      Fixture f(draft);
+      f.disk(dir.path, 0, 0);
+      int progress = -1;
+      auto hit = f.run(a,true,1,[&](int, int, int cached, int, double) {
+        progress = cached;
+        return true;
+      });
+      CHECK(hit.cached_tokens == 1024 && progress == 1024);
+      CHECK(std::all_of(f.full.begin(), f.full.end(), [](auto b) { return b == 71; }));
+      CHECK(std::all_of(f.slide.begin(), f.slide.end(), [](auto b) { return b == 72; }));
+      CHECK(f.e.ckpt_.replayable && f.e.ckpt_.draft_k.empty() == !draft);
+      f.e.shutdown();
+      CHECK(dir.tips() == 1);
+    });
     test("deep edit before wrap", [=] {
       Fixture f(draft);
       IDs a(1900,3);
@@ -227,6 +295,53 @@ int run_cases() {
       CHECK(f.run(a,true).cached_tokens == 0);
     });
   }
+  test("disk write-back only on RAM eviction and model unload", [] {
+    CacheDir dir;
+    IDs a(1025,3), b(1025,4), c(1025,5);
+    {
+      Fixture f;
+      f.disk(dir.path, 100, 25);
+      f.run(a,true);
+      f.run(b,true);
+      CHECK(f.e.inactive_.size() == 1 && !dir.tips());
+      CHECK(f.run(a,true).cached_tokens == 1024 && !dir.tips()); // RAM hit
+      f.run(c,true);
+      CHECK(f.e.disk_cache_->stats().pages_written == 4 && dir.tips() == 1);
+      CHECK(f.run(b,true).cached_tokens == 1024); // B was evicted.
+      CHECK(f.e.disk_cache_->stats().pages_written == 8 && dir.tips() == 2);
+      f.e.shutdown();
+      CHECK(dir.tips() == 3);
+    }
+    Fixture f;
+    f.disk(dir.path, 100, 0);
+    CHECK(f.run(c,true).cached_tokens == 1024);
+    CHECK(f.run(a,true).cached_tokens == 1024);
+    CHECK(f.run(b,true).cached_tokens == 1024);
+  });
+  test("disk corrupted page falls through to prefill", [] {
+    CacheDir dir;
+    IDs a(1025,3);
+    {
+      Fixture f;
+      f.disk(dir.path, 0, 15);
+      f.run(a,true);
+    }
+    Fixture f;
+    f.disk(dir.path, 0, 33);
+    std::filesystem::resize_file(std::filesystem::directory_iterator(dir.path / "pages")->path(), 80);
+    CHECK(f.run(a,true).cached_tokens == 0);
+    CHECK(f.full.front() == 33 && f.slide.front() == 34);
+  });
+  test("raw forward cannot persist stale token identity", [] {
+    CacheDir dir;
+    Fixture f;
+    f.disk(dir.path, 0, 20);
+    f.run(IDs(1025,3),true);
+    IDs other(PAGE_TOKENS,4);
+    f.e.forward_tokens(other.data(),PAGE_TOKENS,0);
+    f.e.shutdown();
+    CHECK(!dir.tips());
+  });
   for (int edit : {4999,5000,5004}) test("disconnect inside speculative batch", [=] {
     Fixture f(true);
     f.e.cfg_.use_spec = true;

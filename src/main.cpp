@@ -8,6 +8,7 @@
 #include "tokenizer.h"
 #include "vision_session.h"
 
+#include <windows.h>
 #include <algorithm>
 #include <charconv>
 #include <cctype>
@@ -20,6 +21,7 @@
 #include <fstream>
 #include <list>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -28,6 +30,31 @@
 #include <vector>
 
 namespace {
+
+// A console interrupt normally bypasses destructors on Windows. Stop accept
+// and drain the workers so model teardown can flush on the owning thread.
+class ConsoleStop {
+  static inline std::mutex mutex_;
+  static inline rdna4::HttpServer* server_ = nullptr;
+  static BOOL WINAPI handle(DWORD event) {
+    if (event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT) return FALSE;
+    std::lock_guard lock(mutex_);
+    if (!server_) return FALSE;
+    server_->stop();
+    return TRUE;
+  }
+public:
+  ConsoleStop(rdna4::HttpServer& server, bool enabled) {
+    if (!enabled) return;
+    std::lock_guard lock(mutex_);
+    if (SetConsoleCtrlHandler(handle, TRUE)) server_ = &server;
+  }
+  ~ConsoleStop() {
+    std::lock_guard lock(mutex_);
+    if (server_) SetConsoleCtrlHandler(handle, FALSE);
+    server_ = nullptr;
+  }
+};
 
 std::string model_path_stem(const std::string& model_path) {
   if (model_path.empty()) return {};
@@ -571,15 +598,17 @@ std::optional<int> CommandLine::parse(int argc, char** argv) {
     }
     else if (a == "--max-ctx") cfg.max_ctx = std::atoi(next());
     else if (a == "--init-kv") cfg.initial_kv_tokens = std::atoi(next());
-    else if (a == "--context-cache-mib") {
+    else if (a == "--kv-cache-dir") cfg.kv_cache_dir = next();
+    else if (a == "--context-cache-mib" || a == "--kv-cache-mib") {
       std::string_view value = next();
       int mib = 0;
       auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), mib);
       if (ec != std::errc{} || end != value.data() + value.size() || mib < 0) {
-        std::fprintf(stderr, "--context-cache-mib requires a nonnegative integer\n");
+        std::fprintf(stderr, "%s requires a nonnegative integer\n", a.c_str());
         return 1;
       }
-      cfg.context_cache_mib = mib;
+      if (a == "--kv-cache-mib") cfg.kv_cache_mib = mib;
+      else cfg.context_cache_mib = mib;
     }
     else if (a == "--fp32-scales") cfg.fp32_q4_scales = true;
     else if (a == "--no-graphs") cfg.use_graphs = false;
@@ -632,6 +661,8 @@ std::optional<int> CommandLine::parse(int argc, char** argv) {
                   "  --max-ctx N           (default %d)\n"
                   "  --init-kv N           (default 16384)\n"
                   "  --context-cache-mib N (inactive chat cache in host RAM, default 2304, 0 disables)\n"
+                  "  --kv-cache-dir PATH   (persistent GGUF text prefixes, disabled by default)\n"
+                  "  --kv-cache-mib N      (shared disk budget, default 8192, 0 disables)\n"
                   "  --fp32-scales         (store ternary/q4 scales in FP32 instead of FP16)\n"
                   "  --ids id0,id1,...     (token IDs for forward/generate)\n"
                   "  --prompt TEXT         (plain chat user prompt using native C++ tokenizer/template)\n"
@@ -921,6 +952,7 @@ int CommandLine::run() {
                   serve_host.c_str(), serve_port, callbacks.models.size(), manager.default_model_id().c_str());
       std::fflush(stdout);
       rdna4::HttpServer server(std::move(callbacks));
+      ConsoleStop console_stop(server, !cfg.kv_cache_dir.empty() && cfg.kv_cache_mib > 0);
       if (!server.serve(serve_host, serve_port, &err)) {
         std::fprintf(stderr, "Server error: %s\n", err.c_str());
         rc = 1;

@@ -12,6 +12,7 @@ Model: `ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF` (`IQ3_XXS`, 9.24 GiB GPU)
 | **Prefill (16K ctx)** | **2,024 tok/s** | `126.48 ms` / 256 tok (`1,913 tok/s` full 16K needle prompt) |
 | **80K ctx (needle)** | **179.5 tok/s dec** | `1,687 tok/s` prefill (`162.10 ms` / 256 tok; `12.83 GiB` VRAM w/ DFlash, `0.090 GiB` non-local) |
 | **142K ctx (needle)** | **153.8 tok/s dec** | `1,505 tok/s` prefill (`197.07 ms` / 256 tok; `13.03 GiB` VRAM w/ DFlash, `0.090 GiB` non-local; `29.27 ms` verify16) |
+| **Persistent NVMe KV restore** | **37.8×–126.1× TTFT** | `16K`: `8.55s → 0.23s` (`37.8×`), `80K`: `48.49s → 0.53s` (`92.3×`), `142K`: `96.58s → 0.77s` (`126.1×`); `202,048` logits bitwise exact across process restarts |
 | **Code / edit (DFlash-2 + SAM)** | **425–628 tok/s** | `23.52 ms` verify16 (`685` launches), `4.60–5.37 ms` propose15 (`89` launches), lossless exact match |
 | **Tool calling (DFlash-2 + SAM)** | **217–391 tok/s** | Thinking → commentary → tool call |
 | **Sampled decode (`T=0.35–1.0`, K=64, P=0.95)** | **77.8–79.6 tok/s** | **2.0×** vs non-speculative (`39.8 → 79.6 tok/s`, `--spec-sample=wmma` with `14 KiB` GPU top-128 readback, exact target distribution) |
@@ -26,6 +27,13 @@ All **261 compiled kernels** (`260` main + `1` weight-delta) pass `build\audit_h
 The server keeps recent text conversations in host RAM while the model stays loaded. Returning to a chat reuses the longest matching saved prompt prefix and processes the remaining text. Clients keep sending the complete chat history as usual. The response reports the number of reused tokens in `usage.muse_cached`.
 
 The default budget for inactive chats is 2,304 MiB. Set `--context-cache-mib 0` to disable this cache. Changing the loaded model or restarting the server clears it. [Measurements and test commands](tests/CHAT_SWITCH.md)
+
+## Persistent NVMe KV Page Cache
+
+Pass `--kv-cache-dir <path>` (optional `--kv-cache-mib <N>`, default `8192`) to persist inactive and shutdown KV prefixes across server restarts, model swaps, and shared-prefix sessions:
+
+- **Content-addressed immutable 256-token pages (`1.65 MiB` each):** chained SHA-256 keyed by `(model + patch + KV mode + draft + prefix tokens)` — each page is written once, avoiding `~98.8%` of redundant page writes on continuations and sharing common prefixes across sessions.
+- **Zero extra VRAM, zero external dependencies:** lazy flush on RAM eviction or clean shutdown, atomic `.tmp` renames, CRC-32C/SHA-256 validation with safe fallback on damage, and LRU eviction with orphan page GC.
 
 ## Key Engineering
 

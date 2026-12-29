@@ -23,6 +23,10 @@
 #include <thread>
 #include <unordered_set>
 
+// The engine destructor can now archive a live prefix before freeing KV.
+// This recorder never owns a device or copies a device buffer.
+namespace rdna4 { MemStats query_mem_stats() { return {}; } }
+
 namespace {
 namespace rdna4 { using namespace ::rdna4; }
 #include "engine.h"
@@ -131,6 +135,7 @@ hipError_t replay(hipGraphExec_t exec) {
 }
 
 #define hipFree(...) hipSuccess
+#define hipMemcpy(...) hipSuccess
 #include "weights.cpp"
 // Engine::launch_kernel receives the name before HIP would resolve a handle.
 #define hipModuleLaunchKernel(...) record(name, gx, gy, gz, bx, args)

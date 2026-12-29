@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.h"
+#include "disk_kv_cache.h"
 #include "server.h"
 #include "suffix_draft.h"
 #include "weights.h"
@@ -32,21 +33,8 @@ struct EngineConfig {
   const Tokenizer* tokenizer = nullptr; // Borrowed from the owning model session.
   bool strict_memory = false;
   int context_cache_mib = 2304; // host memory for inactive text conversations, 0 disables
-};
-
-struct PrefixSnapshot {
-  int aligned_pos = 0; // multiple of PAGE_TOKENS / max_t
-  std::vector<int> prefix_ids;
-  std::vector<ImageSpan> image_spans;
-  std::vector<uint16_t> slide_k;
-  std::vector<uint16_t> slide_v;
-  std::vector<std::vector<uint16_t>> draft_k;
-  std::vector<std::vector<uint16_t>> draft_v;
-  // Only uninterrupted, page-aligned prompt prefill is replayable across chats.
-  bool replayable = false;
-  std::unique_ptr<uint8_t[]> full;
-  size_t full_bytes() const { return size_t(aligned_pos / PAGE_TOKENS) * KVPool::bytes_per_page_all(); }
-  size_t host_bytes() const;
+  std::string kv_cache_dir; // empty disables all persistent cache I/O
+  int kv_cache_mib = 8192;
 };
 
 class Engine {
@@ -183,9 +171,11 @@ private:
   PrefixSnapshot ckpt_;
   PrefixSnapshot replay_anchor_;  // last cold-equivalent prefix while the live chat advances
   std::list<PrefixSnapshot> inactive_;  // MRU first, scoped to this loaded model
+  std::unique_ptr<DiskKVCache> disk_cache_;
   void forget_live_checkpoint();
+  void guard_prefix_write(int pos0);
   size_t inactive_bytes() const;
-  void archive_prefix();
+  void archive_prefix(bool flush = false);
   PrefixSnapshot take_prefix(const std::vector<int>& prompt, int longer_than, bool need_draft);
   bool transfer_full_prefix(PrefixSnapshot& snapshot, bool restore);
   float* d_draft_feats_ = nullptr;

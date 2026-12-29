@@ -14,7 +14,17 @@
 #include <stdexcept>
 #include <unordered_set>
 
+// The host and raw check builds enumerate translation units explicitly, as
+// with the loaders below. The disk module also builds alone without HIP.
+#include "disk_kv_cache.cpp"
+
 namespace rdna4 {
+static_assert(PAGE_TOKENS == disk_kv::tokens && FULL_LAYERS == disk_kv::layers &&
+              KV_DIM * PAGE_TOKENS == disk_kv::values &&
+              KVH * PAGE_TOKENS * sizeof(_Float16) == disk_kv::scales &&
+              KVPool::bytes_per_page_all() == disk_kv::page_bytes &&
+              SLIDE_LAYERS * WINP * KV_DIM == disk_kv::slide_words &&
+              (WIN + 16) * 1024 == disk_kv::draft_words);
 static const char* ggml_kernel_suffix(uint32_t type);
 
 namespace {
@@ -289,6 +299,11 @@ bool Engine::init(const EngineConfig& cfg, std::string* err) {
 }
 
 bool Engine::init_resources(std::string* err) {
+  if (!cfg_.kv_cache_dir.empty() && cfg_.kv_cache_mib > 0 && !cfg_.strict_memory &&
+      cfg_.max_t == PAGE_TOKENS) {
+    disk_cache_ = DiskKVCache::open(cfg_.kv_cache_dir, cfg_.kv_cache_mib,
+                                   {cfg_.model_dir, cfg_.weight_delta_path, cfg_.draft_path});
+  }
   CK_HIP(hipInit(0));
   CK_HIP(hipSetDevice(0));
   CK_HIP(hipStreamCreate(&stream_));
@@ -324,6 +339,13 @@ bool Engine::init_resources(std::string* err) {
 }
 
 void Engine::shutdown() {
+  if (disk_cache_) {
+    // Oldest first so a tight budget preferentially retains the live chat.
+    for (auto it = inactive_.rbegin(); it != inactive_.rend(); ++it) disk_cache_->save(*it);
+    inactive_.clear();
+    archive_prefix(true); // Full pages still reside on the device.
+    disk_cache_.reset();
+  }
   if (delta_ && stream_) (void)hipStreamSynchronize(stream_);
   destroy_graphs();
   d_draft_feats_ = nullptr;
@@ -482,17 +504,18 @@ void Engine::reset() {
   target_writes_ = draft_writes_ = {};
 }
 
-size_t PrefixSnapshot::host_bytes() const {
-  size_t bytes = full_bytes() + prefix_ids.capacity() * sizeof(int);
-  bytes += (slide_k.capacity() + slide_v.capacity()) * sizeof(uint16_t);
-  for (const auto& k : draft_k) bytes += k.capacity() * sizeof(uint16_t);
-  for (const auto& v : draft_v) bytes += v.capacity() * sizeof(uint16_t);
-  return bytes;
-}
-
 void Engine::forget_live_checkpoint() {
   ckpt_ = {};
   replay_anchor_ = {};
+}
+
+// Raw diagnostics can bypass generate() and overwrite the device prefix
+// before shutdown. Never persist such rows under the previous request's IDs.
+void Engine::guard_prefix_write(int pos0) {
+  if (disk_cache_ && (pos0 < ckpt_.aligned_pos || pos0 < replay_anchor_.aligned_pos)) {
+    forget_live_checkpoint();
+    reset();
+  }
 }
 
 void Engine::clear_prefix_ckpt() {
@@ -548,17 +571,23 @@ PrefixSnapshot Engine::take_prefix(const std::vector<int>& prompt, int longer_th
 
 // Called just before a different prompt can overwrite the live full KV.
 // The sliding and draft rings were captured at exactly the same boundary.
-void Engine::archive_prefix() {
+void Engine::archive_prefix(bool flush) {
   auto& s = ckpt_.replayable ? ckpt_ : replay_anchor_;
   if (!s.replayable || !s.image_spans.empty() || !resident_spans_.empty() ||
       !checkpoint_matches(s, resident_ids_, {})) return;
   const size_t budget = size_t(cfg_.context_cache_mib) << 20;
   const size_t bytes = s.host_bytes();
-  if (bytes > budget) return;
-  size_t used = inactive_bytes();
-  while (used > budget - bytes) {
-    used -= inactive_.back().host_bytes();
-    inactive_.pop_back();
+  // A snapshot too large for RAM (including a zero RAM budget) is an
+  // immediate eviction. Otherwise the active and inactive chats stay in RAM.
+  const bool to_disk = flush || bytes > budget;
+  if (to_disk && (!disk_cache_ || !disk_cache_->fits(s))) return;
+  if (!to_disk) {
+    size_t used = inactive_bytes();
+    while (used > budget - bytes) {
+      used -= inactive_.back().host_bytes();
+      if (disk_cache_) disk_cache_->save(inactive_.back());
+      inactive_.pop_back();
+    }
   }
   try {
     if (!s.full) {
@@ -572,7 +601,8 @@ void Engine::archive_prefix() {
         return;
       }
     }
-    inactive_.push_front(std::move(s));
+    if (to_disk) disk_cache_->save(s);
+    else inactive_.push_front(std::move(s));
   } catch (const std::bad_alloc&) {
     // A cache miss is preferable to failing a request under memory pressure.
     s.full.reset();
@@ -1472,6 +1502,7 @@ void Engine::forward_prompt_slice(const int* ids, const std::vector<ImageSpan>& 
 }
 
 void Engine::submit_prefill(int slot, int pos0, int T) {
+  guard_prefix_write(pos0);
   upload_pos(pos0, slot);
   CK_HIP(hipMemcpyAsync(d_eraw_, h_eraw_[slot], (size_t)T * H * 4, hipMemcpyHostToDevice, stream_));
   record_h2d(slot);
@@ -1484,6 +1515,7 @@ void Engine::submit_prefill(int slot, int pos0, int T) {
 }
 
 int Engine::decode1(int tok, int pos0, float* h_logits_out) {
+  guard_prefix_write(pos0);
   bool grew = kv_.ensure_tokens(pos0 + 1);
   if (cfg_.use_graphs && (grew || !graph_dec1_ || !graph_ver16_ || !graph_pre256_)) ensure_graphs();
   int slot = h2d_slot_ & 1;
@@ -1510,6 +1542,7 @@ int Engine::decode1(int tok, int pos0, float* h_logits_out) {
 }
 
 void Engine::submit_verify16(const int* ids16, int pos0) {
+  guard_prefix_write(pos0);
   bool grew = kv_.ensure_tokens(pos0 + 16);
   if (cfg_.use_graphs && (grew || !graph_dec1_ || !graph_ver16_ || !graph_pre256_)) ensure_graphs();
   int slot = h2d_slot_ & 1;
@@ -1566,6 +1599,7 @@ float* Engine::read_logit_rows(int first, int count) {
 }
 
 void Engine::profile_at(int pos0) {
+  guard_prefix_write(0);
   static const char* BNAME[ProfileBuckets::N] = {
     "rms_norm", "prep", "tern_gemm", "q4_kv", "qk_rope_kv", "attn_slide",
     "attn_full", "attn_merge", "sum_partials", "lm_head", "argmax", "h2d_embed", "other"
@@ -1784,7 +1818,7 @@ GenResult Engine::generate(const GenRequest& req) {
   bool draft_on = (draft_ && draft_->ready());
   constexpr int draft_ring = WIN + 16;
   const double prepare_start = now_ms();
-  const bool chat_cache = cfg_.context_cache_mib > 0 && !cfg_.strict_memory &&
+  const bool chat_cache = (cfg_.context_cache_mib > 0 || disk_cache_) && !cfg_.strict_memory &&
                           cfg_.max_t == PAGE_TOKENS && !mixed;
 
   // Level 1: Hot resident KV reuse (exact within ring slack)
@@ -1825,9 +1859,15 @@ GenResult Engine::generate(const GenRequest& req) {
     use_live = true;
   }
   PrefixSnapshot incoming;
-  if (chat_cache && req.external && !inactive_.empty()) {
+  uint64_t disk_bytes = 0;
+  double disk_start = 0;
+  if (chat_cache && req.external && (!inactive_.empty() || disk_cache_)) {
     const int local = hot ? lcp : (use_live ? ckpt_.aligned_pos : 0);
     incoming = take_prefix(prompt, local, draft_on);
+    if (!incoming.full && disk_cache_ && local < (P - 1) / PAGE_TOKENS * PAGE_TOKENS) {
+      disk_start = now_ms();
+      incoming = disk_cache_->load(prompt, local, draft_on, &disk_bytes);
+    }
     if (incoming.full) hot = use_live = false;
   }
 
@@ -1880,6 +1920,10 @@ GenResult Engine::generate(const GenRequest& req) {
     if (draft_on) draft_->restore_kv_from_host(ckpt_.draft_k, ckpt_.draft_v);
     resident_ids_ = ckpt_.prefix_ids;
     cached = pos_ = ckpt_.aligned_pos;
+    if (disk_bytes) {
+      std::fprintf(stderr, "[KV-DISK] hit aligned=%d pages=%d read=%.1f MiB in %.1f ms\n",
+                   cached, cached / PAGE_TOKENS, disk_bytes / 1048576.0, now_ms() - disk_start);
+    }
     // Only the window ending at the snapshot is guaranteed valid.
     target_writes_ = {pos_ + (WINP - WIN)};
     draft_writes_ = {pos_ + (draft_ring - WIN)};
@@ -1929,7 +1973,7 @@ GenResult Engine::generate(const GenRequest& req) {
         // tail. Its KV is valid locally but differs from a fresh page prefill.
         // Retain the older cold-equivalent boundary for a future chat switch.
         if (!replayable && ckpt_.replayable &&
-            ckpt_.host_bytes() <= (size_t(cfg_.context_cache_mib) << 20))
+            (disk_cache_ || ckpt_.host_bytes() <= (size_t(cfg_.context_cache_mib) << 20)))
           replay_anchor_ = std::move(ckpt_);
         if (replayable) replay_anchor_ = {};
         ckpt_.full.reset();

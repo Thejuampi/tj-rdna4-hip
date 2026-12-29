@@ -1,0 +1,65 @@
+#pragma once
+
+#include "server.h"
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace rdna4 {
+
+// Version 1 is the native 256-row Glimmer Q8 full-attention layout. Keep the
+// disk reader independent of HIP and check these dimensions in engine.cpp.
+namespace disk_kv {
+struct Store;
+using Hash = std::array<uint8_t, 32>;
+inline constexpr int tokens = 256, layers = 13;
+inline constexpr size_t values = tokens * 256, scales = tokens * 2 * sizeof(uint16_t);
+inline constexpr size_t page_bytes = layers * 2 * (values + scales);
+inline constexpr size_t slide_words = 39ull * 2304 * 256;
+inline constexpr size_t draft_layers = 5, draft_words = 2064ull * 1024;
+
+struct Model {
+  std::string gguf, patch, draft;
+  std::string kv_mode = "q8-f16sc-vt/slide-f16";
+};
+} // namespace disk_kv
+
+// Shared host representation. The full buffer is layer-major, then plane-major
+// (K, Vt, K scale, V scale), with all pages of one plane contiguous.
+struct PrefixSnapshot {
+  int aligned_pos = 0;
+  std::vector<int> prefix_ids;
+  std::vector<ImageSpan> image_spans;
+  std::vector<uint16_t> slide_k, slide_v;
+  std::vector<std::vector<uint16_t>> draft_k, draft_v;
+  bool replayable = false; // Only uninterrupted, page-aligned prompt prefill.
+  std::unique_ptr<uint8_t[]> full;
+  size_t full_bytes() const { return size_t(aligned_pos / disk_kv::tokens) * disk_kv::page_bytes; }
+  size_t host_bytes() const;
+};
+
+// Owned by one serialized engine session. Cache failures are best effort.
+class DiskKVCache {
+public:
+  struct Stats {
+    uint64_t pages_written = 0, page_bytes_written = 0;
+    uint64_t tips_written = 0, tip_bytes_written = 0;
+    uint64_t evictions = 0, pages_collected = 0;
+  };
+  static std::unique_ptr<DiskKVCache> open(const std::string& directory, int mib,
+                                           const disk_kv::Model& model) noexcept;
+  ~DiskKVCache();
+  const disk_kv::Hash& model_key() const;
+  const Stats& stats() const;
+  bool fits(const PrefixSnapshot& snapshot) const noexcept;
+  bool save(const PrefixSnapshot& snapshot) noexcept;
+  PrefixSnapshot load(const std::vector<int>& prompt, int longer_than, bool need_draft,
+                      uint64_t* bytes_read = nullptr) noexcept;
+private:
+  DiskKVCache();
+  std::unique_ptr<disk_kv::Store> impl_;
+};
+
+} // namespace rdna4

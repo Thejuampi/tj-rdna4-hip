@@ -7,9 +7,11 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -90,6 +92,42 @@ void same(const Result& reference, const Result& actual, const std::string& name
     if (std::bit_cast<uint32_t>(reference.logits[i]) != std::bit_cast<uint32_t>(actual.logits[i]))
       throw std::runtime_error(name + " first differing logit " + std::to_string(i));
   if (reference.ids != actual.ids) throw std::runtime_error(name + " generated different IDs");
+}
+
+// Run each half in a separate process. Reuse the normal external generation
+// path, including draft injection, prefix selection, and the first-token clock.
+void restart(Engine& engine, const Tokenizer& tok, int n, const std::string& file, bool record) {
+  auto ids = prompt(tok, n, "a survey of the islands");
+  auto result = run(engine, ids, record ? "cold" : "disk", record ? 0 : checkpoint(n));
+  engine.shutdown();
+  auto transfer = [](auto& stream, Result& r) {
+    auto block = [&](void* data, size_t bytes) {
+      if constexpr (std::is_same_v<std::remove_reference_t<decltype(stream)>, std::ofstream>)
+        stream.write(static_cast<const char*>(data), bytes);
+      else stream.read(static_cast<char*>(data), bytes);
+    };
+    block(&r.first_ms, sizeof(r.first_ms));
+    block(r.ids.data(), 6 * sizeof(int));
+    block(r.logits.data(), VOCAB * sizeof(float));
+    if (!stream) throw std::runtime_error("restart reference I/O failed");
+  };
+  if (record) {
+    std::ofstream out(file, std::ios::binary);
+    transfer(out, result);
+    out.close();
+    if (!out) throw std::runtime_error("restart reference close failed");
+    std::printf("[DISK COLD] tokens=%d cached=0 TTFT_ms=%.2f\n", n, result.first_ms);
+  } else {
+    Result reference;
+    reference.ids.resize(6);
+    std::ifstream in(file, std::ios::binary);
+    transfer(in, reference);
+    if (in.peek() != EOF) throw std::runtime_error("wrong restart reference length");
+    same(reference, result, "disk restart");
+    std::printf("[DISK PASS] tokens=%d cached=%d exact_logits=%d exact_ids=6 "
+                "cold_ms=%.2f restored_ms=%.2f speedup=%.2fx\n", n, result.cached, VOCAB,
+                reference.first_ms, result.first_ms, reference.first_ms / result.first_ms);
+  }
 }
 
 void check(Engine& engine, const Tokenizer& tok, int n) {
@@ -173,12 +211,21 @@ int main(int argc, char** argv) {
     config.model_dir.clear();
     config.hsaco_path.clear();
     int tokens = 4096, long_tokens = 0;
+    std::string baseline;
+    bool record = false;
     for (int i = 1; i < argc; ++i) {
       std::string key(argv[i]);
       if (++i == argc) throw std::runtime_error("Missing value for " + key);
       if (key == "--model") config.model_dir = argv[i];
       else if (key == "--hsaco") config.hsaco_path = argv[i];
       else if (key == "--draft") config.draft_path = argv[i];
+      else if (key == "--weight-delta") config.weight_delta_path = argv[i];
+      else if (key == "--kv-cache-dir") config.kv_cache_dir = argv[i];
+      else if (key == "--record-cold" || key == "--check-restart") {
+        if (!baseline.empty()) throw std::runtime_error("choose one restart phase");
+        record = key == "--record-cold";
+        baseline = argv[i];
+      }
       else if (key == "--tokens") tokens = std::stoi(argv[i]);
       else if (key == "--long-tokens") long_tokens = std::stoi(argv[i]);
       else throw std::runtime_error("Unknown option " + key);
@@ -187,6 +234,8 @@ int main(int argc, char** argv) {
         tokens <= PAGE_TOKENS || tokens > config.max_ctx - 512 ||
         (long_tokens && (long_tokens < 1024 || long_tokens > config.max_ctx - 6)))
       throw std::runtime_error("Usage: --model FILE --hsaco FILE [--draft FILE] [--tokens N > 256] [--long-tokens N]");
+    if (config.kv_cache_dir.empty() != baseline.empty())
+      throw std::runtime_error("--kv-cache-dir needs --record-cold FILE or --check-restart FILE");
     config.use_spec = !config.draft_path.empty();
     Tokenizer tokenizer;
     std::string error;
@@ -194,6 +243,10 @@ int main(int argc, char** argv) {
     if (!tokenizer.load(path.string(), &error)) throw std::runtime_error(error);
     Engine engine;
     if (!engine.init(config, &error)) throw std::runtime_error(error);
+    if (!baseline.empty()) {
+      restart(engine, tokenizer, tokens, baseline, record);
+      return 0;
+    }
     check(engine, tokenizer, tokens);
     if (long_tokens) check_long(engine, tokenizer, long_tokens);
     return 0;

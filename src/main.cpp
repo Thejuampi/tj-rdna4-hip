@@ -408,7 +408,8 @@ std::vector<int> plain_ids(const rdna4::Tokenizer& tok, const std::string& user_
   m.set("content", user_msg);
   msgs.push_back(std::move(m));
   req.set("messages", std::move(msgs));
-  return tok.encode(rdna4::render_plain(req), true);
+  // Single-round speculative parity checks compare answer tokens directly.
+  return tok.encode(rdna4::render_plain(req).append(rdna4::kUserRoute), true);
 }
 
 std::vector<int> parse_ints(const std::string& s) {
@@ -470,6 +471,7 @@ struct CommandLine {
   std::string serve_host = "127.0.0.1";
   int serve_port = 8090;
   rdna4::SamplerParams serve_defaults;
+  std::string default_reasoning_effort = rdna4::kDefaultReasoningEffort;
   int bench_pos = 0;
   bool quality_gate = false;
   bool gate_no_basic = false;
@@ -567,6 +569,13 @@ std::optional<int> CommandLine::parse(int argc, char** argv) {
     else if (a == "--lazy-load") lazy_load = true;
     else if (a == "--host") serve_host = next();
     else if (a == "--port") serve_port = std::atoi(next());
+    else if (a == "--default-reasoning-effort") {
+      default_reasoning_effort = next();
+      if (!rdna4::valid_default_effort(default_reasoning_effort)) {
+        std::fprintf(stderr, "--default-reasoning-effort must be low, medium, high or xhigh\n");
+        return 1;
+      }
+    }
     else if (a == "--default-temp") serve_defaults.temp = std::atof(next());
     else if (a == "--default-top-p") serve_defaults.top_p = std::atof(next());
     else if (a == "--default-min-p") serve_defaults.min_p = std::atof(next());
@@ -585,6 +594,7 @@ std::optional<int> CommandLine::parse(int argc, char** argv) {
                   "  --image-max-tokens N  (maximum projected rows per image)\n"
                   "  --image PATH          (repeatable, images in order before --prompt TEXT)\n"
                   "  --serve               (start OpenAI-compatible HTTP server)\n"
+                  "  --default-reasoning-effort low|medium|high|xhigh (default high)\n"
                   "  --lazy-load           (with --serve, load on first request)\n"
                   "  --hsaco PATH          (default rdna4_kernels.hsaco next to exe)\n"
                   "  --weight-delta FILE   (optional Glimmer GGUF projection or residual sidecar)\n"
@@ -668,36 +678,28 @@ int CommandLine::run() {
       }
       msgs.push_back(std::move(m));
       req.set("messages", std::move(msgs));
-      int n_gen = max_new > 0 ? max_new : 128;
-      rdna4::Engine::GenStats st;
-      std::vector<int> out;
+      req.set("reasoning_effort", default_reasoning_effort);
+      rdna4::EncodedPrompt encoded;
       if (images.empty()) {
-        std::string rendered = rdna4::render_plain(req);
-        std::vector<int> ids = tok.encode(rendered, true);
-        out = eng.generate_greedy(ids, n_gen, &st);
+        encoded.ids = tok.encode(rdna4::render_plain(req), true);
       } else {
         auto rendered = rdna4::render_plain_multimodal(req, session.media_marker());
-        rdna4::EncodedPrompt encoded;
         std::string error;
         bool client_error = false;
         if (!session.prepare_multimodal(rendered, images, encoded, error, client_error))
           throw std::runtime_error(error);
-        rdna4::GenRequest gen;
-        gen.prompt_ids = std::move(encoded.ids);
-        gen.image_spans = std::move(encoded.image_spans);
-        gen.max_new = n_gen;
-        gen.external = false;
-        auto result = session.generate(std::move(gen));
-        out = std::move(result.out_ids);
-        st.cached = result.cached_tokens;
-        st.prompt_tokens = result.prompt_tokens;
-        st.gen_tokens = static_cast<int>(out.size());
-        st.prefill_ms = result.prefill_ms;
-        st.decode_ms = result.decode_ms;
       }
+      const auto turn = rdna4::generate_chat(session, std::move(encoded), req, config.max_ctx,
+                                             max_new > 0 ? max_new : 128, {});
+      rdna4::Engine::GenStats st;
+      st.cached = static_cast<int>(turn.usage.get_int("muse_cached"));
+      st.prompt_tokens = static_cast<int>(turn.usage.get_int("prompt_tokens"));
+      st.gen_tokens = static_cast<int>(turn.usage.get_int("completion_tokens"));
+      st.prefill_ms = turn.usage.get_double("muse_prefill_ms");
+      st.decode_ms = turn.usage.get_double("muse_decode_ms");
       std::printf("[GEN] prompt=%d gen=%d prefill=%.1fms (%.0f tok/s) decode=%.1fms (%.2f tok/s)\n",
                   st.prompt_tokens, st.gen_tokens, st.prefill_ms, st.prefill_tps(), st.decode_ms, st.decode_tps());
-      std::printf("OUT_TEXT:\n%s\n", tok.decode(out, true).c_str());
+      std::printf("OUT_TEXT:\n%s\n", turn.content.c_str());
     }
 
     if (!ids_str.empty()) {
@@ -865,6 +867,7 @@ int CommandLine::run() {
 
     if (serve_mode) {
       auto callbacks = manager.server_callbacks();
+      callbacks.default_reasoning_effort = default_reasoning_effort;
       std::printf("[SERVE] listening on http://%s:%d (models=%zu, default=%s)\n",
                   serve_host.c_str(), serve_port, callbacks.models.size(), manager.default_model_id().c_str());
       std::fflush(stdout);

@@ -32,6 +32,7 @@ The default budget for inactive chats is 2,304 MiB. Set `--context-cache-mib 0` 
 - **Bit-exact packed `half2` + `V_FMA_MIX_F32` dequantization:** uses `v_perm_b32` + `v_pk_fma_f16` on RDNA4 WMMA paths, native `V_FMA_MIX_F32` mixed-precision IQ decode1, and 631-launch paired Q+K / Gate+V raw decode.
 - **Fused 736-launch `verify16` + Byte-Aligned Suffix Automaton (`SAM`) + DFlash-2:** cuts `verify16` from 1,149 → 736 launches (`24.2 ms` @ 0K, `30.1 ms` @ 142K) with 16-query shared Q8 KV tiles, pairs DFlash-2 with a request-local byte-aligned SAM + edit drafter, and keeps DFlash resident at 142K via trim-first WDDM VRAM guarding.
 - **DPP16 prefill attention:** replaces `__shfl_xor_sync` with 1-cycle RDNA4 `mov_dpp` and hoists persistent `Q` fragments outside the KV loop.
+- **Native Muse-Glimmer-1.5 reasoning & OpenAI protocol parity:** supports native `<self> → <user>` multi-round reasoning on both plain and tool requests (`high=256`, `xhigh=512`, raised `self_budget` up to `8,192`/`12,288` tok), UTF-8 multi-byte SSE buffering, `response_format` JSON-schema instructions, and qualified namespaced tool routing — lifting 60-task hard deterministic accuracy from **`38.3% → 85.0%`** (`+46.7 pp`, exact McNemar `p = 1.9e-6`) on `glimmer 1.5` (`100%` on 16K multi-hop & tool reasoning, `91.7%` on competition math).
 - **Native HIP Graph DFlash-2 drafter + OpenAI-compatible HTTP/SSE server:** zero-dependency Win32/Winsock2 server with BF16 host embeddings (0 VRAM) and automatic KV-pool VRAM guard.
 
 ## Build & Run (Windows + ROCm)

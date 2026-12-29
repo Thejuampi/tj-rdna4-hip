@@ -2006,4 +2006,29 @@ std::string Tokenizer::decode(const std::vector<int>& ids, bool skip_special) co
   return out;
 }
 
+std::string take_complete_utf8(std::string& pending) {
+  std::string text;
+  text.reserve(pending.size());
+  size_t pos = 0;
+  while (pos < pending.size()) {
+    uint32_t cp;
+    size_t next;
+    decode_utf8(pending.data(), pending.size(), pos, cp, next);
+    // The scanner consumes a single byte on invalid or incomplete input.
+    // A genuine U+FFFD consumes three bytes and is preserved.
+    if (cp == 0xfffd && next == pos + 1) {
+      const auto lead = static_cast<unsigned char>(pending[pos]);
+      const size_t width = lead < 0xc2 || lead > 0xf4 ? 0 : lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
+      if (pending.size() - pos < width &&
+          std::all_of(pending.begin() + next, pending.end(),
+                      [](unsigned char b) { return (b & 0xc0) == 0x80; })) break;
+    } else {
+      text.append(pending, pos, next - pos);
+    }
+    pos = next;
+  }
+  pending.erase(0, pos);
+  return text;
+}
+
 } // namespace rdna4

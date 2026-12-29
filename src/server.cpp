@@ -15,6 +15,7 @@
 
 #include "server.h"
 #include "chat_template.h"
+#include "tokenizer.h"
 
 #include <algorithm>
 #include <atomic>
@@ -42,7 +43,7 @@ namespace {
 
 constexpr size_t kMaxHeaderBytes = 64 * 1024;
 constexpr size_t kMaxBodyBytes = 16 * 1024 * 1024;
-constexpr int kMaxToolRounds = 10;
+constexpr int kMaxChatRounds = 10;
 constexpr const char* kCycleNotice = "\n\n[Se interrumpió la generación por repetición.]";
 constexpr const char* kToolFormatError = "Error de formato. No se ejecutó la herramienta.";
 
@@ -60,14 +61,6 @@ std::string trim_ows(std::string_view sv) {
   size_t e = sv.size();
   while (e > b && (sv[e - 1] == ' ' || sv[e - 1] == '\t' || sv[e - 1] == '\r')) --e;
   return std::string(sv.substr(b, e - b));
-}
-
-void strip_trailing_fffd(std::string& s) {
-  constexpr std::string_view kFffd = "\xEF\xBF\xBD";
-  while (s.size() >= kFffd.size() &&
-         s.compare(s.size() - kFffd.size(), kFffd.size(), kFffd) == 0) {
-    s.resize(s.size() - kFffd.size());
-  }
 }
 
 int64_t now_ns() {
@@ -113,23 +106,23 @@ bool send_all(SOCKET sock, std::string_view sv) {
   return send_all(sock, sv.data(), sv.size());
 }
 
-bool send_json_response(SOCKET sock, int code, const json::Value& body_val) {
+bool send_json_response(const HttpWrite& write, int code, const json::Value& body_val) {
   std::string body = json::dumps(body_val);
   std::string hdr = "HTTP/1.1 " + std::to_string(code) + " " + http_status_text(code) +
                     "\r\nContent-Type: application/json\r\nContent-Length: " +
                     std::to_string(body.size()) +
                     "\r\nConnection: close\r\n\r\n";
-  return send_all(sock, hdr) && send_all(sock, body);
+  return write(hdr) && write(body);
 }
 
-bool send_error_json(SOCKET sock, int code, std::string_view msg, const char* error_code = nullptr) {
+bool send_error_json(const HttpWrite& write, int code, std::string_view msg, const char* error_code = nullptr) {
   json::Value err = json::Value::object();
   err.set("message", json::Value(msg));
   err.set("type", code < 500 ? "invalid_request_error" : "server_error");
   if (error_code) err.set("code", error_code);
   json::Value root = json::Value::object();
   root.set("error", std::move(err));
-  return send_json_response(sock, code, root);
+  return send_json_response(write, code, root);
 }
 
 MultimodalImageInput decode_image_url(std::string_view url, uint64_t max_bytes) {
@@ -222,7 +215,7 @@ std::vector<MultimodalImageInput> extract_images(const json::Value& req, const R
 }
 
 // Finish rendering, projection and context checks before sending any SSE bytes.
-bool prepare_prompt(SOCKET client, ModelSession& session, const RegisteredModelInfo& model,
+bool prepare_prompt(const HttpWrite& client, ModelSession& session, const RegisteredModelInfo& model,
                     const json::Value& req, const std::vector<MultimodalImageInput>& images,
                     bool with_tools, EncodedPrompt& out) {
   std::string prompt;
@@ -255,16 +248,16 @@ bool prepare_prompt(SOCKET client, ModelSession& session, const RegisteredModelI
   return true;
 }
 
-bool send_sse_headers(SOCKET sock) {
+bool send_sse_headers(const HttpWrite& write) {
   static constexpr std::string_view kHdr =
       "HTTP/1.1 200 OK\r\n"
       "Content-Type: text/event-stream\r\n"
       "Cache-Control: no-cache\r\n"
       "Connection: close\r\n\r\n";
-  return send_all(sock, kHdr);
+  return write(kHdr);
 }
 
-bool send_sse_chunk(SOCKET sock,
+bool send_sse_chunk(const HttpWrite& write,
                     const json::Value& base,
                     const json::Value& delta,
                     const char* finish_reason = nullptr,
@@ -289,10 +282,10 @@ bool send_sse_chunk(SOCKET sock,
   }
 
   std::string frame = "data: " + json::dumps_compact(pkt) + "\n\n";
-  return send_all(sock, frame);
+  return write(frame);
 }
 
-auto make_prefill_reporter(SOCKET client, const json::Value& base, bool inkling, bool& client_broken) {
+auto make_prefill_reporter(const HttpWrite& client, const json::Value& base, bool inkling, bool& client_broken) {
   return [client, &base, inkling, &client_broken](int loaded, int total, int cached,
                                                  int computed, double elapsed_ms) {
     if (!std::isfinite(elapsed_ms) || elapsed_ms < 0.0) elapsed_ms = 0.0;
@@ -313,7 +306,7 @@ auto make_prefill_reporter(SOCKET client, const json::Value& base, bool inkling,
       char comment[96];
       std::snprintf(comment, sizeof(comment), ": inkling-prefill %d %d %d %.0f\n\n",
                     loaded, total, computed, std::min(elapsed_ms, static_cast<double>(UINT32_MAX)));
-      if (!send_all(client, comment)) {
+      if (!client(comment)) {
         client_broken = true;
         return false;
       }
@@ -323,12 +316,12 @@ auto make_prefill_reporter(SOCKET client, const json::Value& base, bool inkling,
   };
 }
 
-bool send_sse_done(SOCKET sock) {
+bool send_sse_done(const HttpWrite& write) {
   static constexpr std::string_view kDone = "data: [DONE]\n\n";
-  return send_all(sock, kDone);
+  return write(kDone);
 }
 
-bool send_chat_completion_response(SOCKET sock,
+bool send_chat_completion_response(const HttpWrite& write,
                                    const json::Value& base,
                                    json::Value message,
                                    const char* finish_reason,
@@ -347,7 +340,7 @@ bool send_chat_completion_response(SOCKET sock,
     resp.set("usage", usage);
   }
   resp.set("choices", std::move(choices));
-  return send_json_response(sock, 200, resp);
+  return send_json_response(write, 200, resp);
 }
 
 struct HttpRequest {
@@ -639,14 +632,9 @@ int resolve_max_tokens(const json::Value& req, int default_max) {
   return static_cast<int>(std::min<int64_t>(val, default_max));
 }
 
-std::string raw_reasoning_effort(const json::Value& req) {
-  std::string level = req.get_str("reasoning_effort", "");
-  if (level.empty()) {
-    if (const json::Value* r = req.get("reasoning"); r && r->is_object()) {
-      level = r->get_str("effort", "");
-    }
-  }
-  return level;
+const json::Value* request_tools(const json::Value& req) {
+  const auto* tools = req.get("tools");
+  return tools && tools->is_array() && !tools->empty() ? tools : nullptr;
 }
 
 struct RouteEntry {
@@ -655,13 +643,15 @@ struct RouteEntry {
   bool is_planning = false;
 };
 
-int self_token_budget(const json::Value& req, int remaining) {
-  const std::string level = effort(req);
-  int tokens = 2560;
-  if (level == "low") tokens = 512;
-  else if (level == "medium") tokens = 1024;
-  else if (level == "xhigh") tokens = 4096;
-  return std::min(tokens, std::max(256, remaining / 2));
+constexpr int kFinalReserve = 512;
+
+int self_token_budget(std::string_view level, int remaining) {
+  if (level == "off") return 0;
+  int ceiling = 8192;
+  if (level == "low") ceiling = 1024;
+  else if (level == "medium") ceiling = 2048;
+  else if (level == "xhigh") ceiling = 12288;
+  return std::min(ceiling, std::max(kFinalReserve, remaining - kFinalReserve));
 }
 
 std::string canonical_tool_sig(const std::string& name, const json::Value* args_v) {
@@ -744,33 +734,12 @@ struct HttpServer::Impl {
   }
 
   void handle_connection(SOCKET client);
-  void handle_chat_completions(SOCKET client, const HttpRequest& req);
+  void handle_chat_completions(std::string_view body, const HttpWrite& client, bool inkling_prefill);
   void record_usage(std::string model, json::Value usage) {
     std::lock_guard lock(status_mu);
     last_model = std::move(model);
     last_usage = std::move(usage);
   }
-  void run_plain_flow(SOCKET client,
-                      ModelSession& session,
-                      const RegisteredModelInfo& model,
-                      const json::Value& req,
-                      const std::vector<MultimodalImageInput>& images,
-                      const SamplerParams& sampler,
-                      const json::Value& base,
-                      int limit,
-                      bool stream,
-                      bool inkling_prefill);
-  void run_tool_flow(SOCKET client,
-                     ModelSession& session,
-                     const RegisteredModelInfo& model,
-                     const json::Value& req,
-                     const std::vector<MultimodalImageInput>& images,
-                     const SamplerParams& sampler,
-                     const json::Value& base,
-                     int limit,
-                     bool stream,
-                     bool inkling_prefill);
-
   ServerCallbacks cb;
   bool wsa_ok = false;
 
@@ -925,8 +894,9 @@ void HttpServer::Impl::handle_connection(SOCKET client) {
   std::string err_msg;
   int rc = read_http_request(client, req, err_msg);
   if (rc < 0) return;
+  const HttpWrite write = [client](std::string_view data) { return send_all(client, data); };
   if (rc > 0) {
-    send_error_json(client, rc, err_msg);
+    send_error_json(write, rc, err_msg);
     return;
   }
 
@@ -939,7 +909,7 @@ void HttpServer::Impl::handle_connection(SOCKET client) {
       body.set("status", "ok");
       body.set("active_model", active.empty() ? json::Value() : json::Value(std::move(active)));
       body.set("models", std::move(models));
-      send_json_response(client, 200, body);
+      send_json_response(write, 200, body);
       return;
     }
     if (req.path == "/v1/models") {
@@ -957,7 +927,7 @@ void HttpServer::Impl::handle_connection(SOCKET client) {
       json::Value root = json::Value::object();
       root.set("object", json::Value("list"));
       root.set("data", std::move(data));
-      send_json_response(client, 200, root);
+      send_json_response(write, 200, root);
       return;
     }
     if (req.path == "/status" || req.path == "/muse/status") {
@@ -968,30 +938,35 @@ void HttpServer::Impl::handle_connection(SOCKET client) {
         root.set("model", last_model.empty() ? json::Value() : json::Value(last_model));
         root.set("last", last_usage);
       }
-      send_json_response(client, 200, root);
+      send_json_response(write, 200, root);
       return;
     }
-    send_error_json(client, 404, "Not found");
+    send_error_json(write, 404, "Not found");
     return;
   }
 
   if (req.method == "POST" && req.path == "/v1/chat/completions") {
-    handle_chat_completions(client, req);
+    const auto header = req.headers.find("x-inkling-prefill");
+    handle_chat_completions(req.body, write, header != req.headers.end() && header->second == "1");
     return;
   }
 
-  send_error_json(client, 404, "Not found");
+  send_error_json(write, 404, "Not found");
 }
 
-void HttpServer::Impl::handle_chat_completions(SOCKET client, const HttpRequest& http_req) {
-  if (http_req.body.empty()) {
+void HttpServer::chat_completions(std::string_view body, const HttpWrite& write, bool inkling_prefill) {
+  impl_->handle_chat_completions(body, write, inkling_prefill);
+}
+
+void HttpServer::Impl::handle_chat_completions(std::string_view body, const HttpWrite& client, bool inkling_prefill) {
+  if (body.empty()) {
     send_error_json(client, 400, "Empty request body");
     return;
   }
 
   json::Value req;
   std::string parse_err;
-  if (!json::try_parse(http_req.body, req, &parse_err) || !req.is_object()) {
+  if (!json::try_parse(body, req, &parse_err) || !req.is_object()) {
     send_error_json(client, 400, parse_err.empty() ? "Invalid JSON body" : parse_err);
     return;
   }
@@ -1028,13 +1003,22 @@ void HttpServer::Impl::handle_chat_completions(SOCKET client, const HttpRequest&
   base.set("created", static_cast<int64_t>(std::time(nullptr)));
 
   bool stream = req.get_bool("stream", false);
-  const auto inkling_header = http_req.headers.find("x-inkling-prefill");
-  const bool inkling_prefill = inkling_header != http_req.headers.end() && inkling_header->second == "1";
-  int limit = resolve_max_tokens(req, model->max_output_tokens);
+  const int limit = resolve_max_tokens(req, model->max_output_tokens);
+  req.set("reasoning_effort", effort(req, cb.default_reasoning_effort));
 
-  const json::Value* tools_v = req.get("tools");
-  bool has_tools = (tools_v && tools_v->is_array() && !tools_v->empty());
-
+  bool headers_sent = false;
+  auto fail = [&](int code, const char* message) {
+    if (!headers_sent) {
+      send_error_json(client, code, message);
+      return;
+    }
+    // HTTP status is committed. Report an interrupted stream as an error
+    // instead of a successful but empty final answer.
+    const auto error = json::Value::object({{"error", json::Value::object({
+        {"type", "server_error"}, {"message", message}})}});
+    client("data: " + json::dumps_compact(error) + "\n\n");
+    send_sse_done(client);
+  };
   try {
     std::vector<MultimodalImageInput> images;
     if (request_has_images(req)) {
@@ -1045,656 +1029,426 @@ void HttpServer::Impl::handle_chat_completions(SOCKET client, const HttpRequest&
         return;
       }
     }
-    std::string error;
-    if (!cb.with_model(model->id, [&](ModelSession& session) {
-          if (has_tools) {
-            run_tool_flow(client, session, *model, req, images, sampler, base, limit, stream, inkling_prefill);
-          } else {
-            run_plain_flow(client, session, *model, req, images, sampler, base, limit, stream, inkling_prefill);
-          }
-        }, error)) {
-      send_error_json(client, 500, error);
-    }
-  } catch (const std::exception& e) {
-    send_error_json(client, 500, e.what());
-  }
-}
-
-void HttpServer::Impl::run_plain_flow(SOCKET client,
-                                      ModelSession& session,
-                                      const RegisteredModelInfo& model,
-                                      const json::Value& req,
-                                      const std::vector<MultimodalImageInput>& images,
-                                      const SamplerParams& sampler,
-                                      const json::Value& base,
-                                      int limit,
-                                      bool stream,
-                                      bool inkling_prefill) {
-  EncodedPrompt encoded;
-  if (!prepare_prompt(client, session, model, req, images, false, encoded)) return;
-  int req_limit = std::min(limit, model.context_length - static_cast<int>(encoded.ids.size()));
-
-  bool headers_sent = false;
-  try {
+    bool broken = false;
+    ChatStream events;
     if (stream) {
-      if (!send_sse_headers(client)) return;
-      headers_sent = true;
-      json::Value role_delta = json::Value::object();
-      role_delta.set("role", json::Value("assistant"));
-      if (!send_sse_chunk(client, base, role_delta)) return;
-    }
-
-    std::vector<int> out_ids;
-    size_t sent_bytes = 0;
-    bool client_broken = false;
-
-    GenRequest greq;
-    greq.prompt_ids = std::move(encoded.ids);
-    greq.image_spans = std::move(encoded.image_spans);
-    greq.max_new = req_limit;
-    greq.sampler = sampler;
-    greq.external = true;
-    greq.on_token = [&](int tok) -> bool {
-      out_ids.push_back(tok);
-      if (stream) {
-        std::string text = session.decode(out_ids, true);
-        strip_trailing_fffd(text);
-        if (text.size() > sent_bytes) {
-          json::Value d = json::Value::object();
-          d.set("content", json::Value(text.substr(sent_bytes)));
-          if (!send_sse_chunk(client, base, d)) {
-            client_broken = true;
+      events.on_delta = [&](const json::Value& delta) {
+        if (!headers_sent) {
+          if (!send_sse_headers(client)) {
+            broken = true;
             return false;
           }
-          sent_bytes = text.size();
+          headers_sent = true;
         }
-      }
-      return true;
-    };
-    greq.on_rewind = [&](size_t new_len) {
-      out_ids.resize(new_len);
-      if (stream) {
-        std::string t = session.decode(out_ids, true);
-        strip_trailing_fffd(t);
-        sent_bytes = t.size();
-      }
-    };
-
-    if (stream) {
-      greq.on_prefill = make_prefill_reporter(client, base, inkling_prefill, client_broken);
-    }
-    int prompt_len = static_cast<int>(greq.prompt_ids.size());
-    GenResult res = session.generate(std::move(greq));
-    if (client_broken) return;
-
-    std::string text = session.decode(res.out_ids, true);
-    bool cyc = res.aborted_cycle;
-    if (cyc) {
-      strip_trailing_fffd(text);
-      text.append(kCycleNotice);
+        broken = !send_sse_chunk(client, base, delta);
+        return !broken;
+      };
+      events.on_prefill = make_prefill_reporter(client, base, inkling_prefill, broken);
     }
 
-    int out_len = static_cast<int>(res.out_ids.size());
-    json::Value usage = build_usage(
-        prompt_len, out_len, res.prefill_ms, res.decode_ms,
-        res.cached_tokens, res.escapes, res.spec_accepted, sampler.active());
-    record_usage(model.id, usage);
+    std::string error;
+    ChatResult result;
+    if (!cb.with_model(model->id, [&](ModelSession& session) {
+          EncodedPrompt prompt;
+          if (!prepare_prompt(client, session, *model, req, images, request_tools(req) != nullptr, prompt)) return;
+          result = generate_chat(session, std::move(prompt), req, model->context_length, limit, sampler, events);
+        }, error)) {
+      fail(500, error.c_str());
+      return;
+    }
+    if (broken || result.usage.is_null()) return;
+    record_usage(model->id, result.usage);
 
-    bool has_stop = !res.out_ids.empty() && is_stop_token(res.out_ids.back());
-    const char* reason = (has_stop || cyc) ? "stop" : "length";
-
+    const bool has_call = !result.tool_call.is_null();
+    json::Value message = json::Value::object();
+    if (has_call) {
+      if (stream) result.tool_call.set("index", 0);
+      json::Value calls = json::Value::array();
+      calls.push_back(std::move(result.tool_call));
+      message.set("tool_calls", std::move(calls));
+    }
     if (stream) {
-      if (sent_bytes < text.size()) {
-        json::Value d = json::Value::object();
-        d.set("content", json::Value(text.substr(sent_bytes)));
-        if (!send_sse_chunk(client, base, d)) return;
-      }
-      if (!send_sse_chunk(client, base, json::Value::object(), reason, &usage)) return;
+      if (has_call && !events.on_delta(message)) return;
+      if (!send_sse_chunk(client, base, json::Value::object(), result.finish_reason, &result.usage)) return;
       send_sse_done(client);
     } else {
-      json::Value msg = json::Value::object();
-      msg.set("role", json::Value("assistant"));
-      msg.set("content", json::Value(text));
-      send_chat_completion_response(client, base, std::move(msg), reason, usage);
+      message.set("role", "assistant");
+      message.set("content", has_call && result.content.empty() ? json::Value(nullptr)
+                                                               : json::Value(std::move(result.content)));
+      if (!result.reasoning.empty()) message.set("reasoning_content", std::move(result.reasoning));
+      send_chat_completion_response(client, base, std::move(message), result.finish_reason, result.usage);
     }
+  } catch (const std::invalid_argument& e) {
+    fail(400, e.what());
   } catch (const std::exception& e) {
-    if (stream && headers_sent) {
-      send_sse_chunk(client, base, json::Value::object(), "stop");
-      send_sse_done(client);
-    } else {
-      send_error_json(client, 500, e.what());
-    }
+    fail(500, e.what());
   }
 }
 
-void HttpServer::Impl::run_tool_flow(SOCKET client,
-                                     ModelSession& session,
-                                     const RegisteredModelInfo& model,
-                                     const json::Value& req,
-                                     const std::vector<MultimodalImageInput>& images,
-                                     const SamplerParams& sampler,
-                                     const json::Value& base,
-                                     int limit,
-                                     bool stream,
-                                     bool inkling_prefill) {
-  const json::Value* tools_v = req.get("tools");
-  std::vector<std::string> tool_names;
-  for (const auto& t : tools_v->as_array()) {
-    std::string fname;
-    if (const json::Value* fn = t.get("function"); fn && fn->is_object()) {
-      fname = fn->get_str("name", "");
-    } else {
-      fname = t.get_str("name", "");
-    }
-    if (!fname.empty()) {
-      tool_names.push_back(std::move(fname));
-    }
-  }
-  if (tool_names.empty()) {
-    send_error_json(client, 400, "No valid tool definitions");
-    return;
-  }
+namespace {
 
-  // Validate tool_choice before rendering or opening SSE stream.
+std::vector<RouteEntry> make_routes(const ModelSession& session, const json::Value& req,
+                                    const json::Value* tools, std::string_view level) {
+  if (!tools && level == "off") return {{"user", {}}};
+
   std::vector<std::string> outputs;
-  std::string choice_mode = "auto";
-  if (const json::Value* tc = req.get("tool_choice"); tc && !tc->is_null()) {
-    if (tc->is_string()) {
-      choice_mode = tc->as_string();
-      if (choice_mode == "auto") {
-        outputs.push_back("user");
-        outputs.insert(outputs.end(), tool_names.begin(), tool_names.end());
-      } else if (choice_mode == "none") {
-        outputs.push_back("user");
-      } else if (choice_mode == "required") {
-        outputs = tool_names;
-      } else {
-        send_error_json(client, 400, "Invalid tool_choice");
-        return;
-      }
-    } else if (tc->is_object()) {
-      choice_mode = "function";
-      std::string forced;
-      if (const json::Value* fn = tc->get("function"); fn && fn->is_object()) {
-        forced = fn->get_str("name", "");
-      } else {
-        forced = tc->get_str("name", "");
-      }
-      if (std::find(tool_names.begin(), tool_names.end(), forced) == tool_names.end()) {
-        send_error_json(client, 400, "Unknown tool");
-        return;
-      }
+  if (!tools) {
+    outputs.push_back("user");
+  } else {
+    auto names = tool_names(*tools);
+    if (names.empty()) throw std::invalid_argument("No valid tool definitions");
+    const auto* choice = req.get("tool_choice");
+    bool allow_commentary = true;
+    if (choice && choice->is_object()) {
+      const auto* fn = choice->get("function");
+      auto forced = (fn && fn->is_object() ? fn : choice)->get_str("name");
+      if (std::find(names.begin(), names.end(), forced) == names.end())
+        throw std::invalid_argument("Unknown tool");
       outputs.push_back(std::move(forced));
     } else {
-      send_error_json(client, 400, "Invalid tool_choice");
-      return;
+      if (choice && !choice->is_null() && !choice->is_string())
+        throw std::invalid_argument("Invalid tool_choice");
+      const auto mode = choice && choice->is_string() ? choice->as_string() : "auto";
+      if (mode != "auto" && mode != "none" && mode != "required")
+        throw std::invalid_argument("Invalid tool_choice");
+      if (mode != "required") outputs.push_back("user");
+      allow_commentary = mode != "none";
+      if (allow_commentary) outputs.insert(outputs.end(), names.begin(), names.end());
     }
-  } else {
-    outputs.push_back("user");
-    outputs.insert(outputs.end(), tool_names.begin(), tool_names.end());
+    if (allow_commentary) outputs.push_back("commentary");
   }
+  if (level != "off") outputs.push_back("self");
 
-  if (choice_mode != "none") {
-    outputs.push_back("commentary");
-  }
-  std::string reff = raw_reasoning_effort(req);
-  if (reff != "none" && reff != "off") {
-    outputs.push_back("self");
-  }
-
-  EncodedPrompt encoded;
-  if (!prepare_prompt(client, session, model, req, images, true, encoded)) return;
-  auto& ids = encoded.ids;
-  int remaining = std::min(limit, model.context_length - static_cast<int>(ids.size()));
-
-  // Precompute prefix token routes corresponding to " to=<recipient><|message|>" minus leading " to".
-  std::vector<RouteEntry> active_routes;
-  std::unordered_set<std::string> seen_outputs;
+  std::vector<RouteEntry> routes;
+  std::unordered_set<std::string> seen;
   for (const auto& name : outputs) {
-    if (!seen_outputs.insert(name).second) continue;
-    std::vector<int> tok_seq = session.encode(" to=" + name + "<|message|>", false);
-    if (tok_seq.size() > 1) {
-      tok_seq.erase(tok_seq.begin());
-    }
-    if (!tok_seq.empty()) {
-      RouteEntry entry;
-      entry.name = name;
-      entry.ids = std::move(tok_seq);
-      entry.is_planning = (name == "self" || name == "commentary");
-      active_routes.push_back(std::move(entry));
-    }
+    if (!seen.insert(name).second) continue;
+    // Tool prompts already contain " to". Plain prompts end at "assistant".
+    auto header = session.encode((tools ? "=" : " to=") + esc_header(name) + "<|message|>", false);
+    if (header.empty()) throw std::invalid_argument("Empty recipient encoding");
+    routes.push_back({name, std::move(header), name == "self" || name == "commentary"});
   }
+  return routes;
+}
 
-  auto drop_planning_routes = [&]() {
-    bool has_non_planning = std::any_of(active_routes.begin(), active_routes.end(),
-                                        [](const RouteEntry& r) { return !r.is_planning; });
-    if (has_non_planning) {
-      active_routes.erase(
-          std::remove_if(active_routes.begin(), active_routes.end(),
-                         [](const RouteEntry& r) { return r.is_planning; }),
-          active_routes.end());
+void drop_planning_routes(std::vector<RouteEntry>& routes) {
+  std::erase_if(routes, [](const auto& r) { return r.is_planning; });
+}
+
+// Use the same separators in incremental deltas and the completed message.
+std::string_view separator(const ChatResult& prior, bool reasoning) {
+  if (reasoning) return prior.reasoning.empty() ? "" : "\n";
+  return prior.content.empty() ? "" : "\n\n";
+}
+
+bool emit_text(const ChatStream& stream, const ChatResult& prior, bool reasoning,
+               bool first, std::string text) {
+  if (!stream.on_delta || text.empty()) return true;
+  if (first) text.insert(0, separator(prior, reasoning));
+  auto delta = json::Value::object();
+  delta.set(reasoning ? "reasoning_content" : "content", std::move(text));
+  return stream.on_delta(delta);
+}
+
+void append_text(ChatResult& result, bool reasoning, std::string_view text) {
+  if (text.empty()) return;
+  auto& dst = reasoning ? result.reasoning : result.content;
+  dst.append(separator(result, reasoning)).append(text);
+}
+
+struct RoundResult {
+  GenResult gen;
+  std::string recipient;
+  std::string body;
+  bool hit_budget = false;
+  bool disconnected = false;
+};
+
+// Match the constrained header by ID. Only decode body bytes, once per new
+// streaming token, even for long reasoning rounds. The token vector is also
+// the source of truth after a speculative rewind.
+RoundResult generate_round(ModelSession& session, GenRequest request, const std::vector<RouteEntry>& routes,
+                           int self_limit, int planning_limit, const ChatStream& stream,
+                           const ChatResult& prior) {
+  RoundResult result;
+  std::vector<int> observed, allowed;
+  const auto* direct = routes.front().ids.empty() ? &routes.front() : nullptr;
+  const RouteEntry* selected = direct;
+  auto match = [&](const std::vector<int>& ids) -> const RouteEntry* {
+    for (const auto& route : routes) {
+      if (ids.size() >= route.ids.size() && std::equal(route.ids.begin(), route.ids.end(), ids.begin()))
+        return &route;
     }
+    return nullptr;
   };
-
-  auto drop_tool_route = [&](const std::string& tname) {
-    bool has_other = std::any_of(active_routes.begin(), active_routes.end(),
-                                 [&](const RouteEntry& r) { return r.name != tname; });
-    if (has_other) {
-      active_routes.erase(
-          std::remove_if(active_routes.begin(), active_routes.end(),
-                         [&](const RouteEntry& r) { return r.name == tname; }),
-          active_routes.end());
-    }
-  };
-
-  std::vector<int> allowed_buf;
-  auto allowed_fn = [&](const std::vector<int>& out_so_far) -> const std::vector<int>* {
-    size_t max_len = 0;
-    for (const auto& r : active_routes) {
-      max_len = std::max(max_len, r.ids.size());
-    }
-    if (out_so_far.size() >= max_len) {
-      return nullptr;
-    }
-    allowed_buf.clear();
-    for (const auto& r : active_routes) {
-      if (r.ids.size() > out_so_far.size() &&
-          std::equal(out_so_far.begin(), out_so_far.end(), r.ids.begin())) {
-        int next_tok = r.ids[out_so_far.size()];
-        if (std::find(allowed_buf.begin(), allowed_buf.end(), next_tok) == allowed_buf.end()) {
-          allowed_buf.push_back(next_tok);
+  if (!direct) {
+    request.allowed_fn = [&](const std::vector<int>& prefix) -> const std::vector<int>* {
+      if (selected) return nullptr;
+      allowed.clear();
+      for (const auto& route : routes) {
+        if (prefix.size() < route.ids.size() && std::equal(prefix.begin(), prefix.end(), route.ids.begin())) {
+          const int next = route.ids[prefix.size()];
+          if (std::find(allowed.begin(), allowed.end(), next) == allowed.end()) allowed.push_back(next);
         }
       }
-    }
-    return allowed_buf.empty() ? nullptr : &allowed_buf;
+      return allowed.empty() ? nullptr : &allowed;
+    };
+  }
+
+  std::string pending;
+  bool sent = false;
+  auto decode_body = [&](const std::vector<int>& ids) {
+    const auto begin = ids.begin() + selected->ids.size();
+    const auto end = ids.end() - (begin != ids.end() && is_stop_token(ids.back()));
+    pending = session.decode(std::vector<int>(begin, end), true);
+    return take_complete_utf8(pending);
   };
-
-  bool headers_sent = false;
-  try {
-    if (stream) {
-      if (!send_sse_headers(client)) return;
-      headers_sent = true;
-      json::Value role_delta = json::Value::object();
-      role_delta.set("role", json::Value("assistant"));
-      if (!send_sse_chunk(client, base, role_delta)) return;
+  request.on_rewind = [&](size_t keep) {
+    observed.resize(keep);
+    pending.clear();
+    selected = match(observed);
+    if (stream.on_delta && selected) {
+      // Reconstruct any partial code point at the retained boundary. Already
+      // sent SSE bytes cannot be recalled, but must never be replayed.
+      sent = !decode_body(observed).empty();
     }
-
-    const int prompt_len0 = static_cast<int>(ids.size());
-    int total_out = 0;
-    double first_prefill_ms = 0.0;
-    double tot_decode_ms = 0.0;
-    int first_cached = 0;
-    int total_spec_accepted = 0;
-    int retries = 0;
-    bool any_gen = false;
-    bool client_broken = false;
-    bool last_cycled = false;
-    std::vector<int> last_out;
-
-    const std::string prev_tool_sig = last_consecutive_tool_sig(req);
-    std::string final_text;
-    std::string recipient = "user";
-    std::string reasoning_accum;
-    std::string commentary_accum;
-    json::Value call;
-    bool has_call = false;
-    bool any_self_streamed = false;
-    bool any_content_streamed = false;
-    size_t user_sent_final = 0;
-    int dup_retries = 0;
-    int tool_cyc_retries = 0;
-    int format_retries = 0;
-    int self_budget = self_token_budget(req, remaining);
-    SamplerParams round_sampler = sampler;
-    std::unordered_set<std::string> recent_bodies;
-
-    const std::vector<int> cont_ids = session.encode("<|start|>assistant to", false);
-
-    for (int round = 0; round < kMaxToolRounds && remaining > 0; ++round) {
-      if (!images.empty() && round > 0) {
-        // Feedback and continuation markers also consume physical KV positions.
-        if (ids.size() >= static_cast<size_t>(model.context_length)) break;
-        remaining = std::min(remaining, model.context_length - static_cast<int>(ids.size()));
-      }
-      if (self_budget <= 0 || round + 1 == kMaxToolRounds) {
-        drop_planning_routes();
-      }
-      std::vector<int> buf;
-      size_t round_sent = 0;
-      std::string streamed_route;
-      bool hit_self_budget = false;
-
-      GenRequest greq;
-      greq.prompt_ids = ids;
-      greq.image_spans = encoded.image_spans;
-      greq.max_new = remaining;
-      greq.sampler = round_sampler;
-      greq.allowed_fn = allowed_fn;
-      greq.external = (round == 0);
-      greq.on_token = [&](int tok) -> bool {
-        buf.push_back(tok);
-        std::string text = session.decode(buf, false);
-        auto [route, body] = split_recipient(text);
-
-        if (route == "self" && !is_stop_token(tok) && static_cast<int>(buf.size()) >= self_budget) {
-          hit_self_budget = true;
+  };
+  request.on_token = [&](int token) {
+    observed.push_back(token);
+    if (!selected) {
+      selected = match(observed);
+      return true;
+    }
+    if (is_stop_token(token)) return true;
+    const bool self = selected->name == "self";
+    if (stream.on_delta && (selected->is_planning || selected->name == "user")) {
+      pending.append(session.decode({token}, true));
+      auto piece = take_complete_utf8(pending);
+      if (!piece.empty()) {
+        if (!emit_text(stream, prior, self, !sent, std::move(piece))) {
+          result.disconnected = true;
           return false;
         }
-        if (stream) {
-          bool ticked = false;
-          if ((route == "self" || route == "commentary" || route == "user") && !body.empty()) {
-            std::string safe = body;
-            strip_trailing_fffd(safe);
-            size_t cut = safe.rfind("<|");
-            if (cut != std::string::npos && safe.size() - cut <= 16) {
-              safe.resize(cut);
-            }
-            if (safe.size() > round_sent) {
-              std::string chunk_text;
-              if (round_sent == 0) {
-                if (route == "self" && any_self_streamed) {
-                  chunk_text.push_back('\n');
-                } else if ((route == "commentary" || route == "user") && any_content_streamed) {
-                  chunk_text.append("\n\n");
-                }
-              }
-              chunk_text.append(safe, round_sent, safe.size() - round_sent);
-              json::Value d = json::Value::object();
-              if (route == "self") {
-                d.set("reasoning_content", json::Value(std::move(chunk_text)));
-                any_self_streamed = true;
-              } else {
-                d.set("content", json::Value(std::move(chunk_text)));
-                any_content_streamed = true;
-              }
-              if (!send_sse_chunk(client, base, d)) {
-                client_broken = true;
-                return false;
-              }
-              round_sent = safe.size();
-              streamed_route = route;
-              ticked = true;
-            }
-          }
-          if (!ticked) {
-            if (!send_sse_chunk(client, base, json::Value::object())) {
-              client_broken = true;
-              return false;
-            }
-          }
-        }
-        return true;
-      };
-      greq.on_rewind = [&](size_t new_len) {
-        buf.resize(new_len);
-        if (stream) {
-          std::string t = session.decode(buf, false);
-          auto [rt, bd] = split_recipient(t);
-          strip_trailing_fffd(bd);
-          if (rt == streamed_route && (rt == "self" || rt == "commentary" || rt == "user")) {
-            if (rt == "self" && round_sent > 0) {
-              json::Value nl = json::Value::object();
-              nl.set("reasoning_content", json::Value("\n"));
-              send_sse_chunk(client, base, nl);
-            }
-            round_sent = bd.size();
-          }
-        }
-      };
-
-      if (stream && round == 0) {
-        greq.on_prefill = make_prefill_reporter(client, base, inkling_prefill, client_broken);
+        sent = true;
       }
-      GenResult res = session.generate(std::move(greq));
-      if (client_broken) return;
+    } else if (stream.on_delta && !stream.on_delta(json::Value::object())) {
+      // Preserve tool-generation heartbeats and disconnect cancellation.
+      result.disconnected = true;
+      return false;
+    }
+    if (selected->is_planning && static_cast<int>(observed.size()) >= (self ? self_limit : planning_limit)) {
+      result.hit_budget = true;
+      return false;
+    }
+    return true;
+  };
+  result.gen = session.generate(std::move(request));
+  if (result.disconnected) return result;
+  selected = match(result.gen.out_ids);
+  if (selected) {
+    result.recipient = selected->name;
+    result.body = decode_body(result.gen.out_ids);
+  }
+  // An incomplete terminal code point is discarded here, never joined to the next recipient.
+  return result;
+}
 
-      if (!any_gen) {
-        first_cached = res.cached_tokens;
-        first_prefill_ms = res.prefill_ms;
-        any_gen = true;
-      }
-      tot_decode_ms += res.decode_ms;
-      total_out += static_cast<int>(res.out_ids.size());
-      total_spec_accepted += res.spec_accepted;
-      retries += res.escapes;
-      last_out = res.out_ids;
+} // namespace
 
-      auto [rec, body] = split_recipient(session.decode(res.out_ids, false));
-      recipient = std::move(rec);
-      std::printf("[HTTP] round=%d rec=%s tok=%zu cached=%d escapes=%d pre=%.0fms dec=%.0fms%s\n",
-                  round, recipient.c_str(), res.out_ids.size(), res.cached_tokens,
-                  res.escapes, res.prefill_ms, res.decode_ms,
-                  hit_self_budget ? " self_budget" : "");
-      std::fflush(stdout);
-      bool cyc = res.aborted_cycle;
+ChatResult generate_chat(ModelSession& session, EncodedPrompt prompt, const json::Value& req,
+                         int context_length, int limit, const SamplerParams& sampler,
+                         const ChatStream& stream) {
+  const auto* tools = request_tools(req);
+  const auto level = effort(req);
+  auto routes = make_routes(session, req, tools, level);
+  auto& ids = prompt.ids;
+  const auto continuation = session.encode(tools ? "<|start|>assistant to" : "<|start|>assistant", false);
+  auto free_context = [&] { return context_length - static_cast<int>(ids.size()); };
 
-      if (cyc) {
-        if (recipient == "user") {
-          strip_trailing_fffd(body);
-          body.append(kCycleNotice);
-          user_sent_final = (streamed_route == "user") ? round_sent : 0;
-          final_text = std::move(body);
-          last_cycled = true;
-          break;
-        }
-        if (recipient == "self" || recipient == "commentary") {
-          drop_planning_routes();
-          remaining = std::min(remaining - static_cast<int>(res.out_ids.size()),
-                               model.context_length - static_cast<int>(ids.size()));
-          if (remaining > 0 && round + 1 < kMaxToolRounds) {
-            std::vector<int> fb_ids = session.encode(
-                "<|start|>system<|message|>Stop repeating and proceed directly with a valid tool call or concise answer.<|eot|><|start|>assistant to",
-                false);
-            ids.insert(ids.end(), fb_ids.begin(), fb_ids.end());
-            round_sampler.temp = std::max(round_sampler.temp, 0.45);
-            round_sampler.penalty = std::max(round_sampler.penalty, 1.15);
+  // A tiny max_tokens can be smaller than the user header itself. Put that
+  // deterministic header in the prompt so even max_tokens=1 can return text.
+  if (!tools && limit <= static_cast<int>(routes.front().ids.size())) {
+    const auto& header = routes.front().ids;
+    ids.insert(ids.end(), header.begin(), header.end());
+    routes = {{"user", {}}};
+  }
+  int min_final = 0;
+  for (const auto& route : routes) {
+    if (route.is_planning) continue;
+    const int needed = static_cast<int>(route.ids.size()) + 1;
+    if (!min_final || needed < min_final) min_final = needed;
+  }
+  if (!min_final) throw std::invalid_argument("Missing final recipient");
+  const int initial = std::min(limit, free_context());
+  if (initial < min_final) throw std::invalid_argument("Insufficient space for a recipient and answer");
+  const int prompt_tokens = static_cast<int>(ids.size());
+  int self_budget = self_token_budget(level, initial);
+  // The requested 512-token budget floor can exceed a small request. Even
+  // then leave a header plus up to four byte tokens for one UTF-8 character.
+  const int reserve = std::max(min_final + 3, std::min(kFinalReserve, initial - self_budget));
+  const auto prev_tool_sig = tools ? last_consecutive_tool_sig(req) : std::string{};
+  std::unordered_set<std::string> recent_bodies;
+  SamplerParams round_sampler = sampler;
+  ChatResult result;
+  int total_out = 0, cached = 0, retries = 0, accepted = 0;
+  int dup_retries = 0, tool_cyc_retries = 0, format_retries = 0;
+  bool retried_empty = false;
+  double prefill_ms = 0, decode_ms = 0;
+  if (stream.on_delta && !stream.on_delta(json::Value::object({{"role", "assistant"}}))) return {};
+
+  for (int round = 0; round < kMaxChatRounds; ++round) {
+    // Only model-generated IDs count against max_tokens. Inserted EOM,
+    // continuation headers and retry feedback also use physical KV slots.
+    const int remaining = std::min(limit - total_out, free_context());
+    const int plan_limit = std::min(remaining, free_context() - 1 - static_cast<int>(continuation.size())) - reserve;
+    const int self_limit = std::min(self_budget, plan_limit);
+    std::erase_if(routes, [&](const RouteEntry& route) {
+      const int cap = !route.is_planning ? remaining : route.name == "self" ? self_limit : plan_limit;
+      return (route.is_planning && round + 1 == kMaxChatRounds) ||
+             cap <= static_cast<int>(route.ids.size());
+    });
+    if (routes.empty()) break;
+
+    GenRequest request;
+    if (routes.front().ids.empty()) {
+      // The direct path cannot continue with another recipient.
+      request.prompt_ids = std::move(ids);
+      request.image_spans = std::move(prompt.image_spans);
+    } else {
+      request.prompt_ids = ids;
+      request.image_spans = prompt.image_spans;
+    }
+    request.max_new = remaining;
+    request.sampler = round_sampler;
+    request.external = round == 0;
+    if (round == 0) request.on_prefill = stream.on_prefill;
+    auto message = generate_round(session, std::move(request), routes, self_limit, plan_limit, stream, result);
+    if (message.disconnected) return {};
+    auto& gen = message.gen;
+    const auto& recipient = message.recipient;
+    const auto& body = message.body;
+    if (round == 0) {
+      cached = gen.cached_tokens;
+      prefill_ms = gen.prefill_ms;
+    }
+    decode_ms += gen.decode_ms;
+    total_out += static_cast<int>(gen.out_ids.size());
+    accepted += gen.spec_accepted;
+    retries += gen.escapes;
+    const bool stopped = !gen.out_ids.empty() && is_stop_token(gen.out_ids.back());
+    std::printf("[HTTP] round=%d rec=%s tok=%zu cached=%d escapes=%d pre=%.0fms dec=%.0fms%s\n",
+                round, recipient.c_str(), gen.out_ids.size(), gen.cached_tokens, gen.escapes,
+                gen.prefill_ms, gen.decode_ms, message.hit_budget ? " self_budget" : "");
+    std::fflush(stdout);
+
+    if (recipient == "user") {
+      if (!tools && round > 0 && body.empty() && !gen.aborted_cycle) {
+        // Some completions stop immediately after a forced handoff. Give
+        // the model one bounded retry, charging the empty turn as well.
+        if (!retried_empty && stopped && round + 1 < kMaxChatRounds && total_out < limit) {
+          const auto retry = session.encode(
+              "<|start|>system<|message|>Provide the final answer now.<|eot|><|start|>assistant to=user<|message|>", false);
+          if (free_context() > static_cast<int>(gen.out_ids.size() + retry.size())) {
+            ids.insert(ids.end(), gen.out_ids.begin(), gen.out_ids.end());
+            ids.insert(ids.end(), retry.begin(), retry.end());
+            routes = {{"user", {}}};
+            retried_empty = true;
             ++retries;
             continue;
           }
-          strip_trailing_fffd(body);
-          body.append(kCycleNotice);
-          final_text = std::move(body);
-          recipient = "user";
-          user_sent_final = 0;
-          last_cycled = true;
-          break;
         }
-        remaining = std::min(remaining - static_cast<int>(res.out_ids.size()),
-                             model.context_length - static_cast<int>(ids.size()));
-        if (tool_cyc_retries == 0 && remaining > 0 && round + 1 < kMaxToolRounds) {
-          ++tool_cyc_retries;
-          ++retries;
-          std::vector<int> fb_ids = session.encode(
-              "<|start|>system<|message|>Your previous tool call repeated endlessly and was aborted. Write clean, non-repetitive content or try a simpler approach.<|eot|><|start|>assistant to",
-              false);
-          ids.insert(ids.end(), fb_ids.begin(), fb_ids.end());
-          round_sampler.temp = std::max(round_sampler.temp, 0.50);
-          round_sampler.penalty = std::max(round_sampler.penalty, 1.18);
-          continue;
-        }
-        final_text = "[Se interrumpió la llamada a '" + recipient + "' por repetición persistente.]";
-        recipient = "user";
-        user_sent_final = 0;
-        last_cycled = true;
-        break;
+        throw std::runtime_error("Model produced no answer after reasoning");
       }
-
-      if (recipient == "user") {
-        user_sent_final = (streamed_route == "user") ? round_sent : 0;
-        final_text = std::move(body);
-        break;
+      append_text(result, false, body);
+      if (gen.aborted_cycle) {
+        if (!emit_text(stream, result, false, false, kCycleNotice)) return {};
+        result.content.append(kCycleNotice);
       }
-
-      if (recipient == "self" || recipient == "commentary") {
-        if (recipient == "self") {
-          self_budget -= static_cast<int>(res.out_ids.size());
-        }
-        if (hit_self_budget) {
-          res.out_ids.push_back(STOP_EOM);
-          drop_planning_routes();
-        }
-        if (stream && round_sent < body.size()) {
-          std::string chunk_text;
-          if (round_sent == 0) {
-            if (recipient == "self" && any_self_streamed) {
-              chunk_text.push_back('\n');
-            } else if (recipient == "commentary" && any_content_streamed) {
-              chunk_text.append("\n\n");
-            }
-          }
-          chunk_text.append(body, round_sent, body.size() - round_sent);
-          json::Value d = json::Value::object();
-          if (recipient == "self") {
-            d.set("reasoning_content", json::Value(std::move(chunk_text)));
-            any_self_streamed = true;
-          } else {
-            d.set("content", json::Value(std::move(chunk_text)));
-            any_content_streamed = true;
-          }
-          if (!send_sse_chunk(client, base, d)) return;
-        }
-        if (!body.empty()) {
-          if (recipient == "self") {
-            if (!reasoning_accum.empty()) reasoning_accum.push_back('\n');
-            reasoning_accum.append(body);
-          } else {
-            if (!commentary_accum.empty()) commentary_accum.append("\n\n");
-            commentary_accum.append(body);
-          }
-        }
-        if (recent_bodies.count(body) > 0) {
-          drop_planning_routes();
-        }
-        recent_bodies.insert(body);
-        ids.insert(ids.end(), res.out_ids.begin(), res.out_ids.end());
-        ids.insert(ids.end(), cont_ids.begin(), cont_ids.end());
-        remaining = std::min(remaining - static_cast<int>(res.out_ids.size()),
-                             model.context_length - static_cast<int>(ids.size()));
-        if (remaining <= 0) {
-          break;
-        }
-        continue;
-      }
-
-      try {
-        call = parse_tool_call(recipient, body, *tools_v);
-        const json::Value* fn_obj = call.get("function");
-        std::string call_sig = canonical_tool_sig(recipient, fn_obj ? fn_obj->get("arguments") : nullptr);
-        if (!prev_tool_sig.empty() && call_sig == prev_tool_sig) {
-          ++dup_retries;
-          ++retries;
-          if (dup_retries >= 2) {
-            drop_tool_route(recipient);
-          }
-          const char* feedback = (dup_retries == 1)
-              ? "<|start|>system<|message|>That exact tool call with identical arguments was already executed in the previous turn. Do not repeat it; choose a different command or arguments, or answer the user directly.<|eot|><|start|>assistant to"
-              : "<|start|>system<|message|>Stop repeating that tool call. Respond directly to the user with what you know so far.<|eot|><|start|>assistant to";
-          std::vector<int> fb_ids = session.encode(feedback, false);
-          ids.insert(ids.end(), res.out_ids.begin(), res.out_ids.end());
-          ids.insert(ids.end(), fb_ids.begin(), fb_ids.end());
-          remaining = std::min(remaining - static_cast<int>(res.out_ids.size()),
-                               model.context_length - static_cast<int>(ids.size()));
-          if (remaining > 0 && round + 1 < kMaxToolRounds) {
-            continue;
-          }
-          final_text = "[Se detuvo un bucle de llamadas repetidas a herramientas.]";
-          recipient = "user";
-          user_sent_final = 0;
-          break;
-        }
-        has_call = true;
-      } catch (const std::exception&) {
-        if (++format_retries <= 2 && round + 1 < kMaxToolRounds) {
-          ++retries;
-          std::vector<int> fb_ids = session.encode(
-              "<|start|>system<|message|>Invalid tool call format. Use the declared tool name and <atem:function_calls> format.<|eot|><|start|>assistant to",
-              false);
-          ids.insert(ids.end(), fb_ids.begin(), fb_ids.end());
-          remaining = std::min(remaining - static_cast<int>(res.out_ids.size()),
-                               model.context_length - static_cast<int>(ids.size()));
-          if (remaining > 0) continue;
-        }
-        final_text = kToolFormatError;
-        recipient = "user";
-        user_sent_final = 0;
-      }
+      if (stopped || gen.aborted_cycle) result.finish_reason = "stop";
       break;
     }
 
-    json::Value usage = any_gen
-        ? build_usage(prompt_len0, total_out, first_prefill_ms, tot_decode_ms,
-                      first_cached, retries, total_spec_accepted, sampler.active())
-        : json::Value::object();
-    if (any_gen) record_usage(model.id, usage);
+    if (recipient == "self" || recipient == "commentary") {
+      const bool self = recipient == "self";
+      append_text(result, self, body);
+      if (self) self_budget -= static_cast<int>(gen.out_ids.size());
+      if (message.hit_budget || (self && self_budget <= 0) || gen.aborted_cycle || !recent_bodies.insert(body).second)
+        drop_planning_routes(routes);
 
-    if (has_call) {
-      const char* reason = "tool_calls";
-      if (stream) {
-        json::Value stream_call = call;
-        stream_call.set("index", 0);
-        json::Value tc_arr = json::Value::array();
-        tc_arr.push_back(std::move(stream_call));
-        json::Value tc_delta = json::Value::object();
-        tc_delta.set("tool_calls", std::move(tc_arr));
-        if (!send_sse_chunk(client, base, tc_delta)) return;
-        if (!send_sse_chunk(client, base, json::Value::object(), reason, any_gen ? &usage : nullptr)) return;
-        send_sse_done(client);
-      } else {
-        json::Value tc_arr = json::Value::array();
-        tc_arr.push_back(std::move(call));
-
-        json::Value msg = json::Value::object();
-        msg.set("role", json::Value("assistant"));
-        if (commentary_accum.empty()) {
-          msg.set("content", json::Value(nullptr));
-        } else {
-          msg.set("content", json::Value(commentary_accum));
-        }
-        if (!reasoning_accum.empty()) {
-          msg.set("reasoning_content", json::Value(reasoning_accum));
-        }
-        msg.set("tool_calls", std::move(tc_arr));
-        send_chat_completion_response(client, base, std::move(msg), reason, usage);
+      // Extend the exact token sequence, including any split BPE bytes. The
+      // last sampled token is still pending in Engine::generate at handoff.
+      ids.insert(ids.end(), gen.out_ids.begin(), gen.out_ids.end());
+      if (!stopped) ids.push_back(STOP_EOM);
+      if (gen.aborted_cycle) {
+        ++retries;
+        round_sampler.temp = std::max(round_sampler.temp, 0.45);
+        round_sampler.penalty = std::max(round_sampler.penalty, 1.15);
+        const auto feedback = session.encode(tools
+            ? "<|start|>system<|message|>Stop repeating and proceed directly with a valid tool call or concise answer.<|eot|>"
+            : "<|start|>system<|message|>Stop repeating and proceed directly with a concise answer.<|eot|>", false);
+        if (free_context() >= static_cast<int>(feedback.size() + continuation.size()) + reserve)
+          ids.insert(ids.end(), feedback.begin(), feedback.end());
       }
-      return;
+      ids.insert(ids.end(), continuation.begin(), continuation.end());
+      continue;
     }
 
-    bool has_stop = !last_out.empty() && is_stop_token(last_out.back());
-    const char* reason = (last_cycled || (recipient == "user" && has_stop)) ? "stop" : "length";
+    if (!tools || recipient.empty()) break;
+    auto retry_tool = [&](const char* feedback, bool keep_call) {
+      if (round + 1 == kMaxChatRounds || limit - total_out < min_final) return false;
+      const auto hint = session.encode(std::string("<|start|>system<|message|>") + feedback + "<|eot|>", false);
+      const int extra = static_cast<int>(hint.size()) +
+                        (keep_call ? static_cast<int>(gen.out_ids.size() + continuation.size()) : 0);
+      if (free_context() < extra + min_final) return false;
+      if (keep_call) ids.insert(ids.end(), gen.out_ids.begin(), gen.out_ids.end());
+      else ids.resize(ids.size() - continuation.size());
+      ids.insert(ids.end(), hint.begin(), hint.end());
+      ids.insert(ids.end(), continuation.begin(), continuation.end());
+      ++retries;
+      return true;
+    };
 
-    if (stream) {
-      if (user_sent_final < final_text.size()) {
-        std::string tail;
-        if (user_sent_final == 0 && any_content_streamed) {
-          tail.append("\n\n");
-        }
-        tail.append(final_text, user_sent_final, final_text.size() - user_sent_final);
-        json::Value d = json::Value::object();
-        d.set("content", json::Value(std::move(tail)));
-        if (!send_sse_chunk(client, base, d)) return;
+    std::string notice;
+    if (gen.aborted_cycle) {
+      if (tool_cyc_retries++ == 0 && retry_tool(
+              "Your previous tool call repeated endlessly and was aborted. Write clean, non-repetitive content or try a simpler approach.", false)) {
+        round_sampler.temp = std::max(round_sampler.temp, 0.50);
+        round_sampler.penalty = std::max(round_sampler.penalty, 1.18);
+        continue;
       }
-      if (!send_sse_chunk(client, base, json::Value::object(), reason, any_gen ? &usage : nullptr)) return;
-      send_sse_done(client);
+      notice = "[Se interrumpió la llamada a '" + recipient + "' por repetición persistente.]";
     } else {
-      std::string full_content = commentary_accum.empty()
-          ? final_text
-          : (final_text.empty() ? commentary_accum : commentary_accum + "\n\n" + final_text);
-      json::Value msg = json::Value::object();
-      msg.set("role", json::Value("assistant"));
-      msg.set("content", json::Value(std::move(full_content)));
-      if (!reasoning_accum.empty()) {
-        msg.set("reasoning_content", json::Value(reasoning_accum));
+      try {
+        auto call = parse_tool_call(recipient, body, *tools);
+        const auto* fn = call.get("function");
+        if (prev_tool_sig.empty() || canonical_tool_sig(recipient, fn->get("arguments")) != prev_tool_sig) {
+          result.tool_call = std::move(call);
+          result.finish_reason = "tool_calls";
+          break;
+        }
+        ++dup_retries;
+        if (dup_retries >= 2 && std::any_of(routes.begin(), routes.end(), [&](const auto& r) {
+              return !r.is_planning && r.name != recipient;
+            })) {
+          std::erase_if(routes, [&](const auto& r) { return r.name == recipient; });
+        }
+        if (retry_tool(dup_retries == 1
+            ? "That exact tool call with identical arguments was already executed in the previous turn. Do not repeat it; choose a different command or arguments, or answer the user directly."
+            : "Stop repeating that tool call. Respond directly to the user with what you know so far.", true)) continue;
+        notice = "[Se detuvo un bucle de llamadas repetidas a herramientas.]";
+      } catch (const std::exception&) {
+        if (++format_retries <= 2 && retry_tool(
+            "Invalid tool call format. Use the declared tool name and <atem:function_calls> format.", false)) continue;
+        notice = kToolFormatError;
       }
-      send_chat_completion_response(client, base, std::move(msg), reason, usage);
     }
-  } catch (const std::exception& e) {
-    if (stream && headers_sent) {
-      send_sse_chunk(client, base, json::Value::object(), "stop");
-      send_sse_done(client);
-    } else {
-      send_error_json(client, 500, e.what());
-    }
+    if (!emit_text(stream, result, false, true, notice)) return {};
+    append_text(result, false, notice);
+    if (stopped || gen.aborted_cycle) result.finish_reason = "stop";
+    break;
   }
+  result.usage = build_usage(prompt_tokens, total_out, prefill_ms, decode_ms, cached, retries, accepted, sampler.active());
+  return result;
 }
 
 } // namespace rdna4

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "json.h"
+#include "chat_template.h"
 #include "sampler.h"
 
 #include <cstdint>
@@ -14,8 +14,6 @@ namespace rdna4 {
 
 // One complete copy plus up to 15 further tokens committed by verify16.
 inline constexpr size_t kCycleRewindLimit = kMaxCyclePeriod + 15;
-
-struct RenderedPrompt;
 
 // Each projected row occupies one physical prompt position, outside the vocabulary.
 inline constexpr int kImageRow = -1;
@@ -109,7 +107,28 @@ struct ServerCallbacks {
                      std::string& error)> with_model;
   // Empty while no model is loaded. This can be called during generation or a switch.
   std::function<std::string()> active_model;
+  std::string default_reasoning_effort = kDefaultReasoningEffort;
 };
+
+struct ChatStream {
+  std::function<bool(const json::Value& delta)> on_delta;
+  decltype(GenRequest::on_prefill) on_prefill;
+};
+
+struct ChatResult {
+  std::string content;
+  std::string reasoning;
+  json::Value tool_call;
+  json::Value usage;
+  const char* finish_reason = "length";
+};
+
+// One logical turn. Internal continuations extend the original token prefix.
+ChatResult generate_chat(ModelSession& session, EncodedPrompt prompt, const json::Value& req,
+                         int context_length, int limit, const SamplerParams& sampler,
+                         const ChatStream& stream = {});
+
+using HttpWrite = std::function<bool(std::string_view)>;
 
 /// Native Windows Winsock2 HTTP/1.1 + SSE OpenAI-compatible server.
 class HttpServer {
@@ -123,6 +142,9 @@ public:
   // Blocking serve loop (returns when stop() is called or fatal bind error).
   bool serve(const std::string& host, int port, std::string* err = nullptr);
   void stop();
+
+  // Synchronously write the complete HTTP/SSE response to a caller-supplied transport.
+  void chat_completions(std::string_view body, const HttpWrite& write, bool inkling_prefill = false);
 
 private:
   struct Impl;

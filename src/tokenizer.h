@@ -7,6 +7,11 @@
 
 namespace rdna4 {
 
+// Byte-level BPE pieces can end mid-codepoint. Consume complete UTF-8,
+// retaining at most three bytes in pending for the next piece. Drop any
+// remaining fragment at the end of a message, never across recipients.
+std::string take_complete_utf8(std::string& pending);
+
 class Tokenizer {
 public:
   bool load(const std::string& path, std::string* err = nullptr);

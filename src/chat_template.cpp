@@ -8,7 +8,6 @@
 #include <random>
 #include <stdexcept>
 #include <string_view>
-#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -226,7 +225,52 @@ std::string fn_line(const std::string& name, const json::Value& fn, bool deferre
          ", \"parameters\": " + esc(p_str) + "}";
 }
 
-std::string render_tool_defs(const json::Value::Array& tools, std::string_view deferred_render_mode) {
+constexpr std::string_view kDeferredMode = "tool_name_and_description";
+
+struct ToolFunction {
+  std::string name;
+  const json::Value* schema;
+  bool deferred;
+};
+
+// Resolve wrapped and bare functions once, with the same namespace and
+// visibility rules for the template, constrained decoding and argument types.
+std::vector<ToolFunction> advertised_functions(const json::Value::Array& tools) {
+  std::vector<ToolFunction> result;
+  auto function = [](const json::Value& tool) {
+    const auto* fn = tool.get("function");
+    return fn ? fn : &tool;
+  };
+  auto eager = [&](const json::Value& member) {
+    const auto* d = function(member)->get("defer_loading");
+    return d && d->is_bool() && !d->as_bool();
+  };
+  for (const auto& tool : tools) {
+    if (tool.get_str("type") != "namespace") {
+      const auto* fn = function(tool);
+      auto name = fn->get_str("name");
+      if (!name.empty()) result.push_back({std::move(name), fn, is_truthy(fn->get("defer_loading"))});
+      continue;
+    }
+    const auto* members = tool.get("tools");
+    if (!members || !members->is_array()) continue;
+    const auto& list = members->as_array();
+    const bool deferred = is_truthy(tool.get("defer_loading"));
+    const bool mixed = deferred && std::any_of(list.begin(), list.end(), eager)
+                               && !std::all_of(list.begin(), list.end(), eager);
+    const auto prefix = tool.get_str("name") + ".";
+    for (const auto& member : list) {
+      const auto* fn = function(member);
+      const auto name = fn->get_str("name");
+      const bool hidden = deferred && !(mixed && eager(member));
+      if (name.empty() || (hidden && kDeferredMode != "tool_name_only")) continue;
+      result.push_back({prefix + name, fn, deferred ? hidden : is_truthy(fn->get("defer_loading"))});
+    }
+  }
+  return result;
+}
+
+std::string render_tool_defs(const json::Value::Array& tools) {
   std::string out;
   out.append("In this environment you have access to a set of tools you can use to answer the user's question.\n\n");
   out.append("You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n");
@@ -235,29 +279,14 @@ std::string render_tool_defs(const json::Value::Array& tools, std::string_view d
   out.append("Here are the functions available in JSONSchema format:\n");
 
   std::string meta;
-  std::string fns;
   bool loose = false;
 
   for (const auto& tool : tools) {
     if (tool.get_str("type", "") == "namespace") {
       bool ns_deferred = is_truthy(tool.get("defer_loading"));
       std::string ns_desc = tool.get_str("description", "");
-      const json::Value* members_v = tool.get("tools");
-      const json::Value::Array empty_arr;
-      const json::Value::Array& members = (members_v && members_v->is_array()) ? members_v->as_array() : empty_arr;
-
-      bool flags_t = false;
-      bool flags_f = false;
-      for (const auto& m : members) {
-        const json::Value* mfn = m.contains("function") ? m.get("function") : &m;
-        const json::Value* d = (mfn && mfn->is_object()) ? mfn->get("defer_loading") : nullptr;
-        bool is_false = (d != nullptr && d->is_bool() && !d->as_bool());
-        flags_t = flags_t || !is_false;
-        flags_f = flags_f || is_false;
-      }
-
       if (ns_deferred) {
-        if (deferred_render_mode == "tool_name_only") {
+        if (kDeferredMode == "tool_name_only") {
           ns_desc = "[deferred: use tool_search to load descriptions and schemas]";
         } else {
           ns_desc = (ns_desc.empty() ? "" : (ns_desc + " ")) + "[deferred: use tool_search to discover functions]";
@@ -268,34 +297,18 @@ std::string render_tool_defs(const json::Value::Array& tools, std::string_view d
       meta += "\n{\"name\": " + esc(json::dumps_compact(json::Value(ns_name))) +
               ", \"description\": " + esc(json::dumps_compact(json::Value(ns_desc))) +
               (ns_deferred ? ", \"has_deferred_functions\": true}" : "}");
-
-      for (const auto& m : members) {
-        const json::Value* mfn = m.contains("function") ? m.get("function") : &m;
-        if (!mfn || !mfn->is_object()) continue;
-        const json::Value* d = mfn->get("defer_loading");
-        bool is_false = (d != nullptr && d->is_bool() && !d->as_bool());
-        bool eager = flags_t && flags_f && is_false;
-        if (!ns_deferred || eager || deferred_render_mode == "tool_name_only") {
-          bool fn_def = ns_deferred ? !eager : is_truthy(d);
-          fns += fn_line(ns_name + "." + mfn->get_str("name", ""), *mfn, fn_def, deferred_render_mode);
-        }
-      }
-    } else {
-      const json::Value* fn = tool.contains("function") ? tool.get("function") : &tool;
-      if (!fn || !fn->is_object()) continue;
-      if (!loose) {
-        meta += "\n{\"name\": \"\", \"description\": \"\"}";
-        loose = true;
-      }
-      bool fn_def = is_truthy(fn->get("defer_loading"));
-      fns += fn_line(fn->get_str("name", ""), *fn, fn_def, deferred_render_mode);
+    } else if (!loose) {
+      meta += "\n{\"name\": \"\", \"description\": \"\"}";
+      loose = true;
     }
   }
 
   out.append("// Tool metadata");
   out.append(meta);
   out.append("\n// Function schemas");
-  out.append(fns);
+  for (const auto& fn : advertised_functions(tools)) {
+    out.append(fn_line(fn.name, *fn.schema, fn.deferred, kDeferredMode));
+  }
   out.append("\n\n");
   out.append("Here are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n");
   out.append("(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\n");
@@ -377,13 +390,13 @@ RenderedPrompt render_template_core(const json::Value& req, bool with_tools, boo
                                     std::optional<std::string_view> marker = std::nullopt) {
   std::string eff = effort(req);
   int strength = 0;
-  if (eff == "low") strength = 8;
+  if (eff == "off" || eff == "low") strength = 8;
   else if (eff == "medium") strength = 32;
   else if (eff == "high") strength = 256;
   else if (eff == "xhigh") strength = 512;
   else {
     throw std::runtime_error("Unsupported reasoning_effort: " + eff +
-                             ". Expected one of: low, medium, high, xhigh.");
+                             ". Expected one of: off, none, minimal, low, medium, high, xhigh, max.");
   }
 
   std::string cutoff_date = req.get_str("cutoff_date", "2026-02-28");
@@ -398,7 +411,6 @@ RenderedPrompt render_template_core(const json::Value& req, bool with_tools, boo
     current_date = local_date_yyyy_mm_dd();
   }
 
-  std::string deferred_render_mode = "tool_name_and_description";
   const auto* msgs = req.get("messages");
   if (!msgs || !msgs->is_array()) throw std::runtime_error("Request missing 'messages' array");
   const auto& messages = msgs->as_array();
@@ -429,7 +441,17 @@ RenderedPrompt render_template_core(const json::Value& req, bool with_tools, boo
     }
   }
 
-  if (tools_arr) out.append("\n\n").append(render_tool_defs(*tools_arr, deferred_render_mode));
+  if (tools_arr) out.append("\n\n").append(render_tool_defs(*tools_arr));
+  if (const auto* format = req.get("response_format"); format && format->is_object()) {
+    const auto type = format->get_str("type");
+    const auto* spec = format->get("json_schema");
+    const auto* schema = spec ? spec->get("schema") : nullptr;
+    // Muse 1.5 defines the schema instruction. json_object is its minimal object schema.
+    if (type == "json_object" || (type == "json_schema" && schema && schema->is_object())) {
+      out.append("\n\nIn your final response to the user's latest message the output must adhere to the following json schema: ");
+      out.append(type == "json_object" ? R"({"type": "object"})" : esc(json::dumps(*schema)));
+    }
+  }
   if (!has_strength) out.append("\n\nReasoning strength: ").append(std::to_string(strength)).append(".");
   out.append("\n\n").append(render_valid_recipients(tools_arr)).append("<|eot|>");
 
@@ -544,7 +566,9 @@ RenderedPrompt render_template_core(const json::Value& req, bool with_tools, boo
                                   std::to_string(expected) + ", rendered " + std::to_string(prompt.sites.size()) + ")");
     }
   }
-  out.append("<|start|>assistant").append(with_tools ? " to" : " to=user<|message|>");
+  out.append("<|start|>assistant");
+  if (with_tools) out.append(" to");
+  else if (eff == "off") out.append(kUserRoute);
   return prompt;
 }
 
@@ -647,15 +671,20 @@ std::string esc_attr(const std::string& value) {
   return out;
 }
 
-std::string effort(const json::Value& req) {
+bool valid_default_effort(std::string_view level) {
+  return level == "low" || level == "medium" || level == "high" || level == "xhigh";
+}
+
+std::string effort(const json::Value& req, std::string_view fallback) {
   std::string level = req.get_str("reasoning_effort", "");
   if (level.empty()) {
     if (const json::Value* r = req.get("reasoning"); r && r->is_object()) {
       level = r->get_str("effort", "");
     }
   }
-  if (level.empty()) level = "high";
-  if (level == "minimal" || level == "none" || level == "off") return "low";
+  if (level.empty()) level = fallback;
+  if (level == "none") return "off";
+  if (level == "minimal") return "low";
   if (level == "max") return "xhigh";
   return level;
 }
@@ -707,20 +736,25 @@ std::pair<std::string, std::string> split_recipient(const std::string& text) {
   return {std::move(rec), std::move(body)};
 }
 
-json::Value parse_tool_call(const std::string& name, const std::string& body, const json::Value& tools) {
-  std::unordered_map<std::string, const json::Value*> schemas;
+std::vector<std::string> tool_names(const json::Value& tools) {
+  std::vector<std::string> names;
   if (tools.is_array()) {
-    for (const auto& t : tools.as_array()) {
-      if (const json::Value* fn = t.get("function"); fn && fn->is_object()) {
-        std::string fname = fn->get_str("name", "");
-        if (!fname.empty()) schemas[fname] = fn;
+    for (auto& fn : advertised_functions(tools.as_array())) names.push_back(std::move(fn.name));
+  }
+  return names;
+}
+
+json::Value parse_tool_call(const std::string& name, const std::string& body, const json::Value& tools) {
+  const json::Value* schema = nullptr;
+  if (tools.is_array()) {
+    for (const auto& fn : advertised_functions(tools.as_array())) {
+      if (fn.name == name) {
+        schema = fn.schema;
+        break;
       }
     }
   }
-  auto sit = schemas.find(name);
-  if (sit == schemas.end()) {
-    throw std::runtime_error("Undeclared tool " + name.substr(0, 80));
-  }
+  if (!schema) throw std::runtime_error("Undeclared tool " + name.substr(0, 80));
 
   // Match: \s*<atem:function_calls>\s*<atem:invoke name="([^"]+)">(.*?)</atem:invoke>\s*</atem:function_calls>\s*
   std::string_view sv = body;
@@ -769,7 +803,7 @@ json::Value parse_tool_call(const std::string& name, const std::string& body, co
   sv.remove_prefix(q + 2);
 
   const json::Value* fields = nullptr;
-  if (const json::Value* params = sit->second->get("parameters"); params && params->is_object()) {
+  if (const json::Value* params = schema->get("parameters"); params && params->is_object()) {
     fields = params->get("properties");
   }
 

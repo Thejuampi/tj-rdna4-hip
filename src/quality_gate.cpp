@@ -20,7 +20,8 @@ std::vector<int> build_plain_prompt(const Tokenizer& tok, const std::string& use
   m.set("content", user_msg);
   msgs.push_back(std::move(m));
   req.set("messages", std::move(msgs));
-  std::string rendered = render_plain(req);
+  // These single-round gates score the answer from generate_greedy.
+  std::string rendered = render_plain(req).append(kUserRoute);
   return tok.encode(rendered, true);
 }
 

@@ -11,5 +11,6 @@ build/
 *.safetensors
 *.bin
 *.log
+*.rgp
 __pycache__/
 .vscode/

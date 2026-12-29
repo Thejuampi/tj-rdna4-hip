@@ -14,7 +14,7 @@ Model: `ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF` (`IQ3_XXS`, 9.24 GiB GPU)
 | **142K ctx (needle)** | **40.6 tok/s dec** | `1,250 tok/s` prefill (`12.50 GiB` VRAM, 0 spill; `37.0 ms` verify16) |
 | **Code / edit (DFlash-2)** | **234–381 tok/s** | `29.1 ms` verify16, lossless exact match |
 | **Tool calling (DFlash-2)** | **185–319 tok/s** | Thinking → commentary → tool call |
-| **Raw decode (original, no draft)** | **45.32 tok/s on prose** | 43.89 → 45.32 tok/s with `--no-spec`. At 142K, 39.40 → 40.52 tok/s. [Measurements and parity tests](tests/RAW_DECODE.md) |
+| **Raw decode (original, no draft)** | **45.97 tok/s on prose** | 44.92 → 45.97 tok/s with `--no-spec` (+2.35% vs v0.6.0). [Benchmarks and Radeon GPU profiles](tests/RAW_DECODE.md) |
 | **VRAM footprint (16K KV)** | **12.13 GiB** | Q8 paged full KV (`1.65 MiB/page`), `0.09 GiB` non-local, up to 295K ctx |
 
 For raw decode, **13/13 GGML formats** matched the reference GPU on sampled inputs. [Bitwise comparisons](tests/RAW_DECODE.md) cover all 202,048 logits at each tested step, including window boundaries, cache growth and the last 32 positions of the 294,912-token context.

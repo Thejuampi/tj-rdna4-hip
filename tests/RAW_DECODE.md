@@ -2,7 +2,60 @@
 
 Use the original Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS GGUF with `--model` and `--no-spec`. Omit `--draft`, `--models-config`, and `--weight-delta`. The startup log should show `draft=none, spec=off`. Build the executable and `rdna4_kernels.hsaco` together. An old module expects 256 threads for every matrix-vector product.
 
-## Streaming weight reads and attention scheduling
+## Selecting which weight reads to cache
+
+**Raw prose decode improved from 44.917 to 45.973 tok/s (+2.35%)** with the original model and speculation disabled. All three pairs of fresh CLI launches favored the update. The same 183-token prompt produced identical 256-token output on all six runs. The v0.6.0 kernels measured 44.907–45.160 tok/s in this session. The updated kernels measured 45.909–46.074 tok/s. Compare the builds within a session because GPU clocks and desktop load vary.
+
+The updated decode kernels stream 8-byte and 16-byte loads in the lane-major weight layout. The 2-byte and 4-byte reads of scales and high bits use the normal cache policy. IQ2_S retains the normal policy for every plane. IQ3_XXS now streams its wide reads. For IQ4_XS, the output projection caches scale words and alternates the cache policy across adjacent 32-byte planes. Only the one-token matrix-vector kernels changed.
+
+On this RX 9070 XT build, 201 of 206 kernel binaries matched v0.6.0 byte for byte. In Q2_K, Q3_K, IQ3_XXS, IQ3_S and IQ4_XS, disassembly showed that the only changes were 30 global load cache hints. Every arithmetic instruction and every load address stayed the same.
+
+### Raw decode by context length
+
+The updated kernel won **42 of 42** paired runs. At each starting position, both graphs shared the same fully prefilled prefix. Each measurement covered 32 greedy steps. The graphs took turns going first. Throughput is the reciprocal of the median time per step across six runs. Longer prompts contained synthetic logbook entries.
+
+| Starting tokens | v0.6.0 tok/s | Updated tok/s | Gain | Faster runs |
+|---:|---:|---:|---:|---:|
+| 256 | 45.35 | 46.12 | +1.69% | 6/6 |
+| 2,047 | 44.40 | 44.85 | +1.01% | 6/6 |
+| 2,303 | 44.52 | 45.31 | +1.79% | 6/6 |
+| 16,384 | 44.12 | 44.86 | +1.69% | 6/6 |
+| 81,920 | 42.45 | 43.15 | +1.65% | 6/6 |
+| 145,408 | 40.87 | 41.85 | +2.38% | 6/6 |
+| 294,880 | 37.82 | 38.62 | +2.10% | 6/6 |
+
+The sweep matched every token and all 202,048 FP32 scores for each of its 224 steps. Independent comparisons against the saved v0.5.0 traces already matched by v0.6.0 covered 538 raw steps and 96 attention outputs. Together these checks matched **858 token IDs and 173,357,184 FP32 scores bit for bit**. The raw trace also matched with HIP graphs disabled. All 13 sampled GGML formats, 12 token selection cases and six task checks passed, including 16K and 80K retrieval.
+
+### Radeon GPU Profiler measurements
+
+Two captures per build used the same host executable, prompt and dispatch range. The second pair reversed the capture order. The table reports the mean of the two readings for each build. Each capture contains 787 consecutive dispatches starting at dispatch 6,600 during greedy generation. One graph launches 787 kernels. This measurement can cross a token boundary.
+
+| AMD hardware counter | v0.6.0 | Updated |
+|---|---:|---:|
+| Memory unit stalled | 18.68% | 12.59% |
+| Memory unit busy | 91.63% | 93.15% |
+| L2 cache hit rate | 60.89% | 69.36% |
+| Video memory fetched | 10.467 GB | 10.095 GB |
+| Video memory written | 0.098 GB | 0.078 GB |
+
+Memory busy time includes stalls. Both updated captures reported zero LDS bank conflicts. Because the load hints leave shared-memory access unchanged, we excluded this reading from the comparison. Both pairs showed fewer bytes fetched and fewer cycles stalled on memory with the update. The profiler changes GPU clocks during collection, so the throughput tests run separately with profiling disabled.
+
+### Capture a hardware profile
+
+On Windows 11, extract the [AMD Radeon Developer Tool Suite](https://gpuopen.com/rgp/) and set `$rdp` to the [Radeon Developer Panel CLI](https://gpuopen.com/manuals/rdp_manual/radeon_developer_panel_cli/) executable. Use the same HIP runtime path as for the engine. Run one model process at a time. Each capture needs a new output name.
+
+```powershell
+$rdp = 'path\to\RadeonDeveloperPanelCLI.exe'
+$model = 'path\to\Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf'
+python tests\profile_raw.py capture --rdp $rdp --model $model --exe build\tj-rdna4-hip.exe --out build\decode.rgp
+python tests\profile_raw.py report build\decode.rgp
+```
+
+Open the `.rgp` file in Radeon GPU Profiler to inspect individual dispatches. The report command accepts multiple traces and runs without a GPU. It reads uncompressed AMD RDF v3 counter chunks produced by RDP CLI 1.0, summing hits and requests or cycle counts before computing each ratio. The adjacent `.rdp.log` records the capture status and clock restoration.
+
+Keep traces local if they contain machine details or private paths. The defaults use the bundled short prompt, with `--no-spec` and no weight patch. Adjust `--start` and `--count` if the graph or the model loading sequence changes. Check the timeline after changing these values. The engine's `--profile` mode synchronizes after each launch and measures a different execution path.
+
+## Streaming weight reads and attention scheduling in v0.6.0
 
 **Raw prose decode rose from 43.887 to 45.317 tok/s (+3.26%).** The baseline used the v0.5.0 kernels. Both sides used the same local executable, original GGUF, greedy decoding, and one RX 9070 XT on Windows. Two pairs of independent CLI launches reversed the order for the second pair. The 183-token prompt produced identical 256-token passages. Timing covers the 255 steps after the first token from prefill.
 
@@ -77,8 +130,8 @@ Run from the optimized project root, with `tokenizer.json` beside the model. Poi
 ```powershell
 $model = 'path\to\Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf'
 $dll = 'path\to\ggml-base.dll'
-$base = '.\build\reference-v0.5.0'
-git worktree add --detach $base v0.5.0
+$base = '.\build\reference-v0.6.0'
+git worktree add --detach $base v0.6.0
 $trace = ".\build\raw\trace-$([guid]::NewGuid()).bin"
 & "$base\build.ps1" -OutDir build
 .\build.ps1 -OutDir build\raw
@@ -95,9 +148,9 @@ $attention = "$trace.attention"
 .\build\raw\check_decode.exe $model $old --record $attention --attention
 .\build\raw\check_decode.exe $model $new --compare $attention --attention
 .\build\raw\tj-rdna4-hip.exe --model $model --no-spec --quality-gate --needles 16,80
-.\tests\bench_raw.ps1 -Model $model -Reference "$base\build\tj-rdna4-hip.exe" -Candidate '.\build\raw\tj-rdna4-hip.exe' -Pairs 2
+.\tests\bench_raw.ps1 -Model $model -Reference "$base\build\tj-rdna4-hip.exe" -Candidate '.\build\raw\tj-rdna4-hip.exe' -Pairs 3
 ```
 
 The CLI benchmark runs one process at a time, reversing the order each pair. It rejects loop recovery, early termination and changed text. The full-logit test copies scores to the host on every step and is intentionally separate from timing.
 
-These commands compare a clean v0.5.0 checkout with the current build. The seven-position sweeps used a separate experimental harness with both graphs resident on one GPU.
+These commands compare a clean v0.6.0 checkout with the current build. The seven-position sweeps used a separate experimental harness with both graphs resident on one GPU.

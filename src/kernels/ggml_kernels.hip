@@ -590,11 +590,12 @@ using vu2 = uint32_t __attribute__((ext_vector_type(2)));
 template <typename V, int Base>
 struct Plane {
   static_assert(Base % sizeof(V) == 0 && alignof(V) == sizeof(V));
-  // Decode streams each weight once. Keep the activation vector hot in cache.
+  // Stream the wide, single-use decode loads. The smaller scales and
+  // high bits can share cache lines with neighboring weight planes.
   template <bool Stream = false>
   __device__ static __forceinline__ V load(const uint16_t* group, int i) {
     const V* p = reinterpret_cast<const V*>(group + Base / 2) + i;
-    if constexpr (Stream) return __builtin_nontemporal_load(p);
+    if constexpr (Stream && sizeof(V) >= 8) return __builtin_nontemporal_load(p);
     else return *p;
   }
   __device__ static __forceinline__ void store(uint16_t* group, int i, V v) {
@@ -1115,9 +1116,8 @@ __device__ __forceinline__ void for_each_u_r16(const uint16_t* __restrict__ sb_u
   if constexpr (lane_r16<QT>) {
     // The scheduler may overlap more independent loads in GEMV. Keep
     // the original order of all 16 fragments and their FP32 dot products.
-    // IQ3_XXS and IQ2_S benefit from the default cache policy on the long
-    // FFN rows. Stream the other formats to keep more activations resident.
-    constexpr bool stream = Gemv && QT != 18 && QT != 22;
+    // IQ2_S keeps the default cache policy for its long rows.
+    constexpr bool stream = Gemv && QT != 22;
     constexpr bool wide = Gemv && (QT == 10 || QT == 11 || QT == 21);
     LaneBlock even = load_lane_r16<QT, stream>(sb_u16, h, c, 0);
     LaneBlock odd  = load_lane_r16<QT, stream>(sb_u16, h, c, 1);
@@ -1398,9 +1398,12 @@ __device__ __forceinline__ void for_each_u_r16(const uint16_t* __restrict__ sb_u
   } else if constexpr (QT == 23) { // IQ4_XS: 136 B (64B LDS f32 LUT!)
     const float* lut = reinterpret_cast<const float*>(grid_lds);
     float bd = rd_f16_r16(sb_u16, 0, c);
-    uint16_t sh = rd_u16_r16<Gemv>(sb_u16, 2, c);
-    uint16_t sl01 = rd_u16_r16<Gemv>(sb_u16, 4, c);
-    uint16_t sl23 = rd_u16_r16<Gemv>(sb_u16, 6, c);
+    // Cache the IQ4_XS scale words. In decode, stream the first of each
+    // pair of adjacent 32-byte planes and cache the second. Streaming
+    // both increased video memory reads on the 202,048-row output head.
+    uint16_t sh = rd_u16_r16(sb_u16, 2, c);
+    uint16_t sl01 = rd_u16_r16(sb_u16, 4, c);
+    uint16_t sl23 = rd_u16_r16(sb_u16, 6, c);
     #pragma clang loop unroll_count(Gemv ? 8 : 1)
     for (int ib = u_begin >> 1; ib < (u_end >> 1); ib++) {
       uint16_t slw = (ib < 4) ? sl01 : sl23;
@@ -1408,9 +1411,9 @@ __device__ __forceinline__ void for_each_u_r16(const uint16_t* __restrict__ sb_u
       float d = bd * (float)(ls - 32);
       int qbase = 8 + 16 * ib + (h << 3);
       uint16_t qp0 = rd_u16_r16<Gemv>(sb_u16, qbase + 0, c);
-      uint16_t qp1 = rd_u16_r16<Gemv>(sb_u16, qbase + 2, c);
+      uint16_t qp1 = rd_u16_r16(sb_u16, qbase + 2, c);
       uint16_t qp2 = rd_u16_r16<Gemv>(sb_u16, qbase + 4, c);
-      uint16_t qp3 = rd_u16_r16<Gemv>(sb_u16, qbase + 6, c);
+      uint16_t qp3 = rd_u16_r16(sb_u16, qbase + 6, c);
       float wlo[8] = {
         d * lut[qp0 & 0xFu], d * lut[(qp0 >> 8) & 0xFu],
         d * lut[qp1 & 0xFu], d * lut[(qp1 >> 8) & 0xFu],

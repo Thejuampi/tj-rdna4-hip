@@ -70,6 +70,17 @@ def thinkingless(work):
     dest = work / "roundtrip.patch"
     patch = THINKINGLESS.read_bytes()
     base = patch[24:56].hex()
+    if not ADAPTER.exists() or not FIDELITY.exists():
+        pos = 56
+        for li in [*range(3, 40, 4), 51]:
+            layer, branch, rank, k, *gains = struct.unpack_from("<4I8f", patch, pos)
+            assert (layer, branch, rank, k) == (li, 2 if li == 51 else 0, 1, 6656 if li == 51 else 4096)
+            assert gains == [1.] + [0.] * 7
+            rows = 4096 if li == 51 else 6656
+            pos += 48 + 2 * rank * (rows + k)
+        assert pos == len(patch) - 32
+        print("PASS Thinkingless patch structure (11 slots); SKIP optional hf_adapter roundtrip")
+        return
     opts = ("--alpha", "1", "--base-sha256", base, "--verify-fidelity")
     assert "PASS 11/11" in convert(ADAPTER, dest, *opts, FIDELITY)
     assert dest.read_bytes() == patch

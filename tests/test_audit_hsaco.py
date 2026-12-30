@@ -93,7 +93,8 @@ if main_isa.exists() or delta_isa.exists():
             if result.returncode != 1 or reason not in result.stderr:
                 raise RuntimeError(f'{reason!r}: {result.returncode}: {result.stderr!r}')
 
-        hot = (b'raw_input_full', b'rms_norm', b'ver16_qk_write_q8', b'lc_attn_ver16_q8',
+        hot = (b'raw_input_full', b'rms_norm', b'sig_mul_f16', b'sig_mul_f16_packed256',
+               b'ver16_qk_write_q8', b'lc_attn_ver16_q8',
                b'lc_attn_ver16_slide', b'ggml_gemm_v16_full_IQ4_XS', b'ggml_gemm_v16_full_IQ3_XXS',
                b'ver16_kv_q8_0', b'raw_pick_final', b'prefill_wmma_full_q8', b'draft_qkv16',
                b'ggml_gemm_pre64_direct_silu_IQ3_S', b'sample_top128_tiles', b'sample_top128_rows')

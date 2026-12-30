@@ -57,8 +57,12 @@ WeightDeltaFile read_weight_delta(const std::string& path, const std::string& ba
   std::ifstream f(path, std::ios::binary | std::ios::ate);
   check(f.good(), "cannot open sidecar");
   const auto length = f.tellg();
-  constexpr size_t max_bytes = sizeof(Header) + sizeof(Digest) +
-      LAYERS * (2 * sizeof(Record) + 8 * (2 * H + Q_DIM + INTER) * sizeof(uint16_t));
+  constexpr size_t max_bytes = [] {
+    size_t bytes = sizeof(Header) + sizeof(Digest);
+    for (auto [rows, k] : DELTA_SHAPES)
+      bytes += LAYERS * (sizeof(Record) + 8 * (rows + k) * sizeof(uint16_t));
+    return bytes;
+  }();
   check(length >= std::streamoff(sizeof(Header) + sizeof(Record) + sizeof(Digest)) &&
         length <= std::streamoff(max_bytes), "invalid sidecar size");
   Header h{};
@@ -70,7 +74,8 @@ WeightDeltaFile read_weight_delta(const std::string& path, const std::string& ba
   f.read(reinterpret_cast<char*>(trailer.data()), trailer.size());
   std::memcpy(&h, out.payload.data(), sizeof(h));
   check(f.good() && f.peek() == EOF && !std::memcmp(h.magic, "GLMDLT01", 8) &&
-        h.hidden == H && h.layers == LAYERS && h.mode <= 1 && h.count && h.count <= 2 * LAYERS,
+        h.hidden == H && h.layers == LAYERS && h.mode <= 1 && h.count &&
+        h.count <= LAYERS * DELTA_SHAPES.size(),
         "invalid sidecar header");
   out.residual = h.mode == 1;
   // Hash header and payload exactly as serialized, excluding the trailing digest.
@@ -84,8 +89,9 @@ WeightDeltaFile read_weight_delta(const std::string& path, const std::string& ba
     Record r;
     check(sizeof(r) <= out.payload.size() - pos, "truncated record header");
     std::memcpy(&r, out.payload.data()+pos, sizeof(r));
-    check(r.layer < LAYERS && r.branch < 2 && r.rank >= 1 && r.rank <= 8 &&
-          r.k == (r.branch ? INTER : Q_DIM), "invalid layer, branch, rank or width");
+    check(r.layer < LAYERS && r.branch < DELTA_SHAPES.size() && r.rank >= 1 && r.rank <= 8 &&
+          r.k == uint32_t(DELTA_SHAPES[r.branch].k), "invalid layer, branch, rank or width");
+    check(r.branch != DELTA_ATTN_GATE || out.residual, "attn_gate requires residual mode");
     auto& slot = out.slots[r.layer][r.branch];
     check(!slot.rank, "duplicate target");
     slot = {pos + offsetof(Record, gains), static_cast<int>(r.rank)};
@@ -93,7 +99,7 @@ WeightDeltaFile read_weight_delta(const std::string& path, const std::string& ba
       check(std::isfinite(r.gains[j]) && (j < r.rank ? r.gains[j] != 0 : r.gains[j] == 0),
             "invalid gain");
     pos += sizeof(r);
-    const size_t values = r.rank * (H + (out.residual ? r.k : 0));
+    const size_t values = r.rank * (DELTA_SHAPES[r.branch].rows + (out.residual ? r.k : 0));
     check(values * 2 <= out.payload.size() - pos, "truncated factors");
     for (size_t j = 0; j < values; ++j) {
       uint16_t half;

@@ -17,7 +17,7 @@ $flags = @(
   '-I', (Join-Path $root 'src'), '-I', (Join-Path $Rocm 'include')
 )
 $library = Join-Path $Rocm 'lib\amdhip64.lib'
-if (!$ChatSwitch) {
+if (!$ChatSwitch -or $AuditIsa) {
   # Standalone host tool. No HIP imports and no device initialization.
   $audit = Join-Path $dest 'audit_hsaco.exe'
   $timer = [Diagnostics.Stopwatch]::StartNew()
@@ -45,6 +45,8 @@ if (!$ChatSwitch) {
     & $audit @options $main $delta
     if ($LASTEXITCODE) { throw 'HSACO audit failed' }
   }
+}
+if (!$ChatSwitch) {
   & $compiler @flags (Join-Path $PSScriptRoot 'check_ggml.cpp') (Join-Path $root 'src\gguf_reader.cpp') $library -o (Join-Path $dest 'check_ggml.exe')
   if ($LASTEXITCODE) { throw 'GGML checker build failed' }
 }

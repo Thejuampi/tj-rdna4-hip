@@ -412,47 +412,62 @@ void reduction_test() {
     float expected = block_reference(data, false);
     for (float x : result) same(x, expected);
   }
-  constexpr int H = 6656;
-  for (int layout = 0; layout <= 3; ++layout) {
-    const int K = layout == 0 ? H : layout == 1 ? 19968 : 4096;
-    const int t = layout == 3 ? 17 : 0;
-    std::vector<float> src(K), base(H), out((t+1)*H, NAN);
-    std::vector<Half> packed(layout == 3 ? K*256 : K, Half(NAN));
+  std::puts("PASS RMS block reduction");
+}
+
+// Run the production HIP body on CPU lanes. Independent matrix shapes and
+// poisoned neighboring tokens catch swapped factors and wrong row strides.
+void weight_delta_test() {
+  std::mt19937 rng(0x5745);
+  auto sample = [&] { return (int(rng() >> 8) - 8388608) / 8388608.f; };
+  struct Target { int rows, k; };
+  constexpr Target targets[] = {{6656, 4096}, {6656, 19968}, {4096, 6656}};
+  int cases = 0;
+  for (auto [rows, k] : targets) for (int layout = 0; layout <= 3; ++layout) {
+    if (layout == 0 && rows == Q_DIM) continue; // attn_gate is residual-only
+    const int n = layout ? k : rows;
+    const int t = layout == 3 ? 255 : layout == 2 ? 15 : layout == 0 ? 1 : 0;
+    std::vector<float> src(n), base(rows), out((t+2)*rows, NAN);
+    std::vector<Half> packed(layout == 3 ? k*256 : layout == 2 ? k*(t+1) : 0, Half(NAN));
     for (float& x : base) x = sample();
-    for (int i = 0; i < K; ++i) {
+    for (int i = 0; i < n; ++i) {
       src[i] = layout == 0 ? base[i] : sample();
       if (layout >= 2) {
         // Each 16x16 input tile has two consecutive 16x8 half-tiles.
         int tile = (i/16)*16 + t/16;
         int addr = 256*tile + 128*((i/8)%2) + 8*(t%16) + i%8;
-        src[i] = float(packed[layout == 2 ? i : addr] = Half(src[i]));
+        src[i] = float(packed[layout == 2 ? t*k+i : addr] = Half(src[i]));
       }
     }
     const void* input = layout < 2 ? (const void*)src.data() : (const void*)packed.data();
     for (int rank = 1; rank <= 8; ++rank) {
-      std::vector<float> blob(8 + rank*(H + K)/2);
+      const int values = rank * (rows + (layout ? k : 0));
+      std::vector<float> blob(8 + values/2);
       auto* left = reinterpret_cast<Half*>(blob.data() + 8);
-      auto* right = layout ? left + H*rank : left;
-      for (int i = 0; i < rank*(H+K); ++i) left[i] = Half(sample() / 64);
+      auto* right = layout ? left + rows*rank : left;
+      for (int i = 0; i < values; ++i) left[i] = Half(sample() / 64);
       std::vector<float> expected = base;
       for (int r = 0; r < rank; ++r) {
         blob[r] = sample();
         std::array<float, 256> lanes{};
-        for (int i = 0; i < K; ++i)
-          lanes[i%256] = std::fma(float(right[r*K+i]), src[i], lanes[i%256]);
+        for (int i = 0; i < n; ++i)
+          lanes[i%256] = std::fma(float(right[r*n+i]), src[i], lanes[i%256]);
         float coeff = blob[r] * block_reference(lanes, true);
-        for (int i = 0; i < H; ++i)
-          expected[i] = std::fma(float(left[r*H+i]), coeff, expected[i]);
+        for (int i = 0; i < rows; ++i)
+          expected[i] = std::fma(float(left[r*rows+i]), coeff, expected[i]);
       }
       group(t, 256, [&] {
-        for (int i = threadIdx.x; i < H; i += 256) out[t*H+i] = base[i];
-        weight_delta(out.data(), input, blob.data(), rank, K, layout);
+        for (int i = threadIdx.x; i < rows; i += 256) out[t*rows+i] = base[i];
+        weight_delta(out.data(), input, blob.data(), rank, k, layout, rows);
       });
-      for (int i = 0; i < H; ++i) same(out[t*H+i], expected[i]);
-      for (int i = 0; i < t*H; ++i) CHECK(std::isnan(out[i]));
+      for (int i = 0; i < rows; ++i) same(out[t*rows+i], expected[i]);
+      for (int i = 0; i < t*rows; ++i) CHECK(std::isnan(out[i]));
+      for (int i = (t+1)*rows; i < (t+2)*rows; ++i) CHECK(std::isnan(out[i]));
+      ++cases;
     }
   }
-  std::puts("PASS RMS block reduction and weight_delta, all 4 layouts and ranks 1..8");
+  CHECK(cases == 88);
+  std::puts("PASS weight_delta: 88 bitwise cases, O/down projection, O/down/gate residual, ranks 1..8");
 }
 
 void argmax_test() {
@@ -510,4 +525,5 @@ int main() {
   }
   argmax_test();
   reduction_test();
+  weight_delta_test();
 }

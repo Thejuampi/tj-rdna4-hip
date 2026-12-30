@@ -365,7 +365,7 @@ void audit_isa(const Kernels& ks, const char* path, bool delta) {
     "raw_pick_blocks", "raw_pick_final", "lc_attn_dec1_q8", "lc_attn_dec1_slide",
     "lc_attn_dec1_fp16", "qk_norm_rope_kv_write", "qk_norm_rope_kv_write_q8",
     "attention_vt_sk", "attention_vt_sk_q8", "attention_merge_gqa", "ggml_sum_qkvg",
-    "draft_argmax", "capture_feat", "sigmoid_mul", "silu_mul",
+    "draft_argmax", "capture_feat", "sigmoid_mul", "silu_mul", "sig_mul_f16", "sig_mul_f16_packed256",
     "prep_hadamard2_f16", "prep_hadamard2_v2", "prep_hadamard_v2", "prep_hadamard_f16",
     "prep_hadamard_sig_f16", "prep_hadamard_silu_f16", "gemv_p2_f16z_sk",
     "gemv_q4_nosk_f16", "gemv_q4_nosk_f32", "gemv_q4_f16", "gemv_q4_f32",

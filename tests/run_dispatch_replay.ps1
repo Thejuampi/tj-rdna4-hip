@@ -21,9 +21,12 @@ function Invoke-DispatchReplay([string]$source, [string]$name, [string[]]$extra)
              '-fno-access-control', '-DNOMINMAX', '-DWIN32_LEAN_AND_MEAN',
              '-D__HIP_PLATFORM_AMD__=1', '-I', $src, '-I', (Join-Path $Rocm 'include'))
   $inputs = @('gguf_reader.cpp','safetensors.cpp','weight_delta.cpp') | ForEach-Object { Join-Path $src $_ }
+  if ($extra -notcontains '-DREPLAY_V090') {
+    $inputs += @('model_registry.cpp','sampler.cpp') | ForEach-Object { Join-Path $src $_ }
+  }
   & $compiler @flags @extra (Join-Path $PSScriptRoot 'replay_dispatch.cpp') @inputs -o $exe
   if ($LASTEXITCODE) { throw "$name build failed" }
-  & $exe $Model $patch
+  & $exe $Model $patch $root
   if ($LASTEXITCODE) { throw "$name failed" }
 }
 $savedTemp, $savedTmp = $env:TEMP, $env:TMP

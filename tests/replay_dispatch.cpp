@@ -6,6 +6,9 @@
 #include "sampler.h"
 #include "npz_reader.h"
 #include "weight_delta.h"
+#ifndef REPLAY_V090
+#include "model_registry.h"
+#endif
 #include "gguf_reader.h"
 #include "safetensors.h"
 #include <algorithm>
@@ -42,6 +45,8 @@ struct Launch {
   int rows = 0, k = 0;
   const void* gains = nullptr;
   int layout = -1;
+  int rank = 0;
+  const void* weight = nullptr;
   bool operator==(const Launch&) const = default;
 };
 using Trace = std::vector<Launch>;
@@ -58,8 +63,24 @@ const void* pointer(void* arg) {
 hipError_t record(const char* name, int gx, int gy, int gz, int bx, void** args) {
   Launch l{name, gx, gy, gz, bx};
 #ifndef REPLAY_V090
-  if (l.name.starts_with("ggml_gemm_pre64_")) {
+  if (l.name.starts_with("ggml_gemm_") || l.name.starts_with("raw_pair_") ||
+      l.name.starts_with("ggml_gemv_sk_")) {
     l.buffer = pointer(args[0]);
+    l.weight = pointer(args[1]);
+  }
+  if (l.name.starts_with("raw_input_") || l.name.starts_with("ver16_qk_write"))
+    l.dst = pointer(args[2]);
+  if (l.name == "ggml_sum_qkvg") l.dst = pointer(args[7]);
+  if (l.name == "sum_partials") l.dst = pointer(args[1]);
+  if (l.name == "raw_merge_gate" || l.name == "ver16_merge_gate") {
+    l.side = pointer(args[6]);
+    l.dst = pointer(args[3]);
+  }
+  if (l.name.starts_with("sig_mul_f16") || l.name == "sigmoid_mul") {
+    l.side = pointer(args[1]);
+    l.dst = pointer(args[2]);
+  }
+  if (l.name.starts_with("ggml_gemm_pre64_")) {
     bool fused = l.name.starts_with("ggml_gemm_pre64_direct_silu_") ||
                  l.name.starts_with("ggml_gemm_pre64_direct_sig_");
     if (fused) l.side = pointer(args[2]);
@@ -80,9 +101,15 @@ hipError_t record(const char* name, int gx, int gy, int gz, int bx, void** args)
     CHECK(gx == 64 && gy == 1 && gz == 1 && bx == 512);
 #endif
   if (l.name == "weight_delta") {
+    l.dst = pointer(args[0]);
     l.buffer = pointer(args[1]);
     l.gains = pointer(args[2]);
+    l.rank = *static_cast<int*>(args[3]);
+    l.k = *static_cast<int*>(args[4]);
     l.layout = *static_cast<int*>(args[5]);
+#ifndef REPLAY_V090
+    l.rows = *static_cast<int*>(args[6]);
+#endif
   }
   if (l.name.ends_with("_norm_delta") || l.name.ends_with("_norm_split4"))
     l.buffer = pointer(args[1]);
@@ -137,6 +164,23 @@ hipError_t replay(hipGraphExec_t exec) {
 #define hipFree(...) hipSuccess
 #define hipMemcpy(...) hipSuccess
 #include "weights.cpp"
+// Exercise Engine::load_weight_delta including its real SHA-256 checks and
+// upload offsets. Only the allocation, copy and module API are host stubs.
+std::vector<uint8_t> uploaded;
+hipError_t allocate_upload(void** dst, size_t bytes) {
+  uploaded.resize(bytes);
+  *dst = uploaded.data();
+  return hipSuccess;
+}
+hipError_t copy_upload(void* dst, const void* src, size_t bytes, hipMemcpyKind kind) {
+  CHECK(dst == uploaded.data() && bytes == uploaded.size() && kind == hipMemcpyHostToDevice);
+  std::memcpy(dst, src, bytes);
+  return hipSuccess;
+}
+#undef hipMemcpy
+#define hipMemcpy(dst, src, bytes, kind) copy_upload(dst, src, bytes, kind)
+#define hipMalloc(dst, bytes) allocate_upload(reinterpret_cast<void**>(dst), bytes)
+#define hipModuleLoad(...) hipSuccess
 // Engine::launch_kernel receives the name before HIP would resolve a handle.
 #define hipModuleLaunchKernel(...) record(name, gx, gy, gz, bx, args)
 #define hipModuleGetFunction(...) hipSuccess
@@ -168,7 +212,7 @@ int count(std::string_view prefix) {
 void bind_model(Engine& e, const GgufFile& model) {
   auto bind = [&](const std::string& key) {
     const auto& t = model.require(key + ".weight");
-    return GgufWeight{nullptr, t.type, int(t.dims.at(1)), int(t.dims.at(0))};
+    return GgufWeight{const_cast<uint8_t*>(t.data), t.type, int(t.dims.at(1)), int(t.dims.at(0))};
   };
   e.weights_.is_gguf = true;
   e.weights_.g_head = bind("output");
@@ -197,6 +241,10 @@ void check_slots(Engine& e, int t) {
     if (delta) {
       CHECK(i > 0 && trace[i-1].name == "sum_partials" && l.grid == t);
       CHECK(l.gains == e.delta_->data + slot.offset);
+#ifndef REPLAY_V090
+      CHECK(l.rank == slot.rank && l.rows == H && l.k == (branch ? INTER : Q_DIM));
+      CHECK(l.dst == (branch ? e.d_downbuf_ : e.d_obuf_));
+#endif
       CHECK(l.layout == (!e.delta_->residual ? 0 : t == 1 ? 1 : 2));
       CHECK(l.buffer == (t == 1 ? (void*)(branch ? e.d_act_ : e.d_gatedbuf_) : (void*)e.d_zh_));
       const auto& next = trace.at(i+1);
@@ -338,6 +386,192 @@ void prefill_gemm(Engine& e, WeightDeltaFile& patch) {
   e.d_zh_ = nullptr;
   e.d_part_ = e.d_attnbuf_ = e.d_gatebuf_ = e.d_m1_ = e.d_m2_ = nullptr;
 }
+
+// Locate real GGUF weights, then check both sides of each gate and O projection.
+// This also covers the ungrouped prefill tails, including T=1 and T=16.
+void check_thinkingless(Engine& e, int t, bool grouped) {
+  const bool packed = t == 256;
+  CHECK(count("weight_delta") == 11);
+  CHECK(count("ggml_gemm_pre64_direct_sig_") == (packed ? 51 : 0));
+  if (packed) {
+    CHECK(count("sig_mul_f16_packed256") == 1 && count("r3_q8_kv256") == LAYERS);
+    CHECK(count("ggml_gemm_pre64_direct_silu_") == LAYERS);
+  }
+  if (grouped && t == 1) CHECK(count("raw_pair_") == 104);
+  size_t cursor = 0;
+  auto find = [&](auto matches) -> const Launch& {
+    while (cursor < trace.size() && !matches(trace[cursor])) ++cursor;
+    CHECK(cursor < trace.size());
+    return trace[cursor++];
+  };
+  auto check_delta = [&](int li, int branch, const Launch& producer, const void* dst) {
+    const auto& l = trace.at(cursor++);
+    const auto slot = e.delta_->slots[li][branch];
+    CHECK(l.name == "weight_delta" && l.rank == 1 && l.gains == e.delta_->data + slot.offset);
+    CHECK(l.grid == t && l.gy == 1 && l.gz == 1 && l.block == 256);
+    CHECK(l.rows == (branch == 2 ? Q_DIM : H) && l.k == (branch == 2 ? H : Q_DIM));
+    CHECK(l.layout == (t == 1 ? 1 : packed ? 3 : 2));
+    CHECK(l.dst == dst && l.buffer == producer.buffer && l.buffer);
+  };
+  for (int li = 0; li < LAYERS; ++li) {
+    const auto& layer = e.weights_.layers[li];
+    const auto& gate = find([&](const Launch& l) { return l.weight == layer.g_gate.data; });
+    CHECK(gate.buffer == (t == 1 ? (void*)e.d_h_ : (void*)e.d_zh_));
+    const bool fused = packed && li != 51;
+    CHECK(gate.name.starts_with("ggml_gemm_pre64_direct_sig_") == fused);
+    if (grouped) {
+      CHECK(gate.name.starts_with(t == 1 ? "raw_pair_" : "ggml_gemm_v16_full_"));
+      const auto& writer = trace.at(cursor++);
+      CHECK(writer.name.starts_with(t == 1 ? "raw_input_" : "ver16_qk_write"));
+      CHECK(writer.dst == e.d_gatebuf_);
+    } else if (t <= 16) {
+      const auto& sum = trace.at(cursor++);
+      CHECK(sum.name == "sum_partials" && sum.dst == e.d_gatebuf_);
+    } else {
+      CHECK(gate.dst == e.d_gatebuf_ && gate.rows == Q_DIM && gate.k == H);
+      CHECK(gate.side == (fused ? e.d_attnbuf_ : nullptr));
+    }
+    if (li == 51) check_delta(li, 2, gate, e.d_gatebuf_);
+    const void* gated = e.d_gatebuf_;
+    if (!fused) {
+      const char* sig = grouped ? (t == 1 ? "raw_merge_gate" : "ver16_merge_gate") :
+          t == 1 ? "sigmoid_mul" : packed ? "sig_mul_f16_packed256" : "sig_mul_f16";
+      const auto& consumer = find([&](const Launch& l) { return l.name == sig; });
+      CHECK(consumer.side == e.d_gatebuf_);
+      gated = t == 1 ? (void*)e.d_gatedbuf_ : (void*)e.d_zh_;
+      CHECK(consumer.dst == gated);
+    }
+    const auto& o = trace.at(cursor++);
+    CHECK(o.weight == layer.g_o.data && o.buffer == gated);
+    if (li <= 39 && li % 4 == 3) {
+      if (t <= 16) {
+        const auto& sum = trace.at(cursor++);
+        CHECK(sum.name == "sum_partials" && sum.dst == e.d_obuf_);
+      }
+      check_delta(li, 0, o, e.d_obuf_);
+    }
+  }
+}
+
+void registry_replay(const GgufFile& model, const char* base, const std::filesystem::path& root,
+                     WeightDeltaFile& v1) {
+  auto registry = load_models_config((root / "models.config.json").string());
+  const auto* thinkingless = registry.find("glimmer 1.5 thinkingless");
+  const auto* ffn146 = registry.find("glimmer obliterated 1.5 ffn146");
+  CHECK(registry.default_model().id == "glimmer 1.5" && registry.default_model().weight_delta_path.empty());
+  CHECK(ffn146 && thinkingless && thinkingless->model_path == registry.default_model().model_path);
+  CHECK(thinkingless->draft_path == registry.default_model().draft_path);
+  std::ifstream jinja(root / "hf_adapter/chat_template.jinja", std::ios::binary);
+  const auto* chat = model.get_str("tokenizer.chat_template");
+  CHECK(jinja && chat && *chat == std::string(std::istreambuf_iterator<char>(jinja), {}));
+  std::printf("PASS Thinkingless template matches GGUF (%zu bytes)\n", chat->size());
+
+  std::vector<float> parts(8 * 16 * INTER);
+  std::vector<_Float16> packed(256 * INTER);
+  float markers[10]{};
+  Engine e;
+  bind_model(e, model);
+  e.d_part_ = parts.data(); e.d_zh_ = packed.data();
+  e.d_h_ = markers; e.d_gatebuf_ = markers+1; e.d_gatedbuf_ = markers+2;
+  e.d_obuf_ = markers+3; e.d_downbuf_ = markers+4; e.d_act_ = markers+5;
+  e.d_attnbuf_ = markers+6; e.d_m1_ = markers+7; e.d_m2_ = markers+8;
+  e.cfg_.model_dir = base;
+  auto graphs = [&](const char* label, int dec, int ver, int pre, bool gate) {
+    for (bool taps : {false, true}) {
+      e.d_draft_feats_ = taps ? markers+9 : nullptr;
+      e.ensure_graphs();
+      for (int t : {1, 16, 256}) {
+        trace.clear();
+        e.run_forward_body(t, t != 256);
+        if (t == 1) e.run_head_t1(1);
+        if (t == 16) e.run_head_t16();
+        const auto eager = trace;
+        trace.clear();
+        CHECK(replay(t == 1 ? e.graph_dec1_ : t == 16 ? e.graph_ver16_ : e.graph_pre256_) == hipSuccess);
+        CHECK(trace == eager);
+        CHECK(int(trace.size()) == (t == 1 ? dec + 4*taps : (t == 16 ? ver : pre) + 5*taps));
+        if (gate) check_thinkingless(e, t, t != 256);
+        else if (t == 256) CHECK(count("ggml_gemm_pre64_direct_sig_") == LAYERS);
+        else if (e.delta_) check_slots(e, t);
+      }
+      e.destroy_graphs();
+    }
+    e.d_draft_feats_ = nullptr;
+    std::printf("PASS %s eager/captured decode1 %d/%d, verify16 %d/%d, prefill256 %d/%d (without/with taps)\n",
+                label, dec, dec+4, ver, ver+5, pre, pre+5);
+  };
+  graphs("Base", 631, 685, 587, false);
+  e.delta_ = std::make_unique<Engine::DeviceDelta>();
+  e.delta_->slots = v1.slots;
+  e.delta_->data = v1.payload.data();
+  graphs("v1", 699, 753, 621, false);
+  auto load = [&](const ModelEntryConfig& entry) {
+    e.delta_.reset();
+    e.fn_cache_.clear();
+    e.cfg_.weight_delta_path = entry.weight_delta_path;
+    std::string err;
+    if (!e.load_weight_delta(&err)) throw std::runtime_error(err);
+    CHECK(e.delta_->data == uploaded.data());
+  };
+  load(*ffn146);
+  CHECK(!e.delta_->residual);
+  graphs("ffn146", 699, 753, 621, false);
+  load(*thinkingless);
+  CHECK(e.delta_->residual && uploaded.size() == 11 * (48 + 2 * (Q_DIM + H)));
+  int active = 0;
+  for (int li = 0; li < LAYERS; ++li) for (int b = 0; b < 3; ++b) {
+    auto slot = e.delta_->slots[li][b];
+    const bool expected = (b == 0 && li <= 39 && li % 4 == 3) || (b == 2 && li == 51);
+    CHECK(slot.rank == int(expected));
+    if (!slot.rank) continue;
+    float gain;
+    std::memcpy(&gain, uploaded.data() + slot.offset, sizeof(gain));
+    CHECK(gain == 1.f);
+    ++active;
+  }
+  CHECK(active == 11);
+  graphs("Thinkingless", 652, 706, 599, true);
+  for (int t = 1; t < 256; ++t) {
+    trace.clear();
+    e.run_forward_body(t, false);
+    check_thinkingless(e, t, false);
+  }
+  std::puts("PASS Thinkingless 10 O + 1 pre-sigmoid gate at layer 51, all T=1..256, 51 packed sigmoid fusions");
+
+  // Reuse a real gate record on a sliding layer and alongside a patched O.
+  // A non-Q8 K forces raw through ggml_sum_qkvg and produces both a plain
+  // and a packed input at T=256. The gate must follow the latter's offset.
+  for (int li : {0, 3}) e.delta_->slots[li][2] = e.delta_->slots[51][2];
+  for (bool mixed : {false, true}) {
+    if (mixed) e.weights_.layers[0].g_k.type = GGML_TYPE_Q4_K;
+    for (int t : {1, 16, 256}) {
+      trace.clear();
+      e.run_forward_body(t, t != 256);
+      CHECK(count("weight_delta") == 13);
+      if (t == 256) CHECK(count("ggml_gemm_pre64_direct_sig_") == (mixed ? 0 : 49));
+      int gates = 0;
+      for (size_t i = 1; i < trace.size(); ++i) {
+        const auto& l = trace[i];
+        if (l.name != "weight_delta" || l.dst != e.d_gatebuf_) continue;
+        ++gates;
+        CHECK(l.k == H && l.rows == Q_DIM && l.grid == t);
+        if (t == 256) {
+          CHECK(l.buffer == e.d_zh_ + (mixed ? t*H : 0));
+          CHECK(trace[i-1].dst == e.d_gatebuf_ && trace[i-1].buffer == l.buffer);
+        } else if (mixed && t == 1 && gates == 1) {
+          CHECK(trace[i-2].name == "ggml_sum_qkvg" && trace[i-2].dst == e.d_gatebuf_);
+          CHECK(trace[i-1].name == "qk_norm_rope_kv_write" && l.buffer == e.d_h_);
+        } else {
+          CHECK(trace[i-1].dst == e.d_gatebuf_);
+          CHECK(l.buffer == (t == 1 ? (void*)e.d_h_ : (void*)e.d_zh_));
+        }
+      }
+      CHECK(gates == 3);
+    }
+  }
+  std::puts("PASS sliding and simultaneous gate/O slots, unpaired raw and mixed packed input offsets");
+}
+
 
 void prefill_attention(Engine& e) {
   float output, partials;
@@ -643,7 +877,7 @@ void drafter(Engine& e) {
   e.d_logits_batch_ = nullptr;
 }
 int run(int argc, char** argv) {
-  CHECK(argc == 3);
+  CHECK(argc == 3 || argc == 4);
   GgufFile model;
   std::string error;
   if (!model.open(argv[1], &error)) throw std::runtime_error(error);
@@ -651,6 +885,7 @@ int run(int argc, char** argv) {
   Engine e;
   bind_model(e, model);
 #ifndef REPLAY_V090
+  if (argc == 4) registry_replay(model, argv[1], argv[3], patch);
   prefill_gemm(e, patch);
 #endif
   teacher(e, patch);

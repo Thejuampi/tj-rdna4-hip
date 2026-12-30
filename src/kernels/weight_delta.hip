@@ -4,16 +4,15 @@
 
 // One workgroup owns one output row. Finish every dot before modifying y.
 // Layout 0: left projection on y. Layouts 1/2/3: residual on the original
-// gated FP32 / row-major FP16 / WMMA-packed FP16 input, respectively.
+// FP32 / row-major FP16 / WMMA-packed FP16 input, respectively.
 extern "C" __global__ void __launch_bounds__(256)
 weight_delta(float* __restrict__ output, const void* __restrict__ input,
-             const float* __restrict__ gains, int rank, int K, int layout) {
-  constexpr int H = 6656;
+             const float* __restrict__ gains, int rank, int K, int layout, int rows) {
   const int t = blockIdx.x, tid = threadIdx.x;
-  const int n = layout == 0 ? H : K;
-  float* y = output + t * H;
+  const int n = layout == 0 ? rows : K;
+  float* y = output + t * rows;
   const auto* left = reinterpret_cast<const _Float16*>(gains + 8);
-  const auto* right = layout == 0 ? left : left + rank * H;
+  const auto* right = layout == 0 ? left : left + rank * rows;
   __shared__ float partial[8][8], coeff[8];
   for (int r = 0; r < rank; ++r) {
     float dot = 0.f;
@@ -45,10 +44,10 @@ weight_delta(float* __restrict__ output, const void* __restrict__ input,
   }
   lc::lds_barrier();
   #pragma unroll 1
-  for (int i = tid; i < H; i += 256) {
+  for (int i = tid; i < rows; i += 256) {
     float value = y[i];
     for (int r = 0; r < rank; ++r)
-      value = fmaf((float)left[r * H + i], coeff[r], value);
+      value = fmaf((float)left[r * rows + i], coeff[r], value);
     y[i] = value;
   }
 }

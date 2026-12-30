@@ -1007,12 +1007,13 @@ void Engine::apply_weight_delta(int layer, int branch, int T, float* y, const fl
                                 const _Float16* packed) {
   const auto& slot = delta_->slots[layer][branch];
   if (!slot.rank) return;
-  int rank = slot.rank, k = branch ? INTER : Q_DIM;
+  int rank = slot.rank;
+  auto [rows, k] = DELTA_SHAPES[branch];
   int layout = !delta_->residual ? 0 : T == 1 ? 1 : packed ? 3 : 2;
   const void* input = T == 1 ? static_cast<const void*>(x) :
                                static_cast<const void*>(packed ? packed : d_zh_);
   const auto* gains = reinterpret_cast<const float*>(delta_->data + slot.offset);
-  void* args[] = {&y, &input, &gains, &rank, &k, &layout};
+  void* args[] = {&y, &input, &gains, &rank, &k, &layout, &rows};
   launch_timed(12, "weight_delta", T, 1, 1, 256, args);
 }
 
@@ -1053,8 +1054,8 @@ void Engine::run_forward_impl(int T, bool with_head) {
                direct(L.g_mlp_gate, INTER, H) && direct(L.g_mlp_up, INTER, H) &&
                direct(L.g_mlp_down, H, INTER) && split_q8(L.g_k) && split_q8(L.g_v);
       });
-  // GLMDLT01 can only target O and down. Grouping the Q/K/V/gate and
-  // gate/up producers is independent of those slots. Exclude prefill tails.
+  // The grouped writers reduce gate partials to FP32 before the merge
+  // applies sigmoid, so a gate residual can keep both producer fusions.
   const bool grouped = with_head && weights_.is_gguf && (T == 1 || T == 16) &&
       std::all_of(weights_.layers.begin(), weights_.layers.end(), [](const LayerWeights& L) {
         auto shape = [](const GgufWeight& w, int rows) { return w.rows == rows && w.K == H; };
@@ -1077,7 +1078,7 @@ void Engine::run_forward_impl(int T, bool with_head) {
       if (delta_->has_slot(layer, branch)) {
         // Keep y in FP32 and the original gated input live through the delta.
         // Only then may the next RMS overwrite d_zh_ (residual layout 2).
-        float* y = branch ? d_downbuf_ : d_obuf_;
+        float* y = branch == DELTA_DOWN ? d_downbuf_ : d_obuf_;
         run_gguf_linear(w, x, y, T, verify, 2);
         apply_weight_delta(layer, branch, T, y, x, nullptr);
         void* args[] = {&d_x_, &y, &post, &pre, &out};
@@ -1118,8 +1119,9 @@ void Engine::run_forward_impl(int T, bool with_head) {
 
   for (int li = 0; li < LAYERS; li++) {
     const LayerWeights& L = weights_.layers[li];
-    // Pass exactly the gated activation consumed by the GGUF projection, including
-    // fused packed256 slots. Apply after any split-K reduction and before post-RMS.
+    const bool gate_delta = Patched && delta_->has_slot(li, DELTA_ATTN_GATE);
+    // Use exactly the activation consumed by the GGUF projection, including
+    // fused packed256 slots. Apply after reduction, before sigmoid or post-RMS.
     auto project = [&](int branch, const GgufWeight& w, float* x, float* y,
                        const _Float16* packed = nullptr) {
       run_gguf_linear(w, x, y, T, T > 1, 2, packed);
@@ -1184,7 +1186,10 @@ void Engine::run_forward_impl(int T, bool with_head) {
         run_gguf_linear(L.g_k, linear_input, d_kbuf_, T, T > 1, 3, packed);
         run_gguf_linear(L.g_v, linear_input, d_vbuf_, T, T > 1, 3, packed);
       }
-      if (!packed_chain) run_gguf_linear(L.g_gate, linear_input, d_gatebuf_, T, T > 1, 2, packed);
+      // A patched gate needs plain FP32 logits. Keep the packed input and
+      // the rest of the chain, including the paired K/V that reuses d_h_.
+      if (!packed_chain || gate_delta)
+        project(DELTA_ATTN_GATE, L.g_gate, linear_input, d_gatebuf_, packed);
     } else if (T == 1) {
       _Float16* zh0 = d_zh_;
       _Float16* zh1 = d_zh_ + H;
@@ -1221,6 +1226,13 @@ void Engine::run_forward_impl(int T, bool with_head) {
       run_linear(L.gate_proj, d_h_, d_gatebuf_, T);
     }
 
+    // raw_pair and the verify GEMM only write split planes. The Q/K writer
+    // (or ggml_sum_qkvg for unpaired raw) materializes d_gatebuf_. The
+    // normalized input is still live in d_h_ (raw) or d_zh_ (verify).
+    auto finish_grouped_gate = [&] {
+      if (chain && gate_delta)
+        apply_weight_delta(li, DELTA_ATTN_GATE, T, d_gatebuf_, d_h_, nullptr);
+    };
     // One group per Q/K head plus one group per 128 gate float4s.
     static_assert(HD == 128 && HEADS == 16 * KVH && KVH == 2);
     static_assert(WINP == prefill_wmma::ring && WIN == prefill_wmma::window &&
@@ -1248,6 +1260,7 @@ void Engine::run_forward_impl(int T, bool with_head) {
         void* aqr[] = {&d_qbuf_, &d_kbuf_, &d_vbuf_, &kb, &vb, &ks, &vs, &ptable, &d_pos_, &qs};
         launch_timed(4, "qk_norm_rope_kv_write_q8", T * 34, 1, 1, 128, aqr);
       }
+      finish_grouped_gate();
       if (T > 16) {
         // Split count depends only on T. Graph replays read the position
         // on device and use the same 512-row arena as decode and verify.
@@ -1285,6 +1298,7 @@ void Engine::run_forward_impl(int T, bool with_head) {
         void* aqr[] = {&d_qbuf_, &d_kbuf_, &d_vbuf_, &kb, &vb, &ptable, &weights_.invf, &d_pos_, &wphys, &do_rope, &qs};
         launch_timed(4, "qk_norm_rope_kv_write", T * 34, 1, 1, 128, aqr);
       }
+      finish_grouped_gate();
       if (T > 16) {
         void* aa[] = {&d_qbuf_, &kb, &vb, &d_attnbuf_, &d_pos_, &T};
         launch_timed(5, "prefill_wmma_slide_f16", KVH * prefill_wmma::groups(T), 1, 1,
@@ -1311,23 +1325,23 @@ void Engine::run_forward_impl(int T, bool with_head) {
     }
 
     if (chain) {
-      finish_projection(li, 0, L.g_o, raw ? d_gatedbuf_ : nullptr, L.post_attn_ln, L.pre_ffn_ln);
+      finish_projection(li, DELTA_O, L.g_o, raw ? d_gatedbuf_ : nullptr, L.post_attn_ln, L.pre_ffn_ln);
     } else if (weights_.is_gguf) {
       int nq = T * Q_DIM;
       if (T == 1) {
         void* asig[] = {&d_attnbuf_, &d_gatebuf_, &d_gatedbuf_, &nq};
         launch_timed(1, "sigmoid_mul", (nq + 255) / 256, 1, 1, 256, asig);
-        project(0, L.g_o, d_gatedbuf_, d_obuf_);
-      } else if (packed_chain) {
+        project(DELTA_O, L.g_o, d_gatedbuf_, d_obuf_);
+      } else if (packed_chain && !gate_delta) {
         // Q/K/V and attention leave attn_packed intact until the gate consumes it here.
         auto* gated = gated_gemm("sig", L.g_gate, attn_packed, d_attnbuf_, d_gatebuf_);
-        project(0, L.g_o, nullptr, d_obuf_, gated);
+        project(DELTA_O, L.g_o, nullptr, d_obuf_, gated);
       } else {
         bool pack = L.g_o.K == Q_DIM && gguf_pre64(L.g_o, T, cfg_.max_t).direct;
         void* asig[] = {&d_attnbuf_, &d_gatebuf_, &d_zh_, &nq};
         launch_timed(1, pack ? "sig_mul_f16_packed256" : "sig_mul_f16",
                      pack ? nq / (256 * 8) : (nq + 255) / 256, 1, 1, 256, asig);
-        project(0, L.g_o, nullptr, d_obuf_, pack ? d_zh_ : nullptr);
+        project(DELTA_O, L.g_o, nullptr, d_obuf_, pack ? d_zh_ : nullptr);
       }
     } else {
       run_o_proj(L.o_proj, d_attnbuf_, d_gatebuf_, d_obuf_, T);
@@ -1351,10 +1365,10 @@ void Engine::run_forward_impl(int T, bool with_head) {
       launch_timed(1, T == 1 ? "ggml_sum_silu_f32" : "ggml_sum_silu_f16",
                    T * INTER / 256, 1, 1, 256, args);
       if (chain && li + 1 < LAYERS)
-        finish_projection(li, 1, L.g_mlp_down, raw ? d_act_ : nullptr, L.post_ffn_ln,
+        finish_projection(li, DELTA_DOWN, L.g_mlp_down, raw ? d_act_ : nullptr, L.post_ffn_ln,
                           weights_.layers[li + 1].input_ln);
       else
-        project(1, L.g_mlp_down, T == 1 ? d_act_ : nullptr, d_downbuf_);
+        project(DELTA_DOWN, L.g_mlp_down, T == 1 ? d_act_ : nullptr, d_downbuf_);
     } else if (weights_.is_gguf) {
       const auto* packed = packed_chain ? d_zh_ :
           prepare_gguf_input(d_h_, T, H, {&L.g_mlp_gate, &L.g_mlp_up});
@@ -1365,16 +1379,16 @@ void Engine::run_forward_impl(int T, bool with_head) {
       if (T == 1) {
         void* asil[] = {&d_m1_, &d_m2_, &d_act_, &nm};
         launch_timed(1, "silu_mul", (nm + 255) / 256, 1, 1, 256, asil);
-        project(1, L.g_mlp_down, d_act_, d_downbuf_);
+        project(DELTA_DOWN, L.g_mlp_down, d_act_, d_downbuf_);
       } else if (fuse) {
         auto* act = gated_gemm("silu", L.g_mlp_up, packed, d_m1_, d_m2_);
-        project(1, L.g_mlp_down, nullptr, d_downbuf_, act);
+        project(DELTA_DOWN, L.g_mlp_down, nullptr, d_downbuf_, act);
       } else {
         bool pack = L.g_mlp_down.K == INTER && gguf_pre64(L.g_mlp_down, T, cfg_.max_t).direct;
         void* asil[] = {&d_m1_, &d_m2_, &d_zh_, &nm};
         launch_timed(1, pack ? "silu_mul_f16_packed256" : "silu_mul_f16",
                      pack ? nm / (256 * 8) : (nm + 255) / 256, 1, 1, 256, asil);
-        project(1, L.g_mlp_down, nullptr, d_downbuf_, pack ? d_zh_ : nullptr);
+        project(DELTA_DOWN, L.g_mlp_down, nullptr, d_downbuf_, pack ? d_zh_ : nullptr);
       }
     } else if (T == 1) {
       _Float16* zh0 = d_zh_;

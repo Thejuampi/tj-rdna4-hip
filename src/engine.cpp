@@ -2373,26 +2373,30 @@ GenResult Engine::generate(const GenRequest& req) {
     }
 
     // Exact plain decode1 path (including unprofitable speculative steps).
-    int next_tok;
-    double t_st = now_ms();
+    const double t_st = now_ms();
     guard_decode_growth(1);
     if (mixed) append_history(anchor);
-    if (!sampler_active && !escaping && !allowed) {
-      next_tok = decode1(anchor, pos_);
-    } else {
+    float* logits = nullptr;
+    if (sampling || allowed) {
       if (logits_buf.size() != static_cast<size_t>(VOCAB)) logits_buf.resize(VOCAB);
-      decode1(anchor, pos_, logits_buf.data());
-      softcap_logits(logits_buf.data(), VOCAB);
+      logits = logits_buf.data();
+    }
+    // The watchdog measures through readback and sync. The gate also counts CPU sampling.
+    const double decode_start = now_ms();
+    int next_tok = decode1(anchor, pos_, logits);
+    const double decode_ms = now_ms() - decode_start;
+    if (logits) {
+      softcap_logits(logits, VOCAB);
       resident_ids_.push_back(anchor);
       if (escaping) {
-        next_tok = escape_sampler->pick(logits_buf.data(), VOCAB, history, allowed);
+        next_tok = escape_sampler->pick(logits, VOCAB, history, allowed);
         escape_steps--;
       } else {
-        next_tok = sampler.pick(logits_buf.data(), VOCAB, history, allowed);
+        next_tok = sampler.pick(logits, VOCAB, history, allowed);
       }
       resident_ids_.pop_back();
     }
-    check_wddm_thrash(now_ms() - t_st, 52.0);
+    check_wddm_thrash(decode_ms, 52.0);
     commit_rows(1);
     if (can_spec) gate.observe_decode(now_ms() - t_st);
     resident_ids_.push_back(anchor);

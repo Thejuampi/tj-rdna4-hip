@@ -19,24 +19,41 @@
 #include <stdexcept>
 #include <thread>
 #include <unordered_set>
+#include <utility>
 
 namespace rdna4 {
-double now_ms() { return 1; }
+struct ReplayClock {
+  double now = 1;
+  double next_sync_ms = 0;
+  double sample_ms = 0;
+} replay_clock;
+double now_ms() { return replay_clock.now; }
 MemStats simulated_memory;
 MemStats query_mem_stats() { return simulated_memory; }
 void print_mem_stats(const char*) {}
 }
 
 namespace {
-namespace rdna4 { using namespace ::rdna4; }
+namespace rdna4 {
+using namespace ::rdna4;
+void softcap_logits(float* row, int n) {
+  ::rdna4::softcap_logits(row, n);
+  replay_clock.now += replay_clock.sample_ms;
+}
+}
 #include "engine.h"
 #include "draft.h"
 
 #define CHECK(c) do { if (!(c)) throw std::runtime_error("line " + std::to_string(__LINE__) + ": " #c); } while (0)
+hipError_t replay_sync(hipStream_t) {
+  // Charge only the next stream wait, never the watchdog's subsequent trim.
+  rdna4::replay_clock.now += std::exchange(rdna4::replay_clock.next_sync_ms, 0.0);
+  return hipSuccess;
+}
 // With stub device pointers, tag each physical sliding slot by its absolute
 // input row. The staged upload width includes all rejected verification rows.
 std::array<uint16_t,rdna4::WINP> target_rows;
-hipError_t replay_upload(const void* src, size_t n, hipMemcpyKind kind) {
+hipError_t replay_upload(void*, const void* src, size_t n, hipMemcpyKind kind) {
   static int pos;
   if (kind == hipMemcpyHostToDevice) {
     if (n == sizeof(int)) pos = *static_cast<const int*>(src);
@@ -55,8 +72,10 @@ hipError_t replay_copy(void* dst, const void* src, size_t n) {
   }
   return hipSuccess;
 }
-#define hipFree(...) hipSuccess
-#define hipMalloc(...) hipSuccess
+// Keep stubbed arguments type-checked and used without evaluating device calls.
+#define REPLAY_NOOP(call) ((void)sizeof(call), hipSuccess)
+#define hipFree(...) REPLAY_NOOP(hipFree(__VA_ARGS__))
+#define hipMalloc(...) REPLAY_NOOP(hipMalloc(__VA_ARGS__))
 #define hipMemcpy(dst,src,n,kind) replay_copy(dst,src,n)
 #define hipMemset(...) hipSuccess
 #define hipDeviceSynchronize(...) hipSuccess
@@ -71,16 +90,16 @@ hipError_t replay_copy(void* dst, const void* src, size_t n) {
 #define hipGraphExecDestroy(...) hipSuccess
 #define hipGraphLaunch(...) hipSuccess
 #define hipMemsetAsync(...) hipSuccess
-#define hipMemcpyAsync(dst,src,n,kind,stream) replay_upload(src,n,kind)
+#define hipMemcpyAsync(dst,src,n,kind,stream) replay_upload(dst,src,n,kind)
 #define hipModuleGetFunction(...) hipSuccess
-#define hipModuleLaunchKernel(...) hipSuccess
+#define hipModuleLaunchKernel(...) REPLAY_NOOP(hipModuleLaunchKernel(__VA_ARGS__))
 #define hipModuleUnload(...) hipSuccess
 #define hipHostMalloc(...) hipErrorOutOfMemory // This fixture only stages greedy picks.
 #define hipHostFree(...) hipSuccess
 #define hipStreamDestroy(...) hipSuccess
-#define hipStreamSynchronize(...) hipSuccess
-#define hipEventSynchronize(...) hipSuccess
-#define hipEventRecord(...) hipSuccess
+#define hipStreamSynchronize replay_sync
+#define hipEventSynchronize(...) REPLAY_NOOP(hipEventSynchronize(__VA_ARGS__))
+#define hipEventRecord(...) REPLAY_NOOP(hipEventRecord(__VA_ARGS__))
 #define hipEventQuery(...) hipSuccess
 #define hipEventCreateWithFlags(...) hipSuccess
 #define hipEventDestroy(...) hipSuccess
@@ -136,6 +155,7 @@ struct Fixture {
   Engine e;
   Fixture(bool draft = false) {
     target_rows.fill(0);
+    replay_clock = {};
     simulated_memory = {};
     draft_proposals = 0;
     e.cfg_.use_graphs = e.cfg_.use_spec = false;
@@ -446,6 +466,34 @@ int run_cases() {
     auto gen = f.e.generate(req);
     CHECK(gen.escapes == 1 && rewound && f.e.pos_ == 4081 && f.e.ckpt_.aligned_pos == 3840);
   });
+  auto keeps_draft = [](double decode_ms, double sample_ms) {
+    Fixture f(true);
+    simulated_memory.dxgi_ok = true;
+    simulated_memory.vram_local_budget = 4ull << 30;
+    GenRequest req;
+    req.prompt_ids = {3,4};
+    req.max_new = 3; // Prefill emits the first token, then two plain decode1 steps.
+    req.sampler.temp = 0.7;
+    req.sampler.has_seed = true;
+    const IDs allowed{2};
+    req.allowed_fn = [&](const IDs&) { return &allowed; };
+    int emitted = 0;
+    req.on_token = [&](int) {
+      if (++emitted < req.max_new) {
+        CHECK(f.e.has_draft()); // One slow step must never shed the draft.
+        replay_clock.next_sync_ms = decode_ms;
+        replay_clock.sample_ms = sample_ms;
+      }
+      return true;
+    };
+    const auto gen = f.e.generate(req);
+    CHECK(gen.out_ids == IDs(3,2));
+    CHECK(gen.decode_ms == 2 * (decode_ms + sample_ms));
+    return f.e.has_draft();
+  };
+  test("plain WDDM watchdog excludes CPU sampling", [&] { CHECK(keeps_draft(28, 25)); });
+  test("plain WDDM watchdog allows exactly 52 ms", [&] { CHECK(keeps_draft(52, 1)); });
+  test("plain WDDM watchdog sheds after two slow decodes", [&] { CHECK(!keeps_draft(53, 0)); });
   for (int ram : {0,384}) for (bool shed_again : {false,true}) {
     test("target-only snapshot survives a short-chat DFlash reload", [=] {
       CacheDir dir;

@@ -132,6 +132,7 @@ void test_server_hardening(const rdna4::Tokenizer& tok) {
   };
   std::promise<int> ready;
   cb.on_listen=[&](int port){ ready.set_value(port); };
+  cb.queue_keepalive_ms=50;
   HttpServer server(std::move(cb));
   std::string error;
   std::jthread worker([&] {
@@ -242,6 +243,48 @@ void test_server_hardening(const rdna4::Tokenizer& tok) {
     auto aborted=sync->aborted.get_future();
     CHECK(aborted.wait_for(10s)==std::future_status::ready && aborted.get());
     CHECK(json_body(request(framed(body))).get("choices")->as_array().at(0).get_str("finish_reason")=="stop");
+  });
+  // A request that arrives while the model is busy waits in the queue. A queued
+  // stream gets its headers and ": queued" comments, then exactly one normal reply.
+  // A queued non-streaming request stays silent until its JSON reply.
+  for (bool sse : {true,false}) test([&] {
+    auto sync=std::make_shared<Cancellation>();
+    sync->prefill=false;
+    model.next=sync;
+    Client holder(port);
+    holder.write(framed(stream_body));
+    CHECK(sync->entered.get_future().wait_for(10s)==std::future_status::ready);
+    Client queued(port);
+    queued.write(framed(sse ? stream_body : body));
+    std::string got;
+    if (sse) {
+      char buf[4096];
+      while (got.find(": queued\n\n")==got.npos) {
+        int n=::recv(queued.s,buf,sizeof(buf),0);
+        CHECK(n>0);
+        got.append(buf,n);
+      }
+      CHECK(got.starts_with("HTTP/1.1 200 ") && got.find("text/event-stream")!=got.npos);
+      CHECK(got.find("data:")==got.npos);
+    } else {
+      // Several keep-alive intervals pass without a byte on the wire.
+      fd_set readable{};
+      FD_SET(queued.s,&readable);
+      timeval quarter_second{0,250000};
+      CHECK(::select(0,&readable,nullptr,nullptr,&quarter_second)==0);
+    }
+    holder.abort_request();
+    sync->closed.set_value();
+    auto aborted=sync->aborted.get_future();
+    CHECK(aborted.wait_for(10s)==std::future_status::ready && aborted.get());
+    got+=queued.read();
+    if (sse) {
+      CHECK(got.find("HTTP/1.1",1)==got.npos);
+      CHECK(got.find("\"finish_reason\":\"stop\"")!=got.npos && got.ends_with("data: [DONE]\n\n"));
+    } else {
+      CHECK(got.find(": queued")==got.npos);
+      CHECK(json_body(got).get("choices")->as_array().at(0).get("message")->get_str("content")=="ok");
+    }
   });
   if (failed) std::printf("Loopback: %d passed, %d failed\n",passed,failed);
   CHECK(!failed);

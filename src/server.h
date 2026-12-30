@@ -112,6 +112,8 @@ struct ServerCallbacks {
   std::string default_reasoning_effort = kDefaultReasoningEffort;
   // Optional readiness notification, including the port selected for a port-0 bind.
   std::function<void(int)> on_listen;
+  // A streaming request that waits for the engine gets an SSE comment at this interval.
+  int queue_keepalive_ms = 5000;
 };
 
 struct ChatStream {

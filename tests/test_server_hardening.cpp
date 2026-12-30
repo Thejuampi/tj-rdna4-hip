@@ -125,13 +125,16 @@ void test_server_hardening(const rdna4::Tokenizer& tok) {
   cb.models.push_back(info);
   cb.active_model=[]{return "local";};
   std::mutex inference;
+  std::atomic<int> model_entries = 0; // The real with_model may switch models on entry.
   cb.with_model=[&](std::string_view,const auto& use,std::string&){
+    ++model_entries;
     std::lock_guard lock(inference);
     use(model);
     return true;
   };
   std::promise<int> ready;
   cb.on_listen=[&](int port){ ready.set_value(port); };
+  cb.queue_keepalive_ms=50;
   HttpServer server(std::move(cb));
   std::string error;
   std::jthread worker([&] {
@@ -242,6 +245,121 @@ void test_server_hardening(const rdna4::Tokenizer& tok) {
     auto aborted=sync->aborted.get_future();
     CHECK(aborted.wait_for(10s)==std::future_status::ready && aborted.get());
     CHECK(json_body(request(framed(body))).get("choices")->as_array().at(0).get_str("finish_reason")=="stop");
+  });
+  // Queue cases. A second request waits while the scripted model is held.
+  auto hold=[&](Client& holder) {
+    auto sync=std::make_shared<Cancellation>();
+    sync->prefill=false;
+    model.next=sync;
+    holder.write(framed(stream_body));
+    CHECK(sync->entered.get_future().wait_for(10s)==std::future_status::ready);
+    return sync;
+  };
+  auto release=[&](Client& holder, Cancellation& sync) {
+    holder.abort_request();
+    sync.closed.set_value();
+    auto aborted=sync.aborted.get_future();
+    CHECK(aborted.wait_for(10s)==std::future_status::ready && aborted.get());
+  };
+  // A queued stream announces itself. A queued non-streaming request cannot, so
+  // several keep-alive intervals without a byte on the wire stand in for it.
+  auto wait_queued=[&](Client& queued, bool sse) {
+    std::string got;
+    if (sse) {
+      char buf[4096];
+      while (got.find(": queued\n\n")==got.npos) {
+        int n=::recv(queued.s,buf,sizeof(buf),0);
+        CHECK(n>0);
+        got.append(buf,n);
+      }
+    } else {
+      fd_set readable{};
+      FD_SET(queued.s,&readable);
+      timeval quarter_second{0,250000};
+      CHECK(::select(0,&readable,nullptr,nullptr,&quarter_second)==0);
+    }
+    return got;
+  };
+  // A queued stream gets its headers and ": queued" comments, then exactly one
+  // normal reply. A queued non-streaming request stays silent until its JSON reply.
+  for (bool sse : {true,false}) test([&] {
+    Client holder(port);
+    auto sync=hold(holder);
+    Client queued(port);
+    queued.write(framed(sse ? stream_body : body));
+    auto got=wait_queued(queued,sse);
+    if (sse) {
+      CHECK(got.starts_with("HTTP/1.1 200 ") && got.find("text/event-stream")!=got.npos);
+      CHECK(got.find("data:")==got.npos);
+    }
+    release(holder,*sync);
+    got+=queued.read();
+    if (sse) {
+      CHECK(got.find("HTTP/1.1",1)==got.npos);
+      CHECK(got.find("\"finish_reason\":\"stop\"")!=got.npos && got.ends_with("data: [DONE]\n\n"));
+    } else {
+      CHECK(got.find(": queued")==got.npos);
+      CHECK(json_body(got).get("choices")->as_array().at(0).get("message")->get_str("content")=="ok");
+    }
+  });
+  // A client that leaves while queued never reaches with_model. The half-close
+  // keeps its socket writable, so only the disconnect check can notice it. The
+  // read returns once the server has dropped the request.
+  for (bool sse : {true,false}) test([&] {
+    Client holder(port);
+    auto sync=hold(holder);
+    Client queued(port);
+    queued.write(framed(sse ? stream_body : body));
+    auto got=wait_queued(queued,sse);
+    const int entries=model_entries;
+    CHECK(!::shutdown(queued.s,SD_SEND));
+    release(holder,*sync);
+    got+=queued.read();
+    CHECK(model_entries==entries);
+    CHECK(got.find("data:")==got.npos && got.find("\"choices\"")==got.npos);
+  });
+  // The slot is free as soon as generation ends. A client that is slow to take
+  // its final bytes does not hold up the next request.
+  for (bool sse : {true,false}) test([&] {
+    std::promise<void> reached, resume;
+    auto resumed=resume.get_future();
+    std::string wire;
+    bool held=false;
+    std::jthread slow([&] {
+      server.chat_completions(sse ? stream_body : body, [&](std::string_view bytes) {
+        if (!held && (!sse || bytes.find("[DONE]")!=bytes.npos)) {
+          held=true;
+          reached.set_value();
+          resumed.wait();
+        }
+        wire.append(bytes);
+        return true;
+      });
+    });
+    {
+      struct Resume { std::promise<void>& p; ~Resume(){ p.set_value(); } } unblock{resume};
+      CHECK(reached.get_future().wait_for(10s)==std::future_status::ready);
+      CHECK(json_body(request(framed(body))).get("choices")->as_array().at(0).get_str("finish_reason")=="stop");
+    }
+    slow.join();
+    if (sse) CHECK(wire.ends_with("data: [DONE]\n\n"));
+    else CHECK(json_body(wire).get("choices")->as_array().at(0).get("message")->get_str("content")=="ok");
+  });
+  // A request error found after the wait keeps its client error type, although
+  // a queued stream has to carry it in-band.
+  test([&] {
+    const auto bad=stream_body.substr(0,stream_body.size()-1)+R"(,"stop":5})";
+    const auto direct=request(framed(bad));
+    CHECK(direct.starts_with("HTTP/1.1 400 ") && direct.find("invalid_request_error")!=direct.npos);
+    Client holder(port);
+    auto sync=hold(holder);
+    Client queued(port);
+    queued.write(framed(bad));
+    auto got=wait_queued(queued,true);
+    release(holder,*sync);
+    got+=queued.read();
+    CHECK(got.find("HTTP/1.1",1)==got.npos && got.ends_with("data: [DONE]\n\n"));
+    CHECK(got.find("invalid_request_error")!=got.npos && got.find("server_error")==got.npos);
   });
   if (failed) std::printf("Loopback: %d passed, %d failed\n",passed,failed);
   CHECK(!failed);

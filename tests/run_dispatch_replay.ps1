@@ -22,7 +22,7 @@ function Invoke-DispatchReplay([string]$source, [string]$name, [string[]]$extra)
              '-D__HIP_PLATFORM_AMD__=1', '-I', $src, '-I', (Join-Path $Rocm 'include'))
   $inputs = @('gguf_reader.cpp','safetensors.cpp','weight_delta.cpp') | ForEach-Object { Join-Path $src $_ }
   if ($extra -notcontains '-DREPLAY_V090') {
-    $inputs += @('model_registry.cpp','sampler.cpp') | ForEach-Object { Join-Path $src $_ }
+    $inputs += @('model_registry.cpp','sampler.cpp','chat_template.cpp') | ForEach-Object { Join-Path $src $_ }
   }
   & $compiler @flags @extra (Join-Path $PSScriptRoot 'replay_dispatch.cpp') @inputs -o $exe
   if ($LASTEXITCODE) { throw "$name build failed" }

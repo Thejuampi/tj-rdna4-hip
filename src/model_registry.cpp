@@ -2,31 +2,134 @@
 #include "common.h"
 
 #include <algorithm>
+#include <charconv>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
 #include <unordered_set>
 #include <utility>
 
 namespace rdna4 {
 namespace {
 
+void check_keys(const json::Value& object, std::string_view section,
+                std::initializer_list<std::string_view> allowed) {
+  if (!object.is_object()) throw std::invalid_argument(std::string(section) + " must be an object");
+  for (const auto& [key, value] : object.as_object()) {
+    if (key.find('\0') != std::string::npos) {
+      throw std::invalid_argument(std::string(section) + " key contains a NUL character");
+    }
+    if (std::find(allowed.begin(), allowed.end(), key) == allowed.end()) {
+      throw std::invalid_argument("unknown " + std::string(section) + " field '" + key + "'");
+    }
+  }
+}
+
 std::string string_field(const json::Value& object, const char* name) {
   const auto* value = object.get(name);
   if (!value) return {};
   if (!value->is_string()) throw std::invalid_argument(std::string(name) + " must be a string");
+  if (value->as_string().find('\0') != std::string::npos) {
+    throw std::invalid_argument(std::string(name) + " contains a NUL character");
+  }
   return value->as_string();
 }
 
-int integer_field(const json::Value& object, const char* name, int fallback) {
+std::filesystem::path resolve_path(const std::filesystem::path& directory, const std::string& raw) {
+  if (raw.empty()) return {};
+  return directory / std::u8string(raw.begin(), raw.end());
+}
+
+int integer_field(const json::Value& object, const char* name, int fallback,
+                  int min = 0, int max = std::numeric_limits<int>::max()) {
   const auto* value = object.get(name);
   if (!value) return fallback;
-  if (!value->is_int() || value->as_int() < 0 || value->as_int() > std::numeric_limits<int>::max()) {
-    throw std::invalid_argument(std::string(name) + " must be a non-negative integer in range");
+  if (!value->is_int() || value->as_int() < min || value->as_int() > max) {
+    throw std::invalid_argument(std::string(name) + " must be an integer in [" +
+                                std::to_string(min) + ", " + std::to_string(max) + "]");
   }
   return static_cast<int>(value->as_int());
+}
+
+template<typename T>
+T cli_number(std::string_view flag, std::string_view text) {
+  T value{};
+  const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
+  if (ec != std::errc{} || end != text.data() + text.size()) {
+    throw std::invalid_argument(std::string(flag) + " requires a valid " +
+                                (std::is_integral_v<T> ? "integer" : "number"));
+  }
+  return value;
+}
+
+// The JSON parser has already validated UTF-8. Check Unicode whitespace and
+// control characters independently of the process locale.
+bool host_has_space_or_control(std::string_view host) {
+  while (!host.empty()) {
+    const auto lead = static_cast<unsigned char>(host.front());
+    host.remove_prefix(1);
+    if (lead <= ' ' || lead == 0x7f) return true;
+    if (lead < 0xc0) continue;
+    uint32_t cp = lead & (lead < 0xe0 ? 0x1f : lead < 0xf0 ? 0x0f : 0x07);
+    while (!host.empty() && (host.front() & 0xc0) == 0x80) {
+      cp = (cp << 6) | (host.front() & 0x3f);
+      host.remove_prefix(1);
+    }
+    if ((cp >= 0x80 && cp <= 0xa0) || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200a) ||
+        cp == 0x2028 || cp == 0x2029 || cp == 0x202f || cp == 0x205f || cp == 0x3000) return true;
+  }
+  return false;
+}
+
+void validate_host(std::string_view host, const std::string& label) {
+  if (host.empty() || host_has_space_or_control(host)) {
+    throw std::invalid_argument(label + " must be non-empty and contain no whitespace or control characters");
+  }
+}
+
+void validate_effort(std::string_view effort, const std::string& label) {
+  if (!valid_default_effort(effort)) {
+    throw std::invalid_argument(label + " must be low, medium, high or xhigh");
+  }
+}
+
+bool spec_mode(std::string_view mode, const std::string& label) {
+  if (mode != "wmma" && mode != "off") throw std::invalid_argument(label + " must be wmma or off");
+  return mode == "wmma";
+}
+
+// Keep validation in the HTTP sampler, but give startup errors a field and bounds.
+void validate_sample_field(const std::string& key, const json::Value& value, const std::string& label) {
+  try {
+    SamplerParams::from_json(json::Value::object({{key, value}}));
+  } catch (const std::invalid_argument&) {
+    const char* rule = "a finite number";
+    if (key == "temperature") rule = "a number in [0, 10]";
+    else if (key == "top_p") rule = "a number in (0, 1]";
+    else if (key == "min_p") rule = "a number in [0, 1]";
+    else if (key == "top_k" || key == "seed") rule = "a non-negative integer";
+    else if (key == "repetition_penalty") rule = "a positive finite number";
+    throw std::invalid_argument(label + " must be " + rule);
+  }
+}
+
+SamplerParams read_sampler(const json::Value& fields, SamplerParams defaults, bool strict) {
+  integer_field(fields, "top_k", defaults.top_k);
+  if (strict) {
+    for (const auto& [key, value] : fields.as_object()) {
+      if (key == "reasoning_effort" || key == "spec_sample") continue;
+      if (!value.is_number()) throw std::invalid_argument(key + " must be a number");
+    }
+  }
+  try {
+    return SamplerParams::from_json(fields, defaults);
+  } catch (const std::invalid_argument&) {
+    for (const auto& [key, value] : fields.as_object()) validate_sample_field(key, value, key);
+    throw;
+  }
 }
 
 bool bool_field(const json::Value& object, const char* name, bool fallback) {
@@ -47,7 +150,7 @@ ProjectorConfig read_projector(const json::Value& obj, const std::filesystem::pa
   if (raw.find('\0') != std::string::npos) {
     throw std::invalid_argument("projector.path contains a NUL character");
   }
-  const auto resolved = (directory / std::u8string(raw.begin(), raw.end())).u8string();
+  const auto resolved = resolve_path(directory, raw).u8string();
   p.path.assign(resolved.begin(), resolved.end());
 
   const auto device = obj.get_str("device");
@@ -116,13 +219,7 @@ ModelEntryConfig read_model(const json::Value& model, const std::filesystem::pat
 
   auto read_path = [&](const char* name, const std::string& fallback = {}) {
     if (!model.contains(name)) return fallback;
-    auto value = string_field(model, name);
-    if (value.empty()) return value;
-    if (value.find('\0') != std::string::npos) {
-      throw std::invalid_argument(std::string(name) + " contains a NUL character");
-    }
-    auto path = std::filesystem::path(std::u8string(value.begin(), value.end()));
-    return (directory / path).string();
+    return resolve_path(directory, string_field(model, name)).string();
   };
 
   ModelEntryConfig entry = defaults;
@@ -143,11 +240,10 @@ ModelEntryConfig read_model(const json::Value& model, const std::filesystem::pat
   }
   if (const auto* sampling = model.get("sampling_defaults")) {
     if (!sampling->is_object()) throw std::invalid_argument("sampling_defaults must be an object");
-    integer_field(*sampling, "top_k", defaults.sampling_defaults.top_k);
     try {
-      entry.sampling_defaults = SamplerParams::from_json(*sampling, defaults.sampling_defaults);
-    } catch (const std::invalid_argument&) {
-      throw std::invalid_argument("invalid sampling_defaults");
+      entry.sampling_defaults = read_sampler(*sampling, defaults.sampling_defaults, false);
+    } catch (const std::invalid_argument& e) {
+      throw std::invalid_argument(std::string("sampling_defaults.") + e.what());
     }
   }
   return entry;
@@ -189,23 +285,117 @@ const ModelEntryConfig* ModelRegistryConfig::find(std::string_view id) const {
   return entry == models_.end() ? nullptr : &*entry;
 }
 
-ModelRegistryConfig load_models_config(const std::string& path, const ModelEntryConfig& defaults) {
-  std::ifstream file(path, std::ios::binary);
-  if (!file) throw std::runtime_error("cannot open models config '" + path + "'");
+bool AppCliOverrides::parse_option(std::string_view flag, const std::function<std::string_view()>& next) {
+  if (flag == "--host") {
+    host = next();
+    validate_host(*host, "--host");
+  } else if (flag == "--port") {
+    port = cli_number<int>(flag, next());
+    if (*port < 1 || *port > 65535) throw std::invalid_argument("--port must be in [1, 65535]");
+  } else if (flag == "--lazy-load") {
+    lazy_load = true;
+  } else if (flag == "--kv-cache-dir") {
+    kv_cache_dir = next();
+  } else if (flag == "--kv-cache-mib" || flag == "--context-cache-mib") {
+    int mib = cli_number<int>(flag, next());
+    if (mib < 0) throw std::invalid_argument(std::string(flag) + " requires a non-negative integer");
+    (flag == "--kv-cache-mib" ? kv_cache_mib : context_cache_mib) = mib;
+  } else if (flag == "--default-reasoning-effort") {
+    reasoning_effort = next();
+    validate_effort(*reasoning_effort, "--default-reasoning-effort");
+  } else if (flag == "--spec-sample" || flag.starts_with("--spec-sample=")) {
+    spec_sample = spec_mode(flag == "--spec-sample" ? next() : flag.substr(flag.find('=') + 1),
+                            "--spec-sample");
+  } else {
+    const char* key;
+    if (flag == "--default-temp") key = "temperature";
+    else if (flag == "--default-top-p") key = "top_p";
+    else if (flag == "--default-min-p") key = "min_p";
+    else if (flag == "--default-top-k") key = "top_k";
+    else if (flag == "--default-rep-penalty") key = "repetition_penalty";
+    else return false;
+    json::Value value = flag == "--default-top-k" ? json::Value(cli_number<int>(flag, next()))
+                                                  : json::Value(cli_number<double>(flag, next()));
+    validate_sample_field(key, value, std::string(flag));
+    sampling.set(key, value);
+  }
+  return true;
+}
 
-  const std::string contents((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-  auto input = std::string_view(contents);
-  if (input.starts_with("\xEF\xBB\xBF")) input.remove_prefix(3);
-  const auto root = json::parse(input);
-  if (!root.is_object()) throw std::invalid_argument("models config must be an object");
+std::optional<std::filesystem::path> discover_models_config(const std::filesystem::path& exe_dir) {
+  auto path = exe_dir / "models.config.json";
+  std::error_code ec;
+  if (std::filesystem::is_regular_file(path, ec)) return path;
+  return std::nullopt;
+}
 
-  const auto* models = root.get("models");
+AppConfig resolve_app_config(ModelEntryConfig defaults, const AppCliOverrides& cli,
+                             const json::Value* root, const std::filesystem::path& directory) {
+  ServerConfig server;
+  KvCacheConfig cache;
+  SamplingConfig sampling;
+  sampling.defaults = defaults.sampling_defaults;
+  if (root) check_keys(*root, "models config", {"default_model", "models", "server", "kv_cache", "sampling"});
+
+  auto section = [&](const char* name, std::initializer_list<std::string_view> keys, auto read) {
+    const auto* obj = root ? root->get(name) : nullptr;
+    if (!obj) return;
+    check_keys(*obj, name, keys);
+    try {
+      read(*obj);
+    } catch (const std::invalid_argument& e) {
+      throw std::invalid_argument(std::string(name) + "." + e.what());
+    }
+  };
+  section("server", {"host", "port", "lazy_load"}, [&](const json::Value& obj) {
+    if (obj.contains("host")) {
+      server.host = string_field(obj, "host");
+      validate_host(server.host, "host");
+    }
+    server.port = integer_field(obj, "port", server.port, 1, 65535);
+    server.lazy_load = bool_field(obj, "lazy_load", server.lazy_load);
+  });
+  section("kv_cache", {"enabled", "directory", "max_mib", "context_cache_mib"}, [&](const json::Value& obj) {
+    const auto raw = string_field(obj, "directory");
+    if (bool_field(obj, "enabled", !raw.empty())) {
+      if (raw.empty()) throw std::invalid_argument("directory must be non-empty when kv_cache.enabled is true");
+      cache.directory = resolve_path(directory, raw);
+    }
+    cache.max_mib = integer_field(obj, "max_mib", cache.max_mib);
+    cache.context_cache_mib = integer_field(obj, "context_cache_mib", cache.context_cache_mib);
+  });
+  section("sampling", {"temperature", "top_p", "min_p", "top_k", "repetition_penalty",
+                       "frequency_penalty", "presence_penalty", "seed", "reasoning_effort", "spec_sample"},
+          [&](const json::Value& obj) {
+    if (obj.contains("reasoning_effort")) {
+      sampling.reasoning_effort = string_field(obj, "reasoning_effort");
+      validate_effort(sampling.reasoning_effort, "reasoning_effort");
+    }
+    if (obj.contains("spec_sample")) {
+      sampling.spec_sample = spec_mode(string_field(obj, "spec_sample"), "spec_sample");
+    }
+    sampling.defaults = read_sampler(obj, sampling.defaults, true);
+  });
+
+  // Validate JSON settings before applying overrides, even for shadowed fields.
+  if (cli.host) server.host = *cli.host;
+  if (cli.port) server.port = *cli.port;
+  if (cli.lazy_load) server.lazy_load = *cli.lazy_load;
+  if (cli.kv_cache_dir) cache.directory = *cli.kv_cache_dir;
+  if (cli.kv_cache_mib) cache.max_mib = *cli.kv_cache_mib;
+  if (cli.context_cache_mib) cache.context_cache_mib = *cli.context_cache_mib;
+  if (cli.reasoning_effort) sampling.reasoning_effort = *cli.reasoning_effort;
+  if (cli.spec_sample) sampling.spec_sample = *cli.spec_sample;
+  if (!cli.sampling.empty()) sampling.defaults = SamplerParams::from_json(cli.sampling, sampling.defaults);
+  defaults.sampling_defaults = sampling.defaults;
+  if (!root) return {server, cache, sampling, ModelRegistryConfig({defaults})};
+
+  const auto* models = root->get("models");
   if (!models || !models->is_array()) throw std::invalid_argument("models must be a non-empty array");
 
   std::optional<std::string> default_id;
-  if (root.contains("default_model")) default_id = string_field(root, "default_model");
+  if (root->contains("default_model")) default_id = string_field(*root, "default_model");
 
-  const auto directory = std::filesystem::absolute(path).parent_path();
   std::vector<ModelEntryConfig> entries;
   entries.reserve(models->as_array().size());
   for (const auto& model : models->as_array()) {
@@ -215,7 +405,33 @@ ModelRegistryConfig load_models_config(const std::string& path, const ModelEntry
       throw std::invalid_argument("models[" + std::to_string(entries.size()) + "]: " + e.what());
     }
   }
-  return ModelRegistryConfig(std::move(entries), std::move(default_id));
+  return {server, cache, sampling, ModelRegistryConfig(std::move(entries), std::move(default_id))};
+}
+
+AppConfig load_app_config(const std::filesystem::path& path, const ModelEntryConfig& defaults,
+                          const AppCliOverrides& cli) {
+  if (path.native().find(std::filesystem::path::value_type{}) != std::string::npos) {
+    throw std::invalid_argument("models config path contains a NUL character");
+  }
+  const auto utf8 = path.u8string();
+  const std::string label = "models config '" + std::string(utf8.begin(), utf8.end()) + "'";
+  std::ifstream file(path, std::ios::binary);
+  if (!file) throw std::runtime_error("cannot open " + label);
+  const std::string contents((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+  auto input = std::string_view(contents);
+  if (input.starts_with("\xEF\xBB\xBF")) input.remove_prefix(3);
+  json::Value root;
+  std::string error;
+  if (!json::try_parse(input, root, &error)) throw std::runtime_error(label + ": invalid JSON: " + error);
+  try {
+    return resolve_app_config(defaults, cli, &root, std::filesystem::absolute(path).parent_path());
+  } catch (const std::invalid_argument& e) {
+    throw std::invalid_argument(label + ": " + e.what());
+  }
+}
+
+ModelRegistryConfig load_models_config(const std::string& path, const ModelEntryConfig& defaults) {
+  return load_app_config(path, defaults).registry;
 }
 
 ModelManager::ModelManager(ModelRegistryConfig registry, Loader load)

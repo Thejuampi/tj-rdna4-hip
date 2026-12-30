@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <filesystem>
 #include <mutex>
 #include <optional>
 
@@ -52,6 +53,54 @@ private:
   std::vector<ModelEntryConfig> models_;
   size_t default_index_ = 0;
 };
+
+struct ServerConfig {
+  std::string host = "127.0.0.1";
+  int port = 8090;
+  bool lazy_load = false;
+};
+
+struct KvCacheConfig {
+  std::filesystem::path directory; // Empty when persistence is disabled.
+  int max_mib = 8192;
+  int context_cache_mib = 2304;
+};
+
+struct SamplingConfig {
+  SamplerParams defaults;
+  std::string reasoning_effort = kDefaultReasoningEffort;
+  bool spec_sample = true;
+};
+
+struct AppConfig {
+  ServerConfig server;
+  KvCacheConfig kv_cache;
+  SamplingConfig sampling;
+  ModelRegistryConfig registry;
+};
+
+struct AppCliOverrides {
+  std::optional<std::string> host;
+  std::optional<int> port;
+  std::optional<bool> lazy_load;
+  std::optional<std::string> kv_cache_dir;
+  std::optional<int> kv_cache_mib;
+  std::optional<int> context_cache_mib;
+  std::optional<std::string> reasoning_effort;
+  std::optional<bool> spec_sample;
+  // Only explicitly supplied --default-* fields, keyed like the HTTP sampler.
+  json::Value sampling = json::Value::object();
+
+  // Returns false without consuming a value for unrelated arguments.
+  bool parse_option(std::string_view flag, const std::function<std::string_view()>& next);
+};
+
+// With no JSON document, defaults describes the CLI's single model.
+AppConfig resolve_app_config(ModelEntryConfig defaults, const AppCliOverrides& cli,
+                             const json::Value* root = nullptr, const std::filesystem::path& directory = {});
+std::optional<std::filesystem::path> discover_models_config(const std::filesystem::path& exe_dir);
+AppConfig load_app_config(const std::filesystem::path& path, const ModelEntryConfig& defaults = {},
+                          const AppCliOverrides& cli = {});
 
 // Relative paths in the file are resolved from its directory.
 ModelRegistryConfig load_models_config(const std::string& path,

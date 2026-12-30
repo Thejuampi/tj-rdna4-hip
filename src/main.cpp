@@ -480,12 +480,26 @@ std::vector<rdna4::MultimodalImageInput> read_images(const std::vector<std::stri
   return images;
 }
 
+std::filesystem::path executable_directory(const char* argv0) {
+  std::wstring path(260, L'\0');
+  for (;;) {
+    const DWORD size = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+    if (!size) return std::filesystem::path(argv0).parent_path();
+    if (size < path.size()) {
+      path.resize(size);
+      return std::filesystem::path(path).parent_path();
+    }
+    path.resize(path.size() * 2);
+  }
+}
+
 struct CommandLine {
   rdna4::EngineConfig cfg;
   std::string ids_str;
   std::string prompt_str;
   std::string tokenizer_path;
-  std::optional<std::string> models_config_path;
+  std::optional<std::filesystem::path> models_config_path;
+  rdna4::AppCliOverrides overrides;
   std::optional<std::string> model_id;
   std::optional<rdna4::ProjectorConfig> projector;
   std::vector<std::string> image_paths;
@@ -497,12 +511,7 @@ struct CommandLine {
   bool profile_mode = false;
   bool verify_spec_exact = false;
   bool serve_mode = false;
-  bool lazy_load = false;
-  std::string serve_host = "127.0.0.1";
-  int serve_port = 8090;
-  rdna4::SamplerParams serve_defaults;
   rdna4::SamplerParams cli_sampler;
-  std::string default_reasoning_effort = rdna4::kDefaultReasoningEffort;
   int bench_pos = 0;
   bool quality_gate = false;
   bool gate_no_basic = false;
@@ -526,6 +535,7 @@ std::optional<int> CommandLine::parse(int argc, char** argv) {
       if (i + 1 >= argc) { std::fprintf(stderr, "Missing value for %s\n", a.c_str()); std::exit(1); }
       return argv[++i];
     };
+    if (overrides.parse_option(a, next)) continue;
     if (a == "--model-dir" || a == "--model") {
       cfg.model_dir = next();
       explicit_model_path = true;
@@ -569,14 +579,6 @@ std::optional<int> CommandLine::parse(int argc, char** argv) {
       }
     }
     else if (a == "--no-spec") cfg.use_spec = false;
-    else if (a.starts_with("--spec-sample=") || a == "--spec-sample") {
-      std::string_view mode = a == "--spec-sample" ? next() : a.c_str() + sizeof("--spec-sample=") - 1;
-      if (mode != "wmma" && mode != "off") {
-        std::fprintf(stderr, "--spec-sample must be wmma or off\n");
-        return 1;
-      }
-      cfg.spec_sample = mode == "wmma";
-    }
     else if (a == "--temperature" || a == "--top-k" || a == "--top-p" || a == "--min-p" ||
              a == "--seed" || a == "--repetition-penalty" || a == "--frequency-penalty" ||
              a == "--presence-penalty") {
@@ -598,18 +600,6 @@ std::optional<int> CommandLine::parse(int argc, char** argv) {
     }
     else if (a == "--max-ctx") cfg.max_ctx = std::atoi(next());
     else if (a == "--init-kv") cfg.initial_kv_tokens = std::atoi(next());
-    else if (a == "--kv-cache-dir") cfg.kv_cache_dir = next();
-    else if (a == "--context-cache-mib" || a == "--kv-cache-mib") {
-      std::string_view value = next();
-      int mib = 0;
-      auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), mib);
-      if (ec != std::errc{} || end != value.data() + value.size() || mib < 0) {
-        std::fprintf(stderr, "%s requires a nonnegative integer\n", a.c_str());
-        return 1;
-      }
-      if (a == "--kv-cache-mib") cfg.kv_cache_mib = mib;
-      else cfg.context_cache_mib = mib;
-    }
     else if (a == "--fp32-scales") cfg.fp32_q4_scales = true;
     else if (a == "--no-graphs") cfg.use_graphs = false;
     else if (a == "--ids") ids_str = next();
@@ -626,27 +616,14 @@ std::optional<int> CommandLine::parse(int argc, char** argv) {
     else if (a == "--no-basic") gate_no_basic = true;
     else if (a == "--no-tools") gate_no_tools = true;
     else if (a == "--serve") serve_mode = true;
-    else if (a == "--lazy-load") lazy_load = true;
-    else if (a == "--host") serve_host = next();
-    else if (a == "--port") serve_port = std::atoi(next());
-    else if (a == "--default-reasoning-effort") {
-      default_reasoning_effort = next();
-      if (!rdna4::valid_default_effort(default_reasoning_effort)) {
-        std::fprintf(stderr, "--default-reasoning-effort must be low, medium, high or xhigh\n");
-        return 1;
-      }
-    }
-    else if (a == "--default-temp") serve_defaults.temp = std::atof(next());
-    else if (a == "--default-top-p") serve_defaults.top_p = std::atof(next());
-    else if (a == "--default-min-p") serve_defaults.min_p = std::atof(next());
-    else if (a == "--default-top-k") serve_defaults.top_k = std::atoi(next());
-    else if (a == "--default-rep-penalty") serve_defaults.penalty = std::atof(next());
     else if (a == "--help" || a == "-h") {
       std::printf("tj-rdna4-hip: native C++20 + HIP/gfx1201 inference server\n"
                   "Options:\n"
                   "  --model PATH          (also --model-dir, default %s)\n"
                   "  --model-id NAME       (exact single-model ID, defaults to model path stem)\n"
-                  "  --models-config PATH  (JSON registry with per-model overrides)\n"
+                  "  --models-config PATH  (JSON models, server, kv_cache and sampling defaults)\n"
+                  "    Otherwise loads models.config.json beside the executable unless a single\n"
+                  "    model, model ID or projector is specified. Explicit flags override JSON.\n"
                   "  --mmproj PATH         (single-model image projector)\n"
                   "  --mmproj-device cpu|gpu (required with --mmproj)\n"
                   "  --mmproj-threads N    (projector threads, default 4)\n"
@@ -654,6 +631,10 @@ std::optional<int> CommandLine::parse(int argc, char** argv) {
                   "  --image-max-tokens N  (maximum projected rows per image)\n"
                   "  --image PATH          (repeatable, images in order before --prompt TEXT)\n"
                   "  --serve               (start OpenAI-compatible HTTP server)\n"
+                  "  --host HOST --port N  (default 127.0.0.1, port 8090, range 1-65535)\n"
+                  "  HTTP defaults: --default-temp T --default-top-p P --default-min-p P\n"
+                  "                 --default-top-k K --default-rep-penalty R\n"
+                  "    Per-model sampling_defaults and request fields take precedence.\n"
                   "  --default-reasoning-effort low|medium|high|xhigh (default high)\n"
                   "  --lazy-load           (with --serve, load on first request)\n"
                   "  --hsaco PATH          (default rdna4_kernels.hsaco next to exe)\n"
@@ -661,7 +642,7 @@ std::optional<int> CommandLine::parse(int argc, char** argv) {
                   "  --max-ctx N           (default %d)\n"
                   "  --init-kv N           (default 16384)\n"
                   "  --context-cache-mib N (inactive chat cache in host RAM, default 2304, 0 disables)\n"
-                  "  --kv-cache-dir PATH   (persistent GGUF text prefixes, disabled by default)\n"
+                  "  --kv-cache-dir PATH   (persistent GGUF text prefixes, \"\" disables)\n"
                   "  --kv-cache-mib N      (shared disk budget, default 8192, 0 disables)\n"
                   "  --fp32-scales         (store ternary/q4 scales in FP32 instead of FP16)\n"
                   "  --ids id0,id1,...     (token IDs for forward/generate)\n"
@@ -704,6 +685,13 @@ std::optional<int> CommandLine::parse(int argc, char** argv) {
     std::fprintf(stderr, "--image requires --prompt TEXT\n");
     return 1;
   }
+  if (!models_config_path && !explicit_model_path && !model_id && !projector) {
+    models_config_path = rdna4::discover_models_config(executable_directory(argv[0]));
+    if (models_config_path) {
+      const auto path = models_config_path->u8string();
+      std::fprintf(stderr, "[CONFIG] auto-discovered %s\n", std::string(path.begin(), path.end()).c_str());
+    }
+  }
   return std::nullopt;
 }
 
@@ -713,6 +701,25 @@ int CommandLine::run() {
   const bool has_diagnostics = quality_gate || !prompt_str.empty() || !ids_str.empty() ||
                                profile_mode || bench_draft_mode || verify_spec_exact;
   int rc = 0;
+  rdna4::ModelEntryConfig defaults;
+  defaults.tokenizer_path = std::move(tokenizer_path);
+  defaults.draft_path = cfg.draft_path;
+  defaults.weight_delta_path = cfg.weight_delta_path;
+  defaults.context_length = cfg.max_ctx;
+  defaults.use_spec = cfg.use_spec;
+  defaults.use_graphs = cfg.use_graphs;
+  defaults.projector = projector;
+  if (!models_config_path) {
+    defaults.id = model_id ? *model_id : model_path_stem(cfg.model_dir);
+    defaults.model_path = cfg.model_dir;
+  }
+  auto app = models_config_path ? rdna4::load_app_config(*models_config_path, defaults, overrides)
+                                : rdna4::resolve_app_config(defaults, overrides);
+  cfg.kv_cache_dir = app.kv_cache.directory.string();
+  cfg.kv_cache_mib = app.kv_cache.max_mib;
+  cfg.context_cache_mib = app.kv_cache.context_cache_mib;
+  cfg.spec_sample = app.sampling.spec_sample;
+  const auto& default_reasoning_effort = app.sampling.reasoning_effort;
 
   auto run_diagnostics = [&](EngineSession& session) {
     auto& eng = session.engine;
@@ -904,67 +911,47 @@ int CommandLine::run() {
                 pos, pre_ms, 256000.0 / pre_ms, ver_ms, dec_ms, 1000.0 / dec_ms);
   };
 
-  try {
-    rdna4::ModelEntryConfig defaults;
-    defaults.tokenizer_path = std::move(tokenizer_path);
-    defaults.draft_path = cfg.draft_path;
-    defaults.weight_delta_path = cfg.weight_delta_path;
-    defaults.context_length = cfg.max_ctx;
-    defaults.use_spec = cfg.use_spec;
-    defaults.use_graphs = cfg.use_graphs;
-    defaults.sampling_defaults = serve_defaults;
-    defaults.projector = projector;
+  auto& registry = app.registry;
+  if (!image_paths.empty()) images = read_images(image_paths, registry.default_model());
+  rdna4::ModelManager manager(std::move(registry), [&](const rdna4::ModelEntryConfig& model,
+                                                      std::string& error) -> std::unique_ptr<rdna4::ModelSession> {
+    auto session = std::make_unique<EngineSession>();
+    if (!session->init(cfg, model, need_tokenizer, error)) return nullptr;
+    return session;
+  });
 
-    auto registry = [&] {
-      if (models_config_path) return rdna4::load_models_config(*models_config_path, defaults);
-      defaults.id = model_id ? *model_id : model_path_stem(cfg.model_dir);
-      defaults.model_path = cfg.model_dir;
-      return rdna4::ModelRegistryConfig({defaults});
-    }();
-    if (!image_paths.empty()) images = read_images(image_paths, registry.default_model());
-    rdna4::ModelManager manager(std::move(registry), [&](const rdna4::ModelEntryConfig& model,
-                                                        std::string& error) -> std::unique_ptr<rdna4::ModelSession> {
-      auto session = std::make_unique<EngineSession>();
-      if (!session->init(cfg, model, need_tokenizer, error)) return nullptr;
-      return session;
-    });
-
-    std::string err;
-    auto with_default = [&](const auto& action) {
-      return manager.with_model(manager.default_model_id(), [&](rdna4::ModelSession& session) {
-        action(static_cast<EngineSession&>(session));
-      }, err);
-    };
-    if (!serve_mode || has_diagnostics) {
-      if (!with_default(run_diagnostics)) {
-        std::fprintf(stderr, "%s\n", err.c_str());
-        return 1;
-      }
-    } else if (!lazy_load && !manager.preload(err)) {
+  std::string err;
+  auto with_default = [&](const auto& action) {
+    return manager.with_model(manager.default_model_id(), [&](rdna4::ModelSession& session) {
+      action(static_cast<EngineSession&>(session));
+    }, err);
+  };
+  if (!serve_mode || has_diagnostics) {
+    if (!with_default(run_diagnostics)) {
       std::fprintf(stderr, "%s\n", err.c_str());
       return 1;
     }
+  } else if (!app.server.lazy_load && !manager.preload(err)) {
+    std::fprintf(stderr, "%s\n", err.c_str());
+    return 1;
+  }
 
-    if (serve_mode) {
-      auto callbacks = manager.server_callbacks();
-      callbacks.default_reasoning_effort = default_reasoning_effort;
-      std::printf("[SERVE] listening on http://%s:%d (models=%zu, default=%s)\n",
-                  serve_host.c_str(), serve_port, callbacks.models.size(), manager.default_model_id().c_str());
-      std::fflush(stdout);
-      rdna4::HttpServer server(std::move(callbacks));
-      ConsoleStop console_stop(server, !cfg.kv_cache_dir.empty() && cfg.kv_cache_mib > 0);
-      if (!server.serve(serve_host, serve_port, &err)) {
-        std::fprintf(stderr, "Server error: %s\n", err.c_str());
-        rc = 1;
-      }
+  if (serve_mode) {
+    auto callbacks = manager.server_callbacks();
+    callbacks.default_reasoning_effort = default_reasoning_effort;
+    std::printf("[SERVE] listening on http://%s:%d (models=%zu, default=%s)\n",
+                app.server.host.c_str(), app.server.port, callbacks.models.size(), manager.default_model_id().c_str());
+    std::fflush(stdout);
+    rdna4::HttpServer server(std::move(callbacks));
+    ConsoleStop console_stop(server, !cfg.kv_cache_dir.empty() && cfg.kv_cache_mib > 0);
+    if (!server.serve(app.server.host, app.server.port, &err)) {
+      std::fprintf(stderr, "Server error: %s\n", err.c_str());
+      rc = 1;
     }
+  }
 
-    if (bench_mode && !with_default(run_benchmark)) {
-      std::fprintf(stderr, "%s\n", err.c_str());
-      return 1;
-    }
-  } catch (const std::exception& e) {
-    std::fprintf(stderr, "%s\n", e.what());
+  if (bench_mode && !with_default(run_benchmark)) {
+    std::fprintf(stderr, "%s\n", err.c_str());
     return 1;
   }
   return rc;
@@ -973,7 +960,12 @@ int CommandLine::run() {
 } // namespace
 
 int main(int argc, char** argv) {
-  CommandLine options;
-  if (auto result = options.parse(argc, argv)) return *result;
-  return options.run();
+  try {
+    CommandLine options;
+    if (auto result = options.parse(argc, argv)) return *result;
+    return options.run();
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "%s\n", e.what());
+    return 1;
+  }
 }

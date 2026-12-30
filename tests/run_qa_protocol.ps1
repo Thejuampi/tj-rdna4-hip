@@ -22,6 +22,15 @@ try {
   $null = New-Item -ItemType Directory -Force -Path $env:TEMP
   $flags = @('--target=x86_64-pc-windows-msvc', '-std=c++20', '-O2', '-Wall', '-Wextra', '-Werror',
              '-DNOMINMAX', '-DWIN32_LEAN_AND_MEAN', '-I', (Join-Path $root 'src'))
+  $configTest = Join-Path $build 'test_config.exe'
+  $configFiles = @('tests\test_config.cpp', 'src\model_registry.cpp', 'src\sampler.cpp',
+                   'src\chat_template.cpp') | ForEach-Object { Join-Path $root $_ }
+  # common.h supplies context limits. Only SDK headers are needed, no HIP library.
+  & $compiler @flags -D__HIP_PLATFORM_AMD__=1 -isystem (Join-Path $Rocm 'include') @configFiles -o $configTest
+  if ($LASTEXITCODE) { throw 'CPU config test build failed' }
+  & $configTest
+  if ($LASTEXITCODE) { throw 'CPU config tests failed' }
+
   & $compiler @flags @files -lws2_32 -o $exe
   if ($LASTEXITCODE) { throw 'CPU protocol test build failed' }
   & $exe $Tokenizer

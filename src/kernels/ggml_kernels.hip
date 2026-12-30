@@ -816,8 +816,9 @@ __device__ __forceinline__ auto iq_bd_r16(const uint16_t* sb_u16, int c) {
   else return rd_f16_r16(sb_u16, 0, c);
 }
 
-template <int QT>
-__device__ __forceinline__ float iq_scale_r16(float bd, uint32_t s) {
+template <int QT, bool ScaleLut = false>
+__device__ __forceinline__ float iq_scale_r16(float bd, uint32_t s, uint32_t = 0) {
+  static_assert(!ScaleLut);
   if constexpr (QT == 21) return bd * (float)(1 + 2 * s);
   if constexpr (QT == 18) return bd * (0.5f + (float)s) * 0.5f;
   return bd * (0.5f + (float)s) * 0.25f;
@@ -829,6 +830,17 @@ struct IqHalfScale {
 
 template <int QT>
 inline constexpr _Float16 iq_scale_unit = QT == 21 ? 1.0f : QT == 18 ? 0.25f : 0.125f;
+
+template <int QT, bool ScaleLut>
+__device__ __forceinline__ uint32_t make_lane_scale_ab(int c) {
+  if constexpr (ScaleLut) {
+    // Both 16-lane rows hold the same scale entries, one packed pair per lane.
+    const _Float16 alpha = (_Float16)((2 * c + 1) * (float)iq_scale_unit<QT>);
+    const half2v ab = {alpha, (_Float16)(-1024.0f * alpha)};
+    return __builtin_bit_cast(uint32_t, ab);
+  }
+  return 0;
+}
 
 template <int QT, bool ScaleLut = false>
 __device__ __forceinline__ IqHalfScale iq_scale_r16(_Float16 bd, uint32_t s,
@@ -1186,11 +1198,13 @@ __device__ __forceinline__ void lane_ib_r16(const uint16_t* g, const LaneBlock& 
 // Lane-major readers here always consume the full superblock. Interleave
 // the two stripes so the FP32 dot and the WMMA chain visit u=0..15 in order.
 template <int QT, bool Packed = false, bool ScaleFirst = false, bool Gemv = false,
-          bool Table = false, bool PerLane = false, typename Fn>
+          bool Table = false, bool PerLane = false, bool ScaleLut = false, typename Fn>
 __device__ __forceinline__ void for_each_u_r16(const uint16_t* __restrict__ sb_u16,
                                                int u_begin, int u_end, int h, int c,
                                                const uint32_t* __restrict__ grid_lds,
-                                               Fn&& fn, bool valid = true, uint2 lane_masks = {}) {
+                                               Fn&& fn, bool valid = true, uint2 lane_masks = {},
+                                               uint32_t lane_scale_ab = 0) {
+  static_assert(!ScaleLut || (Packed && PerLane));
   if constexpr (lane_r16<QT>) {
     // The scheduler may overlap more independent loads in GEMV. Keep
     // the original order of all 16 fragments and their FP32 dot products.
@@ -1201,9 +1215,11 @@ __device__ __forceinline__ void for_each_u_r16(const uint16_t* __restrict__ sb_u
     LaneBlock odd  = load_lane_r16<QT, stream>(sb_u16, h, c, 1);
     #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      lane_ib_r16<QT, Packed, stream, PerLane>(sb_u16, even, j, 0, h, c, grid_lds, fn, valid, lane_masks);
+      lane_ib_r16<QT, Packed, stream, PerLane, ScaleLut>(
+          sb_u16, even, j, 0, h, c, grid_lds, fn, valid, lane_masks, lane_scale_ab);
       if constexpr (!Gemv && (Packed || !GemvGridLds<QT>::expand)) __builtin_amdgcn_sched_barrier(0);
-      lane_ib_r16<QT, Packed, stream, PerLane>(sb_u16, odd,  j, 1, h, c, grid_lds, fn, valid, lane_masks);
+      lane_ib_r16<QT, Packed, stream, PerLane, ScaleLut>(
+          sb_u16, odd, j, 1, h, c, grid_lds, fn, valid, lane_masks, lane_scale_ab);
       if (!wide || (j & 1)) __builtin_amdgcn_sched_barrier(0);
     }
   } else if constexpr (QT == 42 && Packed) {
@@ -1357,7 +1373,7 @@ __device__ __forceinline__ void for_each_u_r16(const uint16_t* __restrict__ sb_u
       uint16_t qw1 = rd_u16_r16<Gemv>(sb_u16, q2b + 2, c);
       uint32_t aux32 = (uint32_t)rd_u16_r16<Gemv>(sb_u16, q2b + 4, c) |
                        ((uint32_t)rd_u16_r16<Gemv>(sb_u16, q2b + 6, c) << 16);
-      auto d = iq_scale_r16<QT>(bd, aux32 >> 28);
+      auto d = iq_scale_r16<QT, ScaleLut>(bd, aux32 >> 28, lane_scale_ab);
       #pragma unroll
       for (int sub = 0; sub < 2; sub++) {
         int il = (sub << 1) | h;
@@ -1398,7 +1414,9 @@ __device__ __forceinline__ void for_each_u_r16(const uint16_t* __restrict__ sb_u
         uint64_t gval = gl[q2 & 511u];
         uint32_t g0 = (uint32_t)gval;
         uint32_t g1 = (uint32_t)(gval >> 32);
-        auto d = iq_scale_r16<QT>(bd, (scb >> (4 * sub)) & 0xFu);
+        uint32_t s = scb >> (4 * sub);
+        if constexpr (!ScaleLut) s &= 15u; // permlane reads only the low nibble
+        auto d = iq_scale_r16<QT, ScaleLut>(bd, s, lane_scale_ab);
         uint8_t signs = iq2xs_signs_alu(q2 >> 9);
         if constexpr (Packed && PerLane) {
           fn(ib * 2 + sub, mask_half8(valid, iq_half8_r16<true>(d, g0, g1, signs, lane_masks)));
@@ -1677,6 +1695,7 @@ __device__ __forceinline__ void ggml_gemm_v16_sk_impl(const _Float16* __restrict
                                                       int T, int rows, int K, int nsk) {
   __shared__ alignas(16) _Float16 Xsh[2][16 * 264];
   constexpr bool per_lane = Full && (QT == 16 || QT == 17 || QT == 18 || QT == 21 || QT == 22);
+  constexpr bool scale_lut = per_lane;
   __shared__ alignas(16) uint32_t grid_lds[IqGridLds<QT>::WORDS];
   constexpr int N16 = sb256_bytes<QT>() >> 1;
 
@@ -1689,6 +1708,7 @@ __device__ __forceinline__ void ggml_gemm_v16_sk_impl(const _Float16* __restrict
   int c = lane & 15;
   int h = lane >> 4;
   const uint2 lane_masks = per_lane ? nibble_mask(c) : uint2{};
+  const uint32_t lane_scale_ab = make_lane_scale_ab<QT, scale_lut>(c);
   int rb = blockIdx.x * 8 + warp;
   int row = rb * 16 + c;
   bool rowok = Full || row < rows;
@@ -1726,7 +1746,7 @@ __device__ __forceinline__ void ggml_gemm_v16_sk_impl(const _Float16* __restrict
     int buf = (sb - sb0) & 1;
     if (sb + 1 < sb1) load_x(sb + 1, buf ^ 1);
     const uint16_t* sb_u16 = wrb + (int64_t)sb * N16 * 16;
-    for_each_u_r16<QT, packed_wmma_r16<QT>, false, false, false, per_lane>(
+    for_each_u_r16<QT, packed_wmma_r16<QT>, false, false, false, per_lane, scale_lut>(
         sb_u16, 0, 16, h, c, grid_lds, [&](int u, auto wv) {
       half8 A = wmma_half8_r16(rowok, wv);
       half8 B = *(const half8*)&Xsh[buf][c * 264 + u * 16 + h * 8];
@@ -1742,7 +1762,7 @@ __device__ __forceinline__ void ggml_gemm_v16_sk_impl(const _Float16* __restrict
       } else if constexpr (per_lane && !lane_r16<QT>) {
         if (u & 1) __builtin_amdgcn_sched_barrier(0);
       }
-    }, rowok, lane_masks);
+    }, rowok, lane_masks, lane_scale_ab);
     if constexpr (!Full) __syncthreads();
   }
 
@@ -1842,12 +1862,14 @@ __device__ __forceinline__ void gemm_v16_ffn(const _Float16* __restrict__ xh,
   static_assert(H_DIM == nsb * 256 && rows % 128 == 0);
   constexpr int N16 = sb256_bytes<QT>() >> 1;
   constexpr bool per_lane = QT == 16 || QT == 17 || QT == 18 || QT == 21 || QT == 22;
+  constexpr bool scale_lut = per_lane;
   constexpr int words = IqGridLds<QT>::WORDS;
   __shared__ alignas(16) _Float16 Xsh[2][16 * 264];
   __shared__ alignas(16) uint32_t grid[QT == 23 ? 256 : words];
   int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   int c = lane & 15, h = lane >> 4;
   const uint2 lane_masks = per_lane ? nibble_mask(c) : uint2{};
+  const uint32_t lane_scale_ab = make_lane_scale_ab<QT, scale_lut>(c);
   if constexpr (QT == 23) {
     reinterpret_cast<v16::H2*>(grid)[tid] = v16::iq4_pair(tid, kvalues_iq4nl);
   } else if constexpr (words > 1) {
@@ -1870,7 +1892,7 @@ __device__ __forceinline__ void gemm_v16_ffn(const _Float16* __restrict__ xh,
       pre64_lds_barrier();
       int buf = sb & 1;
       if (sb + 1 < nsb) load_x(sb + 1, buf ^ 1);
-      for_each_u_r16<QT, packed_wmma_r16<QT>, false, false, QT == 23, per_lane>(
+      for_each_u_r16<QT, packed_wmma_r16<QT>, false, false, QT == 23, per_lane, scale_lut>(
           wrb + sb * N16 * 16, 0, 16, h, c, grid, [&](int u, auto wv) {
         half8 A = wmma_half8_r16(true, wv);
         half8 B = *(const half8*)&Xsh[buf][c * 264 + u * 16 + h * 8];
@@ -1880,7 +1902,7 @@ __device__ __forceinline__ void gemm_v16_ffn(const _Float16* __restrict__ xh,
         else if constexpr (lane_r16<QT>) {
           if (u & 1) asm volatile("" : "+v"(acc));
         }
-      }, true, lane_masks);
+      }, true, lane_masks, lane_scale_ab);
     }
     return acc;
   };

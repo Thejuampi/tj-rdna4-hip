@@ -1134,9 +1134,10 @@ void HttpServer::Impl::handle_chat_completions(std::string_view body, const Http
       return;
     }
     // HTTP status is committed. Report an interrupted stream as an error
-    // instead of a successful but empty final answer.
+    // instead of a successful but empty final answer. A stream that was opened
+    // while queued can still fail on the request itself, so keep that type.
     const auto error = json::Value::object({{"error", json::Value::object({
-        {"type", "server_error"}, {"message", message}})}});
+        {"type", code < 500 ? "invalid_request_error" : "server_error"}, {"message", message}})}});
     client("data: " + json::dumps_compact(error) + "\n\n");
     send_sse_done(client);
   };
@@ -1196,27 +1197,37 @@ void HttpServer::Impl::handle_chat_completions(std::string_view body, const Http
     }
     struct GateGuard {
       Impl* self;
-      ~GateGuard() {
+      void release() {
+        if (!self) return;
         {
           std::lock_guard<std::mutex> lk(self->gate_mu);
           self->gate_busy = false;
         }
         self->gate_cv.notify_one();
+        self = nullptr;
       }
+      ~GateGuard() { release(); }
     } gate_guard{this};
     if (g_queue_wait_ms > 1000.0) {
       std::printf("[QUEUE] waited %.0f ms for the engine\n", g_queue_wait_ms);
       std::fflush(stdout);
     }
+    // The client may have left while it waited. Drop the request here, before
+    // with_model switches models for it.
+    if (events.disconnected && events.disconnected()) return;
 
     std::string error;
     ChatResult result;
-    if (!cb.with_model(model->id, [&](ModelSession& session) {
+    const bool ran = cb.with_model(model->id, [&](ModelSession& session) {
           if (events.disconnected && events.disconnected()) return;
           EncodedPrompt prompt;
           if (!prepare_prompt(client, session, *model, req, images, request_tools(req) != nullptr, prompt)) return;
           result = generate_chat(session, std::move(prompt), req, model->context_length, limit, sampler, events);
-        }, error)) {
+        }, error);
+    // Generation is over. Free the slot before the final writes, so a slow
+    // client cannot hold up the queue.
+    gate_guard.release();
+    if (!ran) {
       fail(500, error.c_str());
       return;
     }

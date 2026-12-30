@@ -506,11 +506,11 @@ void registry_replay(const GgufFile& model, const char* base, const std::filesys
     std::printf("PASS %s eager/captured decode1 %d/%d, verify16 %d/%d, prefill256 %d/%d (without/with taps)\n",
                 label, dec, dec+4, ver, ver+5, pre, pre+5);
   };
-  graphs("Base", 631, 685, 587, false);
+  graphs("Base", 631, 633, 587, false);
   e.delta_ = std::make_unique<Engine::DeviceDelta>();
   e.delta_->slots = v1.slots;
   e.delta_->data = v1.payload.data();
-  graphs("v1", 699, 753, 621, false);
+  graphs("v1", 699, 701, 621, false);
   auto load = [&](const ModelEntryConfig& entry) {
     e.delta_.reset();
     e.fn_cache_.clear();
@@ -521,7 +521,7 @@ void registry_replay(const GgufFile& model, const char* base, const std::filesys
   };
   load(*ffn146);
   CHECK(!e.delta_->residual);
-  graphs("ffn146", 699, 753, 621, false);
+  graphs("ffn146", 699, 701, 621, false);
   load(*thinkingless);
   CHECK(e.delta_->residual && uploaded.size() == 11 * (48 + 2 * (Q_DIM + H)));
   int active = 0;
@@ -536,7 +536,7 @@ void registry_replay(const GgufFile& model, const char* base, const std::filesys
     ++active;
   }
   CHECK(active == 11);
-  graphs("Thinkingless", 652, 706, 599, true);
+  graphs("Thinkingless", 652, 654, 599, true);
   for (int t = 1; t < 256; ++t) {
     trace.clear();
     e.run_forward_body(t, false);
@@ -675,8 +675,14 @@ void teacher(Engine& e, WeightDeltaFile& patch) {
   CHECK(run(16, false) == 736);
 #else
   auto check_verify = [&] {
-    CHECK(count("ggml_gemm_v16_full_IQ3_XXS") == 61 && count("ggml_gemm_v16_full_IQ3_S") == 65);
-    CHECK(count("ggml_gemm_v16_full_IQ2_S") == 48 && count("ggml_gemm_v16_full_IQ4_XS") == 9);
+    auto count_v16 = [&](const char* suf) {
+      return count(std::string("ggml_gemm_v16_full_") + suf) +
+             count(std::string("ver16_ffn_gate_") + suf) +
+             count(std::string("ver16_ffn_up_") + suf);
+    };
+    CHECK(count_v16("IQ3_XXS") == 61 && count_v16("IQ3_S") == 65);
+    CHECK(count_v16("IQ2_S") == 48 && count_v16("IQ4_XS") == 9);
+    CHECK(count("ver16_ffn_gate_") == LAYERS && count("ver16_ffn_up_") == LAYERS);
     CHECK(count("ggml_gemm_v16_sk_") == 0 && count("ggml_gemm_v16_full_Q8_0") == 0);
     CHECK(count("ver16_kv_q8_0") == LAYERS && count("ver16_qk_write") == LAYERS);
     CHECK(count("lc_attn_ver16_q8") == FULL_LAYERS && count("lc_attn_ver16_slide") == SLIDE_LAYERS);
@@ -687,7 +693,7 @@ void teacher(Engine& e, WeightDeltaFile& patch) {
     CHECK(last.name == "raw_pick_final" && last.grid == 1 && last.gy == 16 && last.block == 256);
   };
   const int base = run(16, false);
-  CHECK(base == 736 - LAYERS + 1);
+  CHECK(base == 736 - 2 * LAYERS + 1);
   check_verify();
   const int base_taps = run(16, true);
   CHECK(base_taps == base + 5);
@@ -713,10 +719,10 @@ void teacher(Engine& e, WeightDeltaFile& patch) {
   check_slots(e, 16);
   CHECK(count("ver16_qk_write") == 52 && count("ver16_merge_gate") == 52);
   CHECK(count("ver16_norm_split4") == 69 && count("ver16_norm_delta") == 34);
-  CHECK(count("weight_delta") == 34 && count("ggml_sum_silu_f16") == 52);
+  CHECK(count("weight_delta") == 34 && count("ggml_sum_silu_f16") == 0);
   CHECK(count("sum_partials") == 35 && count("f32_to_f16_plain") == 2);
   // Separate the historical grouped comparison from actual dispatch totals.
-  // Per layer: 4 separate QKVG sums -> 1, two FFN sums + SiLU -> 1.
+  // Per layer: 4 separate QKVG sums -> 1, two FFN sums + SiLU -> local FFN gate/up.
   // The ungrouped path also uses the new two-pass head. Remove its extra
   // pick launch when reconstructing the original W1-A comparison.
   int grouped = old - 1 - 5*LAYERS - count("weight_delta");
@@ -724,9 +730,9 @@ void teacher(Engine& e, WeightDeltaFile& patch) {
                   3*count("ver16_norm_split4");
   int w1 = consumers - 2*34 + 34;
   CHECK(grouped == 1154 && consumers == 843 && w1 == 809);
-  CHECK(verify == w1 - LAYERS + 1 && verify == 758);
+  CHECK(verify == w1 - 2*LAYERS + 1 && verify == 706);
   const int patched = run(16, false);
-  CHECK(patched == 753);
+  CHECK(patched == 701);
   check_verify();
   check_slots(e, 16);
   std::printf("v1 verify16 without/with taps: %d/%d (W1-A %d minus 52 K/V launches plus 1 pick)\n",
@@ -804,10 +810,10 @@ void drafter(Engine& e) {
   CHECK(count("draft_gemm_v16_q4_k") == 35);
   CHECK(trace.size() == 129 && count("sum_partials") == 15);
 #else
-  CHECK(trace.size() == 89 && count("sum_partials") == 0);
+  CHECK(trace.size() == 84 && count("sum_partials") == 0);
   CHECK(count("draft_gemm_v16_q4_k") == 0 && count("draft_qkv16") == 5 && count("draft_qkv_finish") == 5);
   CHECK(count("draft_gate_up16") == 5 && count("draft_out16") == 10 && count("draft_att_half") == 5);
-  CHECK(count("ggml_sum_silu_f16") == 5 && count("draft_sum_conv_add") == 10);
+  CHECK(count("ggml_sum_silu_f16") == 0 && count("draft_sum_conv_add") == 10);
   auto check = [&](size_t i, const char* name, int x, int y, int z, int threads) {
     const auto& l = trace.at(i);
     CHECK(l.name == name && l.grid == x && l.gy == y && l.gz == z && l.block == threads);
@@ -826,16 +832,16 @@ void drafter(Engine& e) {
       CHECK(trace[i-1].buffer == d.d_part_);
       CHECK(trace[i-1].layout == (trace[i-2].name == "draft_att_half" ? 16 : 78));
     }
-    if (l.name == "ggml_sum_silu_f16") {
-      check(i-1, "draft_gate_up16", INTER/128, 1, 4, 256);
-      CHECK(trace[i-1].buffer == d.d_part_);
+    if (l.name == "draft_gate_up16") {
+      check(i, "draft_gate_up16", INTER/128, 1, 1, 256);
+      CHECK(l.buffer == d.d_half_ + 16 * H);
     }
   }
-  check(85, "draft_head_rms", 15, 1, 1, 256);
-  check(86, "draft_head_iq4_xs", 1579, 1, 1, 256);
-  check(87, "draft_pick_blocks", 198, 15, 1, 256);
-  check(88, "draft_pick_final", 15, 1, 1, 256);
-  CHECK(trace[86].buffer == logits.data() && trace[87].buffer == logits.data() && trace[88].buffer == parts.data());
+  check(80, "draft_head_rms", 15, 1, 1, 256);
+  check(81, "draft_head_iq4_xs", 1579, 1, 1, 256);
+  check(82, "draft_pick_blocks", 198, 15, 1, 256);
+  check(83, "draft_pick_final", 15, 1, 1, 256);
+  CHECK(trace[81].buffer == logits.data() && trace[82].buffer == logits.data() && trace[83].buffer == parts.data());
   auto saved = e.weights_.g_head.type;
   e.weights_.g_head.type = GGML_TYPE_Q4_K;
   trace.clear();

@@ -290,7 +290,7 @@ bool DFlashDraft::load(Engine& eng, const std::string& path, std::string* err) {
   if (!gguf) {
     d_dkraw_ = fb(maxt_, 1024); d_dknI_ = fb(maxt_, 1024); d_dvraw_ = fb(maxt_, 1024);
   }
-  // Gate and up coexist until SiLU. Encoder K/V use 26 splits at T<=16, else 4.
+  // Encoder K/V use 26 splits at T<=16, else 4.
   static_assert(4 * INTER >= 8 * H && 4 * INTER >= 26 * 1024);
   d_part_ = gguf ? fb(std::max(4 * 16 * INTER, 4 * maxt_ * 1024), 1) : fb(39 * 16, H);
   d_pos_ = static_cast<int*>(galloc(16, gpu_allocs_));
@@ -500,10 +500,10 @@ void DFlashDraft::run_propose_body(Engine& eng) {
       eng.launch_kernel("add_into", conv_grid, 1, 1, 256, aa);
     }
   };
-  auto output_parts = [&](const DraftLinear& proj) {
+  auto output_parts = [&](const DraftLinear& proj, _Float16* input) {
     unsigned nsb = proj.K / 256;
     auto* data = proj.data;
-    void* args[] = {&d_half_, &data, &d_part_, &nsb};
+    void* args[] = {&input, &data, &d_part_, &nsb};
     eng.launch_kernel("draft_out16", H / 128, 1, 8, 256, args);
   };
 
@@ -531,18 +531,19 @@ void DFlashDraft::run_propose_body(Engine& eng) {
     }
     void* aat[] = {&d_dq_, &kvK_[i], &kvV_[i], gguf ? (void*)&d_half_ : (void*)&d_da_, &d_pos_};
     eng.launch_kernel(gguf ? "draft_att_half" : "draft_att2", gguf ? 256 : 512, 1, 1, 256, aat);
-    if (gguf) output_parts(L.o);
+    if (gguf) output_parts(L.o, d_half_);
     else run_lin(eng, L.o, d_da_, d_dout_, 16);
     conv_out(L.attn_conv_base);
 
     conv_in(L.ffn_norm, L.ffn_conv_proj, L.ffn_conv_base);
     if (gguf) {
-      // Same two gate planes followed by two up planes as the teacher.
-      void* ag[] = {&d_half_, &L.gate.data, &L.up.data, &d_part_};
-      eng.launch_kernel("draft_gate_up16", INTER / 128, 1, 4, 256, ag);
-      void* asil[] = {&d_part_, &d_half_};
-      eng.launch_kernel("ggml_sum_silu_f16", n_act / 256, 1, 1, 256, asil);
-      output_parts(L.down);
+      // The encoder arena holds at least 16 rows of 5*H. Place the FFN
+      // activation after the 16*H input so the two ranges are disjoint.
+      static_assert(H + INTER <= 5*H);
+      auto* act = d_half_ + n_xh;
+      void* ag[] = {&d_half_, &L.gate.data, &L.up.data, &act};
+      eng.launch_kernel("draft_gate_up16", INTER / 128, 1, 1, 256, ag);
+      output_parts(L.down, act);
     } else {
       run_lin(eng, L.gate, d_du2_, d_dm1_, 16);
       run_lin(eng, L.up, d_du2_, d_dm2_, 16);

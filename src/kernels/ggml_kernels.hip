@@ -842,15 +842,18 @@ __device__ __forceinline__ uint2 nibble_mask(uint32_t n) {
   return {(bits << 15) & 0x80008000u, (bits << 13) & 0x80008000u};
 }
 
-template<int QT, bool Table>
+template<bool PerLane>
 __device__ __forceinline__ half8 iq_half8_r16(IqHalfScale d, uint32_t g0, uint32_t g1,
-                                              uint8_t signs, const uint32_t* grid) {
+                                              uint8_t signs, uint2 lane_masks) {
   uint32_t spread = signs | ((uint32_t)signs << 15);
   vu4 masks;
-  if constexpr (Table) {
-    const auto* lut = reinterpret_cast<const uint2*>(grid + IqGridLds<QT>::WORDS);
-    uint2 lo = lut[signs & 15u], hi = lut[signs >> 4];
-    masks = {lo.x, lo.y, hi.x, hi.y};
+  if constexpr (PerLane) {
+    // Gather before masking row tails. SRC1[3:0] selects within each 16-lane row.
+    auto gather = [](uint32_t word, uint32_t selector) {
+      return (uint32_t)__builtin_amdgcn_permlane16_var(0, word, selector, true, false);
+    };
+    masks = {gather(lane_masks.x, signs), gather(lane_masks.y, signs),
+             gather(lane_masks.x, signs >> 4), gather(lane_masks.y, signs >> 4)};
   }
   vu4 pairs;
   #pragma unroll
@@ -861,7 +864,7 @@ __device__ __forceinline__ half8 iq_half8_r16(IqHalfScale d, uint32_t g0, uint32
     // Fused cancellation gives m * alpha exactly (m * (2*s+1) <= 1922).
     // Keep bd separate so only the final multiply rounds the weight.
     half2v factor = __builtin_elementwise_fma(__builtin_bit_cast(half2v, bits), d.alpha, d.bias);
-    uint32_t mask = Table ? masks[i] : (spread << (15 - 2 * i)) & 0x80008000u;
+    uint32_t mask = PerLane ? masks[i] : (spread << (15 - 2 * i)) & 0x80008000u;
     half2v signed_factor = __builtin_bit_cast(half2v, __builtin_bit_cast(uint32_t, factor) ^ mask);
     pairs[i] = __builtin_bit_cast(uint32_t, signed_factor * d.bd);
   }
@@ -1044,10 +1047,10 @@ __device__ __forceinline__ LaneBlock load_lane_r16(const uint16_t* g, int h, int
   return b;
 }
 
-template <int QT, bool Packed, bool Stream = false, bool Table = false, typename Fn>
+template <int QT, bool Packed, bool Stream = false, bool PerLane = false, typename Fn>
 __device__ __forceinline__ void lane_ib_r16(const uint16_t* g, const LaneBlock& b, int j,
                                             int z, int h, int c, const uint32_t* grid,
-                                            Fn&& fn, bool valid) {
+                                            Fn&& fn, bool valid, uint2 lane_masks = {}) {
   int ib = 2 * j + z;
   uint16_t pair = (uint16_t)(b.pairs[j >> 1] >> (16 * (j & 1)));
   vu4 q;
@@ -1141,7 +1144,7 @@ __device__ __forceinline__ void lane_ib_r16(const uint16_t* g, const LaneBlock& 
       _Float16 bd = __builtin_bit_cast(_Float16, b.bd);
       if constexpr (Packed) {
         auto d = iq_scale_r16<QT>(bd, s);
-        fn(u, mask_half8(valid, iq_half8_r16<QT, Table>(d, g0, g1, signs, grid)));
+        fn(u, mask_half8(valid, iq_half8_r16<PerLane>(d, g0, g1, signs, lane_masks)));
       } else {
         const auto* masks = reinterpret_cast<const uint2*>(grid) + GemvGridLds<QT>::entries;
         uint2 hi = masks[signs >> 4], lo = masks[signs & 15u];
@@ -1166,11 +1169,11 @@ __device__ __forceinline__ void lane_ib_r16(const uint16_t* g, const LaneBlock& 
 // Lane-major readers here always consume the full superblock. Interleave
 // the two stripes so the FP32 dot and the WMMA chain visit u=0..15 in order.
 template <int QT, bool Packed = false, bool ScaleFirst = false, bool Gemv = false,
-          bool Table = false, typename Fn>
+          bool Table = false, bool PerLane = false, typename Fn>
 __device__ __forceinline__ void for_each_u_r16(const uint16_t* __restrict__ sb_u16,
                                                int u_begin, int u_end, int h, int c,
                                                const uint32_t* __restrict__ grid_lds,
-                                               Fn&& fn, bool valid = true) {
+                                               Fn&& fn, bool valid = true, uint2 lane_masks = {}) {
   if constexpr (lane_r16<QT>) {
     // The scheduler may overlap more independent loads in GEMV. Keep
     // the original order of all 16 fragments and their FP32 dot products.
@@ -1181,9 +1184,9 @@ __device__ __forceinline__ void for_each_u_r16(const uint16_t* __restrict__ sb_u
     LaneBlock odd  = load_lane_r16<QT, stream>(sb_u16, h, c, 1);
     #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      lane_ib_r16<QT, Packed, stream, Table>(sb_u16, even, j, 0, h, c, grid_lds, fn, valid);
+      lane_ib_r16<QT, Packed, stream, PerLane>(sb_u16, even, j, 0, h, c, grid_lds, fn, valid, lane_masks);
       if constexpr (!Gemv && (Packed || !GemvGridLds<QT>::expand)) __builtin_amdgcn_sched_barrier(0);
-      lane_ib_r16<QT, Packed, stream, Table>(sb_u16, odd,  j, 1, h, c, grid_lds, fn, valid);
+      lane_ib_r16<QT, Packed, stream, PerLane>(sb_u16, odd,  j, 1, h, c, grid_lds, fn, valid, lane_masks);
       if (!wide || (j & 1)) __builtin_amdgcn_sched_barrier(0);
     }
   } else if constexpr (QT == 42 && Packed) {
@@ -1328,8 +1331,10 @@ __device__ __forceinline__ void for_each_u_r16(const uint16_t* __restrict__ sb_u
   } else if constexpr (QT == 16) { // IQ2_XXS: 66 B (2 KB LDS grid)
     const uint64_t* gl = reinterpret_cast<const uint64_t*>(grid_lds);
     auto bd = iq_bd_r16<Packed>(sb_u16, c);
+    const int ib_begin = u_begin >> 1;
+    const int ib_end = PerLane ? ib_begin + ((u_end - u_begin) >> 1) : u_end >> 1;
     #pragma clang loop unroll_count(Gemv ? 8 : 2)
-    for (int ib = u_begin >> 1; ib < (u_end >> 1); ib++) {
+    for (int ib = ib_begin; ib < ib_end; ib++) {
       int q2b = 2 + 8 * ib;
       uint16_t qw0 = rd_u16_r16<Gemv>(sb_u16, q2b + 0, c);
       uint16_t qw1 = rd_u16_r16<Gemv>(sb_u16, q2b + 2, c);
@@ -1345,8 +1350,10 @@ __device__ __forceinline__ void for_each_u_r16(const uint16_t* __restrict__ sb_u
         uint32_t g0 = (uint32_t)gval;
         uint32_t g1 = (uint32_t)(gval >> 32);
         uint8_t signs = iq2xs_signs_alu((aux32 >> (7 * il)) & 127u);
-        if constexpr (Packed) {
-          fn(ib * 2 + sub, valid ? iq_half8_r16<QT, Table>(d, g0, g1, signs, grid_lds) : (half8){});
+        if constexpr (Packed && PerLane) {
+          fn(ib * 2 + sub, mask_half8(valid, iq_half8_r16<true>(d, g0, g1, signs, lane_masks)));
+        } else if constexpr (Packed) {
+          fn(ib * 2 + sub, valid ? iq_half8_r16<false>(d, g0, g1, signs, lane_masks) : (half8){});
         } else {
           float w[8];
           #pragma unroll
@@ -1361,8 +1368,10 @@ __device__ __forceinline__ void for_each_u_r16(const uint16_t* __restrict__ sb_u
   } else if constexpr (QT == 17) { // IQ2_XS: 74 B (4 KB LDS grid)
     const uint64_t* gl = reinterpret_cast<const uint64_t*>(grid_lds);
     auto bd = iq_bd_r16<Packed>(sb_u16, c);
+    const int ib_begin = u_begin >> 1;
+    const int ib_end = PerLane ? ib_begin + ((u_end - u_begin) >> 1) : u_end >> 1;
     #pragma clang loop unroll_count(Gemv ? 8 : 2)
-    for (int ib = u_begin >> 1; ib < (u_end >> 1); ib++) {
+    for (int ib = ib_begin; ib < ib_end; ib++) {
       uint8_t scb = rd_u8_r16(sb_u16, 66 + ib, c);
       uint16_t q2_0 = rd_u16_r16<Gemv>(sb_u16, 2 + 8 * ib + 2 * h, c);
       uint16_t q2_1 = rd_u16_r16<Gemv>(sb_u16, 2 + 8 * ib + 2 * (2 + h), c);
@@ -1374,8 +1383,10 @@ __device__ __forceinline__ void for_each_u_r16(const uint16_t* __restrict__ sb_u
         uint32_t g1 = (uint32_t)(gval >> 32);
         auto d = iq_scale_r16<QT>(bd, (scb >> (4 * sub)) & 0xFu);
         uint8_t signs = iq2xs_signs_alu(q2 >> 9);
-        if constexpr (Packed) {
-          fn(ib * 2 + sub, valid ? iq_half8_r16<QT, Table>(d, g0, g1, signs, grid_lds) : (half8){});
+        if constexpr (Packed && PerLane) {
+          fn(ib * 2 + sub, mask_half8(valid, iq_half8_r16<true>(d, g0, g1, signs, lane_masks)));
+        } else if constexpr (Packed) {
+          fn(ib * 2 + sub, valid ? iq_half8_r16<false>(d, g0, g1, signs, lane_masks) : (half8){});
         } else {
           float w[8];
           #pragma unroll
@@ -1644,23 +1655,19 @@ __device__ __forceinline__ void ggml_gemm_v16_sk_impl(const _Float16* __restrict
                                                       float* __restrict__ y,
                                                       int T, int rows, int K, int nsk) {
   __shared__ alignas(16) _Float16 Xsh[2][16 * 264];
-  constexpr bool table = Full && (QT == 16 || QT == 17 || QT == 18 || QT == 21 || QT == 22);
-  constexpr int words = IqGridLds<QT>::WORDS;
-  __shared__ alignas(16) uint32_t grid_lds[words + (table ? 32 : 0)];
+  constexpr bool per_lane = Full && (QT == 16 || QT == 17 || QT == 18 || QT == 21 || QT == 22);
+  __shared__ alignas(16) uint32_t grid_lds[IqGridLds<QT>::WORDS];
   constexpr int N16 = sb256_bytes<QT>() >> 1;
 
   int tid = threadIdx.x;
   if constexpr (IqGridLds<QT>::WORDS > 1) {
     IqGridLds<QT>::load(grid_lds, tid);
   }
-  if constexpr (table) {
-    static_assert(words % 2 == 0 && sizeof(uint2) == 8);
-    if (tid < 16) reinterpret_cast<uint2*>(grid_lds + words)[tid] = nibble_mask(tid);
-  }
   int warp = tid >> 5;
   int lane = tid & 31;
   int c = lane & 15;
   int h = lane >> 4;
+  const uint2 lane_masks = per_lane ? nibble_mask(c) : uint2{};
   int rb = blockIdx.x * 8 + warp;
   int row = rb * 16 + c;
   bool rowok = Full || row < rows;
@@ -1698,7 +1705,8 @@ __device__ __forceinline__ void ggml_gemm_v16_sk_impl(const _Float16* __restrict
     int buf = (sb - sb0) & 1;
     if (sb + 1 < sb1) load_x(sb + 1, buf ^ 1);
     const uint16_t* sb_u16 = wrb + (int64_t)sb * N16 * 16;
-    for_each_u_r16<QT, packed_wmma_r16<QT>, false, false, table>(sb_u16, 0, 16, h, c, grid_lds, [&](int u, auto wv) {
+    for_each_u_r16<QT, packed_wmma_r16<QT>, false, false, false, per_lane>(
+        sb_u16, 0, 16, h, c, grid_lds, [&](int u, auto wv) {
       half8 A = wmma_half8_r16(rowok, wv);
       half8 B = *(const half8*)&Xsh[buf][c * 264 + u * 16 + h * 8];
       acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(B, A, acc);
@@ -1707,7 +1715,13 @@ __device__ __forceinline__ void ggml_gemm_v16_sk_impl(const _Float16* __restrict
         // all 16 WMMAs past the row guards and keep every A and B live.
         if (u & 1) asm volatile("" : "+v"(acc));
       }
-    }, rowok);
+      // Limit overlap between dequant fragments while both sign-mask VGPRs are live.
+      if constexpr (Full && QT == 21) {
+        __builtin_amdgcn_sched_barrier(0);
+      } else if constexpr (per_lane && !lane_r16<QT>) {
+        if (u & 1) __builtin_amdgcn_sched_barrier(0);
+      }
+    }, rowok, lane_masks);
     if constexpr (!Full) __syncthreads();
   }
 
@@ -1797,6 +1811,75 @@ __device__ __forceinline__ void ggml_gemm_v16_sk_impl<23, true>(const _Float16* 
   gemm_v16_paired<23>(xh, w, y, rows, K, nsk);
 }
 
+// Verify16 FFN only. Keep the full-tile R16 lane mapping and both X banks
+// live across the split. Only the WMMA accumulator restarts at K = 3328.
+// Uses register-resident v_permlane16_var_b32 sign masks (W3-C) on IQ types.
+template<int QT, bool Up>
+__device__ __forceinline__ void gemm_v16_ffn(const _Float16* __restrict__ xh,
+    const uint8_t* __restrict__ w, float* __restrict__ gate, _Float16* __restrict__ act) {
+  constexpr int rows = 19968, split = 13, nsb = 2 * split;
+  static_assert(H_DIM == nsb * 256 && rows % 128 == 0);
+  constexpr int N16 = sb256_bytes<QT>() >> 1;
+  constexpr bool per_lane = QT == 16 || QT == 17 || QT == 18 || QT == 21 || QT == 22;
+  constexpr int words = IqGridLds<QT>::WORDS;
+  __shared__ alignas(16) _Float16 Xsh[2][16 * 264];
+  __shared__ alignas(16) uint32_t grid[QT == 23 ? 256 : words];
+  int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  int c = lane & 15, h = lane >> 4;
+  const uint2 lane_masks = per_lane ? nibble_mask(c) : uint2{};
+  if constexpr (QT == 23) {
+    reinterpret_cast<v16::H2*>(grid)[tid] = v16::iq4_pair(tid, kvalues_iq4nl);
+  } else if constexpr (words > 1) {
+    IqGridLds<QT>::load(grid, tid);
+  }
+
+  int rb = blockIdx.x * 8 + warp;
+  const auto* wrb = reinterpret_cast<const uint16_t*>(w) + rb * nsb * N16 * 16;
+  auto load_x = [&](int sb, int buf) {
+    int k = lane * 8;
+    const auto* x = xh + warp * H_DIM + sb * 256 + k;
+    *(uint4*)&Xsh[buf][warp * 264 + k] = *(const uint4*)x;
+    *(uint4*)&Xsh[buf][(warp + 8) * 264 + k] = *(const uint4*)(x + 8 * H_DIM);
+  };
+  load_x(0, 0);
+  auto partition = [&](int first) {
+    float8 acc = {};
+    #pragma unroll 1
+    for (int sb = first; sb < first + split; ++sb) {
+      pre64_lds_barrier();
+      int buf = sb & 1;
+      if (sb + 1 < nsb) load_x(sb + 1, buf ^ 1);
+      for_each_u_r16<QT, packed_wmma_r16<QT>, false, false, QT == 23, per_lane>(
+          wrb + sb * N16 * 16, 0, 16, h, c, grid, [&](int u, auto wv) {
+        half8 A = wmma_half8_r16(true, wv);
+        half8 B = *(const half8*)&Xsh[buf][c * 264 + u * 16 + h * 8];
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(B, A, acc);
+        // Pin each Q5_K fragment so both dequantizations don't stay live.
+        if constexpr (QT == 13) asm volatile("" : "+v"(acc));
+        else if constexpr (lane_r16<QT>) {
+          if (u & 1) asm volatile("" : "+v"(acc));
+        }
+      }, true, lane_masks);
+    }
+    return acc;
+  };
+  float8 acc0 = partition(0);
+  float8 acc1 = partition(split);
+
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    int idx = (h * 8 + i) * rows + rb * 16 + c;
+    float sum = acc0[i] + acc1[i];
+    if constexpr (Up) {
+      // Match r6::sum_silu, with one final conversion to row-major FP16.
+      float g = gate[idx];
+      act[idx] = (_Float16)((g / (1.0f + expf(-g))) * sum);
+    } else {
+      gate[idx] = sum;
+    }
+  }
+}
+
 // =========================================================================
 // 3. Cooperative 64x256 Prefill WMMA (T > 16) on W_r16!
 //    1x weight reads & 1x dequant across ALL 256 tokens (4x less than 128x64)!
@@ -1812,16 +1895,18 @@ __device__ __forceinline__ void ggml_gemm_pre64_impl(const _Float16* __restrict_
   __shared__ alignas(16) _Float16 Bsh[256 * 64];
   __shared__ alignas(16) uint32_t grid_lds[IqGridLds<QT>::WORDS];
   constexpr int N16 = sb256_bytes<QT>() >> 1;
+  constexpr bool per_lane = QT == 16 || QT == 17;
 
   int tid = threadIdx.x;
   if constexpr (IqGridLds<QT>::WORDS > 1) {
     IqGridLds<QT>::load(grid_lds, tid);
     __syncthreads();
   }
-  int warp = tid >> 5;
+  int warp = per_lane ? __builtin_amdgcn_readfirstlane(tid >> 5) : tid >> 5;
   int lane = tid & 31;
   int c = lane & 15;
   int h = lane >> 4;
+  const uint2 lane_masks = per_lane ? nibble_mask(c) : uint2{};
 
   int GY = (T + 255) >> 8;
   int GX = (rows + 63) >> 6;
@@ -1891,12 +1976,14 @@ __device__ __forceinline__ void ggml_gemm_pre64_impl(const _Float16* __restrict_
         int k8_idx = ((u - u_base) << 1) | h;
         *(half8*)&Ash[a_row_dq * 64 + ((k8_idx ^ (a_row_dq & 7)) << 3)] =
             wmma_half8_r16(dq_ok, wv);
+        if constexpr (per_lane) __builtin_amdgcn_sched_barrier(0);
       };
       if constexpr (lane_r16<QT>) {
         lane_ib_r16<QT, packed_wmma_r16<QT>>(sb_u16, stripe, q, warp_ib, h, c, grid_lds, store_a, dq_ok);
       } else {
         int u_lo = u_base + (warp_ib << 1);
-        for_each_u_r16<QT, packed_wmma_r16<QT>>(sb_u16, u_lo, u_lo + 2, h, c, grid_lds, store_a, dq_ok);
+        for_each_u_r16<QT, packed_wmma_r16<QT>, false, false, false, per_lane>(
+            sb_u16, u_lo, u_lo + 2, h, c, grid_lds, store_a, dq_ok, lane_masks);
       }
       __syncthreads();
 
@@ -1988,6 +2075,8 @@ __device__ __forceinline__ void ggml_gemm_pre64_four_wave(const _Float16* __rest
   int wv = __builtin_amdgcn_readfirstlane(tid >> 5);
   int c = lane & 15, h = lane >> 4;
   int row0 = 64 * blockIdx.x, r = 16 * wv + c;
+  // Each 16-lane row holds all 16 sign nibbles in two VGPRs for the entire K loop.
+  const uint2 lane_masks = nibble_mask(c);
   auto& ash = pre64_direct_ash<QT>();
   auto& grid = pre64_direct_grid<QT>();
   // Cover the two halves of the existing 256-thread IQ table loader.
@@ -2035,9 +2124,13 @@ __device__ __forceinline__ void ggml_gemm_pre64_four_wave(const _Float16* __rest
       step(2, a2);
       step(3, a3);
       __builtin_amdgcn_sched_barrier(0);
+      // Let IQ dequant reuse the retired B slot's VGPRs before its refill.
+      if (prefetch && (u == 1 || u == 2)) {
+        produce_next(u - 1);
+        __builtin_amdgcn_sched_barrier(0);
+      }
       // The last tile only needs refills for its own K16 steps 2 and 3.
       if (prefetch || u < 2) refill(slot, (int64_t)p * 4 + u + 2);
-      if (prefetch && (u == 1 || u == 2)) produce_next(u - 1);
     }
   };
 
@@ -2054,7 +2147,8 @@ __device__ __forceinline__ void ggml_gemm_pre64_four_wave(const _Float16* __rest
         int k8 = ((u - 4 * j) << 1) | h;
         *reinterpret_cast<half8*>(&ash[j & 1][r * 64 + ((k8 ^ (r & 7)) << 3)]) = a;
       };
-      lane_ib_r16<QT, true>(sb, z ? odd : even, j, z, h, c, grid, store_a, true);
+      lane_ib_r16<QT, true, false, /*PerLane=*/true>(
+          sb, z ? odd : even, j, z, h, c, grid, store_a, true, lane_masks);
     };
     if (first) {
       produce(0, 0);
@@ -2119,6 +2213,8 @@ __device__ __forceinline__ void ggml_gemm_pre64_direct_impl(const _Float16* __re
   int tid = threadIdx.x;
   int wv = __builtin_amdgcn_readfirstlane(tid >> 5), lane = tid & 31;
   int c = lane & 15, h = lane >> 4;
+  constexpr bool per_lane = QT == 16 || QT == 17;
+  const uint2 lane_masks = per_lane ? nibble_mask(c) : uint2{};
   int rowBlock = blockIdx.x;
   if constexpr (IqGridLds<QT>::WORDS > 1) {
     IqGridLds<QT>::load(pre64_direct_grid<QT>(), tid);
@@ -2140,17 +2236,19 @@ __device__ __forceinline__ void ggml_gemm_pre64_direct_impl(const _Float16* __re
       lane_ib_r16<QT, packed_wmma_r16<QT>>(sb, stripe, j, wv >> 2, h, c, pre64_direct_grid<QT>(), store_a, true);
     } else {
       int ib = 2 * j + (wv >> 2);
-      for_each_u_r16<QT, packed_wmma_r16<QT>, QT == 42 && Mode != Pre64Out::SiluPack>(
-          sb, 2 * ib, 2 * (ib + 1), h, c, pre64_direct_grid<QT>(), store_a);
+      for_each_u_r16<QT, packed_wmma_r16<QT>, QT == 42 && Mode != Pre64Out::SiluPack,
+                     false, false, per_lane>(
+          sb, 2 * ib, 2 * (ib + 1), h, c, pre64_direct_grid<QT>(), store_a, true, lane_masks);
     }
   };
 
   float8 acc[4][2] = {};
   // In half8 units the packed strides are 512 per K16 and 32 per token group.
   const half8* wave_b = reinterpret_cast<const half8*>(xh) + 2 * wv * 32 + lane;
-  // Lane stripes and IQ1 need more dequantization temporaries. Keep their
+  // Lane stripes and IQ need more dequantization temporaries. Keep their
   // fourth K16 out of the initial fill. All slot indices unroll to constants.
-  constexpr int slots = (lane_r16<QT> || QT == 19 || QT == 29) ? 3 : 4;
+  constexpr int slots = (lane_r16<QT> || QT == 19 || QT == 29 ||
+                         (per_lane && Mode == Pre64Out::Plain)) ? 3 : 4;
   constexpr int k16_stride = 16 * 32;
   half8 B[slots][2];
   if constexpr (Rolling) {
@@ -2230,7 +2328,7 @@ __device__ __forceinline__ void ggml_gemm_pre64_direct_impl(const _Float16* __re
       half8 B[4][2];
       // Delay the second four B loads until K16 step 1 for the formats
       // with the highest simultaneous register demand from A and B.
-      constexpr bool stagger = QT == 11 || QT == 21 || QT == 19 || QT == 29;
+      constexpr bool stagger = QT == 11 || QT == 21 || QT == 19 || QT == 29 || per_lane;
       #pragma unroll
       for (int u = 0; u < (stagger ? 2 : 4); ++u) {
         B[u][0] = bp[u * 16 * 32];
@@ -2620,6 +2718,14 @@ ver16_kv_q8_0(const _Float16* x, const uint8_t* wk, const uint8_t* wv, float* k,
       const _Float16* __restrict__ xh, const uint8_t* __restrict__ w, \
       float* __restrict__ y, int /*T*/, int rows, int K, int nsk) { \
     ggml_hip::ggml_gemm_v16_sk_impl<QT, true>(xh, w, y, 16, rows, K, nsk); \
+  } \
+  extern "C" __global__ void __launch_bounds__(256, 4) ver16_ffn_gate_##NAME( \
+      const _Float16* xh, const uint8_t* w, float* gate) { \
+    ggml_hip::gemm_v16_ffn<QT, false>(xh, w, gate, nullptr); \
+  } \
+  extern "C" __global__ void __launch_bounds__(256, 4) ver16_ffn_up_##NAME( \
+      const _Float16* xh, const uint8_t* w, float* gate, _Float16* act) { \
+    ggml_hip::gemm_v16_ffn<QT, true>(xh, w, gate, act); \
   } \
   extern "C" __global__ void __launch_bounds__(256, 4) ggml_dequant_f16_##NAME( \
       const uint8_t* __restrict__ w, _Float16* __restrict__ wslab, \

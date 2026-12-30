@@ -1071,9 +1071,23 @@ void Engine::run_forward_impl(int T, bool with_head) {
       });
   const bool raw = chain && T == 1;
   const bool verify = chain && T == 16;
+  // The verify chain guarantees full H -> INTER tiles for both producers.
+  // A gate/up delta needs the original split planes and normalized input.
+  auto local_ffn = [&](int layer) {
+    if (!verify || FFN_SPLITS != 2 || H != 26 * 256) return false;
+    if constexpr (Patched) {
+      for (int b = 0; b < (int)DELTA_SHAPES.size(); ++b) {
+        if (DELTA_SHAPES[b].k == H && DELTA_SHAPES[b].rows == INTER &&
+            delta_->has_slot(layer, b)) return false;
+      }
+    }
+    return true;
+  };
+  auto* ffn_input = reinterpret_cast<_Float16*>(d_m2_);
   auto finish_projection = [&](int layer, int branch, const GgufWeight& w, float* x,
                                const float* post, const float* pre) {
     void* out = verify ? static_cast<void*>(d_zh_) : static_cast<void*>(d_h_);
+    if (branch == DELTA_O && local_ffn(layer)) out = ffn_input;
     if constexpr (Patched) {
       if (delta_->has_slot(layer, branch)) {
         // Keep y in FP32 and the original gated input live through the delta.
@@ -1355,15 +1369,26 @@ void Engine::run_forward_impl(int T, bool with_head) {
       launch_timed(0, "rms_norm", T, 1, 1, 256, an2);
     }
     if (grouped) {
-      if (!verify) prepare_gguf_input(d_h_, T, H, {&L.g_mlp_gate, &L.g_mlp_up});
-      float* up = d_part_ + FFN_SPLITS * T * INTER;
-      launch_gguf_splitk(L.g_mlp_gate, d_h_, d_part_, T, FFN_SPLITS, 2);
-      launch_gguf_splitk(L.g_mlp_up, d_h_, up, T, FFN_SPLITS, 2);
-      // The two producers have finished reading d_zh_ before verify overwrites it.
-      void* act = T == 1 ? static_cast<void*>(d_act_) : static_cast<void*>(d_zh_);
-      void* args[] = {&d_part_, &act};
-      launch_timed(1, T == 1 ? "ggml_sum_silu_f32" : "ggml_sum_silu_f16",
-                   T * INTER / 256, 1, 1, 256, args);
+      if (local_ffn(li)) {
+        // Both producers read d_m2_. Only the up epilogue writes d_zh_.
+        char name[64];
+        std::snprintf(name, sizeof(name), "ver16_ffn_gate_%s", ggml_kernel_suffix(L.g_mlp_gate.type));
+        void* gate[] = {&ffn_input, const_cast<uint8_t**>(&L.g_mlp_gate.data), &d_m1_};
+        launch_timed(2, name, INTER / 128, 1, 1, 256, gate);
+        std::snprintf(name, sizeof(name), "ver16_ffn_up_%s", ggml_kernel_suffix(L.g_mlp_up.type));
+        void* up[] = {&ffn_input, const_cast<uint8_t**>(&L.g_mlp_up.data), &d_m1_, &d_zh_};
+        launch_timed(2, name, INTER / 128, 1, 1, 256, up);
+      } else {
+        if (!verify) prepare_gguf_input(d_h_, T, H, {&L.g_mlp_gate, &L.g_mlp_up});
+        float* up = d_part_ + FFN_SPLITS * T * INTER;
+        launch_gguf_splitk(L.g_mlp_gate, d_h_, d_part_, T, FFN_SPLITS, 2);
+        launch_gguf_splitk(L.g_mlp_up, d_h_, up, T, FFN_SPLITS, 2);
+        // The two producers have finished reading d_zh_ before verify overwrites it.
+        void* act = T == 1 ? static_cast<void*>(d_act_) : static_cast<void*>(d_zh_);
+        void* args[] = {&d_part_, &act};
+        launch_timed(1, T == 1 ? "ggml_sum_silu_f32" : "ggml_sum_silu_f16",
+                     T * INTER / 256, 1, 1, 256, args);
+      }
       if (chain && li + 1 < LAYERS)
         finish_projection(li, DELTA_DOWN, L.g_mlp_down, raw ? d_act_ : nullptr, L.post_ffn_ln,
                           weights_.layers[li + 1].input_ln);

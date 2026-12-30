@@ -133,9 +133,8 @@ draft_gemm_v16_q4_k(const _Float16* __restrict__ x, const draft_fast::Group* __r
 }
 
 namespace draft_fast {
-// Proposal only. Each block owns 128 output channels, all 16 tokens and
-// one *original* split. XOR the low three half8 index bits instead of
-// padding the LDS row. Two banks now fit in 16 KiB.
+// Proposal only. Each block owns 128 output channels and all 16 tokens.
+// XOR the low three half8 index bits so two LDS banks fit in 16 KiB.
 using Tile = half8[16][32];
 __device__ __forceinline__ int col(int t, int k8) { return k8 ^ (t & 7); }
 
@@ -143,6 +142,18 @@ __device__ __forceinline__ void stage(Tile& bank, const half8* x, int stride, in
   half8 a = x[wave*stride + lane], b = x[(wave+8)*stride + lane];
   bank[wave][col(wave, lane)] = a;
   bank[wave+8][col(wave+8, lane)] = b;
+}
+
+__device__ __forceinline__ void accumulate16(const Tile& bank, const Fragments& f,
+                                            int c, int h, float8& acc) {
+  #pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    visit64<half8>(f.hdr, f.codes[j], j, [&](int u, half8 a) {
+      int k8 = 8*j + col(c, 2*(u&3)+h);
+      acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(bank[c][k8], a, acc);
+      if (u & 1) __builtin_amdgcn_sched_barrier(0);
+    });
+  }
 }
 
 __device__ __forceinline__ void full16(const half8* __restrict__ x, const Group* __restrict__ w,
@@ -158,20 +169,13 @@ __device__ __forceinline__ void full16(const half8* __restrict__ x, const Group*
     Fragments f(w[rb*nsb+sb], lane);
     stage(bank, x + sb*32, nsb*32, lane, wave);
     lc::lds_barrier(); // publishes this bank, retires the other one
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      visit64<half8>(f.hdr, f.codes[j], j, [&](int u, half8 a) {
-        int k8 = 8*j + col(c, 2*(u&3)+h);
-        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(bank[c][k8], a, acc);
-        if (u & 1) __builtin_amdgcn_sched_barrier(0);
-      });
-    }
+    accumulate16(bank, f, c, h, acc);
   }
   #pragma unroll
   for (int i = 0; i < 8; ++i) y[(h*8+i)*rows + rb*16 + c] = acc[i];
 }
 
-constexpr int nq = 16*Q_DIM, nk = 16*1024, nf = 16*19968;
+constexpr int nq = 16*Q_DIM, nk = 16*1024;
 struct Span {
   int matrix, plane, rb0, rows, begin, end;
 };
@@ -199,10 +203,34 @@ draft_qkv16(const half8* __restrict__ x, const draft_fast::Group* __restrict__ q
 
 extern "C" __global__ void __launch_bounds__(256, 4)
 draft_gate_up16(const half8* __restrict__ x, const draft_fast::Group* __restrict__ gate,
-                const draft_fast::Group* __restrict__ up, float* __restrict__ parts) {
-  int s = blockIdx.z;
-  draft_fast::full16(x, s < 2 ? gate : up, parts+s*draft_fast::nf, blockIdx.x*8,
-                     19968, 26, (s&1)*13, (s&1)*13+13);
+                const draft_fast::Group* __restrict__ up, _Float16* __restrict__ y) {
+  using namespace draft_fast;
+  __shared__ Tile tile[2];
+  constexpr int nsb = H_DIM / 256, half_k = nsb / 2;
+  const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int c = lane & 15, h = lane >> 4, rb = blockIdx.x * 8 + wave;
+  float8 g[2] = {}, u[2] = {};
+  // Keep the original two K halves for each projection and share each
+  // activation tile across gate and up before either LDS bank is reused.
+  #pragma unroll
+  for (int s = 0; s < 2; ++s) {
+    #pragma unroll 1
+    for (int sb = s*half_k; sb < (s+1)*half_k; ++sb) {
+      auto& bank = tile[sb & 1];
+      Fragments fg(gate[rb*nsb+sb], lane);
+      stage(bank, x + sb*32, nsb*32, lane, wave);
+      lc::lds_barrier();
+      accumulate16(bank, fg, c, h, g[s]);
+      Fragments fu(up[rb*nsb+sb], lane);
+      accumulate16(bank, fu, c, h, u[s]);
+    }
+  }
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    float gate_sum = g[0][i] + g[1][i];
+    float up_sum = u[0][i] + u[1][i];
+    y[(h*8+i)*r6::ffn_dim + rb*16 + c] = (_Float16)((gate_sum / (1.0f + expf(-gate_sum))) * up_sum);
+  }
 }
 
 extern "C" __global__ void __launch_bounds__(256, 4)

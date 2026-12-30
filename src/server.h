@@ -3,6 +3,7 @@
 #include "chat_template.h"
 #include "sampler.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -112,14 +113,19 @@ struct ServerCallbacks {
   std::string default_reasoning_effort = kDefaultReasoningEffort;
   // Optional readiness notification, including the port selected for a port-0 bind.
   std::function<void(int)> on_listen;
-  // A streaming request that waits for the engine gets an SSE comment at this interval.
+  // Queued streams receive SSE comments at this interval (minimum 50 ms).
   int queue_keepalive_ms = 5000;
+  // Includes connections still reading a request or waiting for the engine.
+  size_t max_workers = 16;
+  // Called once, outside the gate mutex, when a request first finds the engine busy.
+  std::function<void()> on_queued;
 };
 
 struct ChatStream {
   std::function<bool(const json::Value& delta)> on_delta;
   decltype(GenRequest::on_prefill) on_prefill;
   std::function<bool()> disconnected;
+  double queue_wait_ms = 0.0;
 };
 
 struct ChatResult {

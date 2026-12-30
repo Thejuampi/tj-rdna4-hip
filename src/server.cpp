@@ -107,11 +107,6 @@ bool send_all(SOCKET sock, std::string_view sv) {
   return send_all(sock, sv.data(), sv.size());
 }
 
-// A queued streaming request opens its event stream before the engine is free.
-// Each connection runs on its own thread, so this state belongs to one request.
-thread_local bool g_stream_open = false;
-thread_local double g_queue_wait_ms = 0.0;
-
 bool send_json_response(const HttpWrite& write, int code, const json::Value& body_val) {
   std::string body = json::dumps(body_val);
   std::string hdr = "HTTP/1.1 " + std::to_string(code) + " " + http_status_text(code) +
@@ -121,14 +116,15 @@ bool send_json_response(const HttpWrite& write, int code, const json::Value& bod
   return write(hdr) && write(body);
 }
 
-bool send_error_json(const HttpWrite& write, int code, std::string_view msg, const char* error_code = nullptr) {
+bool send_error_json(const HttpWrite& write, int code, std::string_view msg,
+                     const char* error_code = nullptr, bool stream_open = false) {
   json::Value err = json::Value::object();
   err.set("message", json::Value(msg));
   err.set("type", code < 500 ? "invalid_request_error" : "server_error");
   if (error_code) err.set("code", error_code);
   json::Value root = json::Value::object();
   root.set("error", std::move(err));
-  if (g_stream_open) {
+  if (stream_open) {
     // The HTTP status is already committed, so the error has to travel in-band.
     return write("data: " + json::dumps_compact(root) + "\n\ndata: [DONE]\n\n");
   }
@@ -224,50 +220,47 @@ std::vector<MultimodalImageInput> extract_images(const json::Value& req, const R
   return images;
 }
 
-// Finish rendering, projection and context checks before sending any SSE bytes.
-bool prepare_prompt(const HttpWrite& client, ModelSession& session, const RegisteredModelInfo& model,
-                    const json::Value& req, const std::vector<MultimodalImageInput>& images,
-                    bool with_tools, EncodedPrompt& out) {
+// A queued stream may already be open. Propagate errors so the caller can
+// release both the model and the engine gate before writing a response.
+EncodedPrompt prepare_prompt(ModelSession& session, const RegisteredModelInfo& model,
+                             const json::Value& req, const std::vector<MultimodalImageInput>& images,
+                             bool with_tools) {
   std::string prompt;
   RenderedPrompt rendered;
+  const auto marker = images.empty() ? std::string{} : session.media_marker();
   try {
     if (images.empty()) {
       prompt = with_tools ? render_tools(req) : render_plain(req);
     } else {
-      const auto marker = session.media_marker();
       rendered = with_tools ? render_tools_multimodal(req, marker) : render_plain_multimodal(req, marker);
     }
-  } catch (const std::exception& e) {
-    send_error_json(client, 400, e.what());
-    return false;
+  } catch (const std::runtime_error& e) {
+    throw std::invalid_argument(e.what());
   }
+  EncodedPrompt out;
   if (images.empty()) {
     out.ids = session.encode(prompt, true);
   } else {
     std::string error;
     bool client_error = false;
     if (!session.prepare_multimodal(rendered, images, out, error, client_error)) {
-      send_error_json(client, client_error ? 400 : 500, error);
-      return false;
+      if (client_error) throw std::invalid_argument(error);
+      throw std::runtime_error(error);
     }
   }
   if (out.ids.size() >= static_cast<size_t>(model.context_length)) {
-    send_error_json(client, 400, "context full");
-    return false;
+    throw std::invalid_argument("context full");
   }
-  return true;
+  return out;
 }
 
 bool send_sse_headers(const HttpWrite& write) {
-  if (g_stream_open) return true;
   static constexpr std::string_view kHdr =
       "HTTP/1.1 200 OK\r\n"
       "Content-Type: text/event-stream\r\n"
       "Cache-Control: no-cache\r\n"
       "Connection: close\r\n\r\n";
-  if (!write(kHdr)) return false;
-  g_stream_open = true;
-  return true;
+  return write(kHdr);
 }
 
 bool send_sse_chunk(const HttpWrite& write,
@@ -298,9 +291,8 @@ bool send_sse_chunk(const HttpWrite& write,
   return write(frame);
 }
 
-auto make_prefill_reporter(const HttpWrite& client, const json::Value& base, bool inkling, bool& client_broken) {
-  return [client, &base, inkling, &client_broken](int loaded, int total, int cached,
-                                                 int computed, double elapsed_ms) {
+auto make_prefill_reporter(const HttpWrite& client, const json::Value& base, bool inkling) {
+  return [client, &base, inkling](int loaded, int total, int cached, int computed, double elapsed_ms) {
     if (!std::isfinite(elapsed_ms) || elapsed_ms < 0.0) elapsed_ms = 0.0;
     const int remaining = total - loaded;
     const double tok_s = computed > 0 && elapsed_ms >= 50.0 ? computed * 1000.0 / elapsed_ms : 0.0;
@@ -319,13 +311,9 @@ auto make_prefill_reporter(const HttpWrite& client, const json::Value& base, boo
       char comment[96];
       std::snprintf(comment, sizeof(comment), ": inkling-prefill %d %d %d %.0f\n\n",
                     loaded, total, computed, std::min(elapsed_ms, static_cast<double>(UINT32_MAX)));
-      if (!client(comment)) {
-        client_broken = true;
-        return false;
-      }
+      if (!client(comment)) return false;
     }
-    client_broken = !send_sse_chunk(client, base, json::Value::object(), nullptr, nullptr, &progress);
-    return !client_broken;
+    return send_sse_chunk(client, base, json::Value::object(), nullptr, nullptr, &progress);
   };
 }
 
@@ -406,10 +394,18 @@ public:
   }
 
 private:
+  using Clock = std::chrono::steady_clock;
+
   bool fill() {
+    // Headers, chunk framing and the body share one budget, even on trickle reads.
+    const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline_ - Clock::now());
+    if (left.count() <= 0) return false;
+    const DWORD timeout = static_cast<DWORD>(left.count());
+    if (::setsockopt(sock_, SOL_SOCKET, SO_RCVTIMEO,
+                     reinterpret_cast<const char*>(&timeout), sizeof(timeout)) != 0) return false;
     char tmp[16384];
     int r = ::recv(sock_, tmp, sizeof(tmp), 0);
-    if (r <= 0) return false;
+    if (r <= 0 || Clock::now() >= deadline_) return false;
     buf_.assign(tmp, static_cast<size_t>(r));
     pos_ = 0;
     return true;
@@ -423,6 +419,7 @@ private:
   }
 
   SOCKET sock_;
+  const Clock::time_point deadline_ = Clock::now() + std::chrono::seconds(30);
   std::string buf_;
   size_t pos_ = 0;
 };
@@ -780,8 +777,12 @@ struct HttpServer::Impl {
   }
 
   void stop() {
-    running.store(false);
     std::lock_guard<std::mutex> lk(sock_mu);
+    {
+      std::lock_guard gate_lock(gate_mu);
+      running.store(false);
+    }
+    gate_cv.notify_all();
     if (listen_sock != INVALID_SOCKET) {
       ::closesocket(listen_sock);
       listen_sock = INVALID_SOCKET;
@@ -925,15 +926,16 @@ bool HttpServer::serve(const std::string& host, int port, std::string* err) {
     }
 
     {
-      std::lock_guard<std::mutex> lk(impl_->sock_mu);
+      std::scoped_lock lk(impl_->sock_mu, impl_->worker_mu);
       if (!impl_->running.load()) {
         ::closesocket(client);
         break;
       }
+      if (impl_->active_workers >= impl_->cb.max_workers) {
+        ::closesocket(client);
+        continue;
+      }
       impl_->client_socks.insert(client);
-    }
-    {
-      std::lock_guard<std::mutex> wlk(impl_->worker_mu);
       ++impl_->active_workers;
     }
 
@@ -977,9 +979,9 @@ void HttpServer::Impl::handle_connection(SOCKET client) {
 
   int nodelay = 1;
   ::setsockopt(client, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
-  DWORD rcv_timeout_ms = 30000;
-  ::setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rcv_timeout_ms), sizeof(rcv_timeout_ms));
-  ::setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&rcv_timeout_ms), sizeof(rcv_timeout_ms));
+  const DWORD send_timeout_ms = 30000;
+  if (::setsockopt(client, SOL_SOCKET, SO_SNDTIMEO,
+                   reinterpret_cast<const char*>(&send_timeout_ms), sizeof(send_timeout_ms)) != 0) return;
 
   HttpRequest req;
   std::string err_msg;
@@ -1066,10 +1068,19 @@ void HttpServer::chat_completions(std::string_view body, const HttpWrite& write,
   impl_->handle_chat_completions(body, write, inkling_prefill);
 }
 
-void HttpServer::Impl::handle_chat_completions(std::string_view body, const HttpWrite& client, bool inkling_prefill,
+void HttpServer::Impl::handle_chat_completions(std::string_view body, const HttpWrite& write, bool inkling_prefill,
                                                std::function<bool()> disconnected) {
-  g_stream_open = false;
-  g_queue_wait_ms = 0.0;
+  // A transport may throw after a partial write. Never attempt another response.
+  bool broken = false;
+  const HttpWrite client = [&](std::string_view bytes) noexcept {
+    if (broken) return false;
+    try {
+      broken = !write(bytes);
+    } catch (...) {
+      broken = true;
+    }
+    return !broken;
+  };
   if (body.size() > kMaxBodyBytes) {
     send_error_json(client, 413, "Request body exceeds 16 MiB limit");
     return;
@@ -1127,72 +1138,69 @@ void HttpServer::Impl::handle_chat_completions(std::string_view body, const Http
   if (stream && usage_frame) base.set("usage", nullptr);
   req.set("reasoning_effort", effort(req, cb.default_reasoning_effort));
 
-  bool headers_sent = false;
-  auto fail = [&](int code, const char* message) {
-    if (!headers_sent) {
-      send_error_json(client, code, message);
-      return;
-    }
-    // HTTP status is committed. Report an interrupted stream as an error
-    // instead of a successful but empty final answer. A stream that was opened
-    // while queued can still fail on the request itself, so keep that type.
-    const auto error = json::Value::object({{"error", json::Value::object({
-        {"type", code < 500 ? "invalid_request_error" : "server_error"}, {"message", message}})}});
-    client("data: " + json::dumps_compact(error) + "\n\n");
-    send_sse_done(client);
+  bool stream_open = false, delta_sent = false;
+  auto open_stream = [&] {
+    if (!stream_open) stream_open = send_sse_headers(client);
+    return stream_open;
+  };
+  auto fail = [&](int code, std::string_view message) {
+    if (!broken) send_error_json(client, code, message, nullptr, stream_open);
   };
   try {
     std::vector<MultimodalImageInput> images;
-    if (request_has_images(req)) {
-      try {
-        images = extract_images(req, *model);
-      } catch (const std::invalid_argument& e) {
-        send_error_json(client, 400, e.what());
-        return;
-      }
-    }
-    bool broken = false;
+    if (request_has_images(req)) images = extract_images(req, *model);
     ChatStream events;
     events.disconnected = std::move(disconnected);
     if (events.disconnected && events.disconnected()) return;
     if (stream) {
       events.on_delta = [&](const json::Value& delta) {
-        if (!headers_sent) {
-          if (!send_sse_headers(client)) {
-            broken = true;
-            return false;
-          }
-          headers_sent = true;
-        }
-        broken = !send_sse_chunk(client, base, delta);
-        return !broken;
+        if (!open_stream() || !send_sse_chunk(client, base, delta)) return false;
+        delta_sent = true;
+        return true;
       };
-      events.on_prefill = make_prefill_reporter(client, base, inkling_prefill, broken);
+      events.on_prefill = make_prefill_reporter(client, base, inkling_prefill);
     }
 
-    // Wait for the engine here. A queued streaming client gets its headers and
-    // a comment line every queue_keepalive_ms. A silent wait makes clients and
-    // proxies give up and report a gateway error.
+    // Only socket requests depend on serve(). Check peers independently of the
+    // heartbeat cadence, without holding the gate mutex across callbacks or I/O.
     {
-      std::unique_lock<std::mutex> lk(gate_mu);
-      if (gate_busy) {
-        const auto waited_from = std::chrono::steady_clock::now();
-        while (gate_busy) {
-          const auto interval = std::chrono::milliseconds(std::max(1, cb.queue_keepalive_ms));
-          if (gate_cv.wait_for(lk, interval) == std::cv_status::timeout && stream) {
+      using Clock = std::chrono::steady_clock;
+      const auto stopped = [&] { return events.disconnected && !running.load(); };
+      std::unique_lock lk(gate_mu);
+      if (gate_busy && !stopped()) {
+        const auto waited_from = Clock::now();
+        const auto interval = std::chrono::milliseconds(std::max(50, cb.queue_keepalive_ms));
+        auto heartbeat = waited_from + interval;
+        if (cb.on_queued) {
+          lk.unlock();
+          cb.on_queued();
+          lk.lock();
+        }
+        while (gate_busy && !stopped()) {
+          if (events.disconnected) {
             lk.unlock();
-            bool alive = send_sse_headers(client);
-            if (alive) {
-              headers_sent = true;
-              alive = client(": queued\n\n");
-            }
+            if (events.disconnected()) return;
             lk.lock();
-            if (!alive) return;
+            if (!gate_busy || stopped()) break;
+          }
+          const auto now = Clock::now();
+          if (stream && now >= heartbeat) {
+            lk.unlock();
+            if (!open_stream() || !client(": queued\n\n")) return;
+            heartbeat = Clock::now() + interval;
+            lk.lock();
+          } else if (events.disconnected) {
+            const auto poll = now + std::chrono::milliseconds(100);
+            gate_cv.wait_until(lk, stream ? std::min(heartbeat, poll) : poll);
+          } else if (stream) {
+            gate_cv.wait_until(lk, heartbeat);
+          } else {
+            gate_cv.wait(lk);
           }
         }
-        g_queue_wait_ms = std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - waited_from).count();
+        events.queue_wait_ms = std::chrono::duration<double, std::milli>(Clock::now() - waited_from).count();
       }
+      if (stopped()) return;
       gate_busy = true;
     }
     struct GateGuard {
@@ -1208,8 +1216,8 @@ void HttpServer::Impl::handle_chat_completions(std::string_view body, const Http
       }
       ~GateGuard() { release(); }
     } gate_guard{this};
-    if (g_queue_wait_ms > 1000.0) {
-      std::printf("[QUEUE] waited %.0f ms for the engine\n", g_queue_wait_ms);
+    if (events.queue_wait_ms > 1000.0) {
+      std::printf("[QUEUE] waited %.0f ms for the engine\n", events.queue_wait_ms);
       std::fflush(stdout);
     }
     // The client may have left while it waited. Drop the request here, before
@@ -1219,20 +1227,15 @@ void HttpServer::Impl::handle_chat_completions(std::string_view body, const Http
     std::string error;
     ChatResult result;
     const bool ran = cb.with_model(model->id, [&](ModelSession& session) {
-          if (events.disconnected && events.disconnected()) return;
-          EncodedPrompt prompt;
-          if (!prepare_prompt(client, session, *model, req, images, request_tools(req) != nullptr, prompt)) return;
-          result = generate_chat(session, std::move(prompt), req, model->context_length, limit, sampler, events);
-        }, error);
-    // Generation is over. Free the slot before the final writes, so a slow
-    // client cannot hold up the queue.
-    gate_guard.release();
-    if (!ran) {
-      fail(500, error.c_str());
-      return;
-    }
+      if (events.disconnected && events.disconnected()) return;
+      auto prompt = prepare_prompt(session, *model, req, images, request_tools(req) != nullptr);
+      result = generate_chat(session, std::move(prompt), req, model->context_length, limit, sampler, events);
+    }, error);
+    if (!ran) throw std::runtime_error(error);
     if (broken || result.usage.is_null()) return;
+    // Publish usage in generation order, then release the gate before final I/O.
     record_usage(model->id, result.usage);
+    gate_guard.release();
 
     const bool has_call = !result.tool_calls.empty();
     json::Value message = json::Value::object();
@@ -1264,7 +1267,8 @@ void HttpServer::Impl::handle_chat_completions(std::string_view body, const Http
       send_chat_completion_response(client, base, std::move(message), result.finish_reason, result.usage);
     }
   } catch (const std::invalid_argument& e) {
-    fail(400, e.what());
+    // Queue comments alone don't turn a validation failure into a backend error.
+    fail(delta_sent ? 500 : 400, e.what());
   } catch (const std::exception& e) {
     fail(500, e.what());
   }
@@ -1592,7 +1596,7 @@ ChatResult generate_chat(ModelSession& session, EncodedPrompt prompt, const json
     const bool stopped = !gen.out_ids.empty() && is_stop_token(gen.out_ids.back());
     std::printf("[HTTP] round=%d rec=%s tok=%zu cached=%d escapes=%d wait=%.0fms pre=%.0fms dec=%.0fms%s\n",
                 round, recipient.c_str(), gen.out_ids.size(), gen.cached_tokens, gen.escapes,
-                g_queue_wait_ms, gen.prefill_ms, gen.decode_ms, message.hit_budget ? " self_budget" : "");
+                stream.queue_wait_ms, gen.prefill_ms, gen.decode_ms, message.hit_budget ? " self_budget" : "");
     std::fflush(stdout);
 
     if (structured && recipient == "user" && (!body.empty() || message.hit_stop || gen.aborted_cycle)) {

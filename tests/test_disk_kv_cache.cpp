@@ -97,7 +97,7 @@ std::vector<int> prompt(const PrefixSnapshot& s) {
   return ids;
 }
 void exact(const PrefixSnapshot& a, const PrefixSnapshot& b) {
-  CHECK(b.replayable && b.full && b.image_spans.empty() && a.aligned_pos == b.aligned_pos);
+  CHECK(a.replayable == b.replayable && b.full && b.image_spans.empty() && a.aligned_pos == b.aligned_pos);
   CHECK(a.prefix_ids == b.prefix_ids && a.slide_k == b.slide_k && a.slide_v == b.slide_v);
   CHECK(a.draft_k == b.draft_k && a.draft_v == b.draft_v);
   CHECK(!std::memcmp(a.full.get(), b.full.get(), a.full_bytes()));
@@ -143,9 +143,9 @@ struct Suite {
     put(dir / "pages" / "unrelated.txt", "keep");
     c = open(dir);
     auto bad = sample(1);
-    bad.replayable = false;
+    auto full = std::move(bad.full);
     CHECK(!c->save(bad));
-    bad.replayable = true;
+    bad.full = std::move(full);
     bad.prefix_ids.pop_back();
     CHECK(!c->save(bad));
     bad.prefix_ids.push_back(12);
@@ -174,7 +174,7 @@ struct Suite {
     uint64_t bytes = 0;
     exact(s, c->load(prompt(s), 0, false, &bytes));
     CHECK(bytes == usage(dir));
-    miss(c->load(prompt(s), 0, true));
+    exact(s, c->load(prompt(s), 0, true)); // draft availability is a preference
     miss(c->load(s.prefix_ids, 0, false));
     miss(c->load(prompt(s), 1024, false));
     auto changed = prompt(s);
@@ -201,6 +201,79 @@ struct Suite {
     }
     std::printf("Restart exact: 52 planes, 2 sliding + 10 draft, IDs, read=%llu bytes\n",
                 static_cast<unsigned long long>(bytes));
+  }
+  void hot_growth() const {
+    const auto dir = root / "hot";
+    auto c = open(dir);
+    auto cold = sample(4);
+    CHECK(c->save(cold));
+    const auto original = files(dir);
+    // Same IDs, different native bytes in a shared page (e.g. a decode
+    // row versus prefill256). The following live turns share that variant.
+    auto live = [](int pages) {
+      auto s = sample(pages);
+      s.replayable = false;
+      s.full[79] ^= 1;
+      return s;
+    };
+    for (int pages : {8, 12, 16}) {
+      auto s = live(pages);
+      CHECK(c->save(s));
+      CHECK(c->stats().pages_written == uint64_t(4 + pages));
+      exact(s, c->load(prompt(s), 0, false));
+    }
+    miss(c->load(std::vector<int>(32, 7), 0, false));
+    c = open(dir);
+    auto latest = live(16);
+    auto resume = latest.prefix_ids;
+    resume.resize(4096 + 50, 7);
+    exact(latest, c->load(resume, 0, false));
+    exact(cold, c->load(resume, 0, false, nullptr, true));
+    CHECK(added(files(dir), original).size() == 16);
+    // A second live path uses the same token prefix with different KV.
+    // Only the altered shared page and the extension should be new.
+    auto next = live(17);
+    next.full[79] ^= 2;
+    CHECK(c->save(next) && c->stats().pages_written == 2);
+    exact(next, c->load(prompt(next), 0, false));
+    exact(latest, c->load(resume, 0, false));
+    latest.slide_v[37] ^= 1;
+    CHECK(c->save(latest) && c->stats().pages_written == 2);
+    exact(latest, c->load(resume, 0, false));
+    auto other = resume;
+    ++other[999];
+    miss(c->load(other, 0, false));
+    // A later cold writer must also get the original prefill bytes.
+    auto clean = sample(16);
+    CHECK(c->save(clean));
+    exact(clean, c->load(resume, 0, false, nullptr, true));
+    exact(next, c->load(prompt(next), 0, false));
+    std::puts("Hot growth: 1024 -> 2048 -> 3072 -> 4096, short 32, restart +50 restored 4096");
+  }
+  void shed_draft() const {
+    const auto dir = root / "shed";
+    auto configured = model;
+    configured.draft = (root / "draft.gguf").string();
+    auto c = DiskKVCache::open(dir.string(), 1024, configured);
+    auto with_draft = sample(4, 0, true);
+    auto legacy = sample(12);
+    auto shed = sample(16);
+    shed.replayable = false;
+    CHECK(c && c->save(with_draft) && c->save(legacy) && c->save(shed));
+    c = DiskKVCache::open(dir.string(), 1024, configured);
+    CHECK(c);
+    miss(c->load(std::vector<int>(32, 7), 0, true));
+    exact(legacy, c->load(prompt(legacy), 0, true));
+    auto resume = shed.prefix_ids;
+    resume.resize(4096 + 50, 7);
+    uint64_t bytes = 0;
+    exact(shed, c->load(resume, 0, true, &bytes));
+    CHECK(bytes == 16 * page_file + tip_bytes(16, false));
+    auto equal = sample(16, 0, true);
+    equal.replayable = false;
+    CHECK(c->save(equal));
+    exact(equal, c->load(resume, 0, true));
+    std::puts("DFlash reload: longest target-only tip wins, complete draft wins ties");
   }
   void dedup() const {
     auto dir = root / "dedup";
@@ -415,11 +488,13 @@ int main(int argc, char** argv) {
     flip(root / "draft2.gguf", 69001);
     t.disabled();
     t.restart();
+    t.hot_growth();
+    t.shed_draft();
     t.dedup();
     t.isolation(argv[2]);
     t.corrupt();
     t.quota();
-    std::puts("Disk KV: 6 suites passed");
+    std::puts("Disk KV: 8 suites passed");
     if (argc == 5) t.timing(argv[3], argv[4]);
     return 0;
   } catch (const std::exception& e) {

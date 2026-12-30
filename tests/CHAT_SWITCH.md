@@ -14,15 +14,15 @@ These are individual cold and return measurements on a Windows RX 9070 XT using 
 | DFlash | 4,133 | 4,096 | 2,296 ms | 160 ms |
 | DFlash | 12,605 | 12,544 | 6,775 ms | 195 ms |
 
-Cold and restored runs matched all 202,048 first-step FP32 logits bit for bit and the six generated token IDs. The test also covers appended text, a return after a short request, a hot continuation containing generated tokens, and a one-token edit near the start that must miss.
+Cold and restored runs matched all 202,048 first-step FP32 logits bit for bit and the six generated token IDs. The test also covers appended text, a return after a short request, a hot continuation containing generated tokens, and a one-token edit near the start that must miss. For this comparison, `check_chat_switch` selects `EngineConfig::cold_prefix_only`. Its switch and restart checks use only checkpoints produced by uninterrupted page prefill.
 
 ## What is cached
 
-The live model keeps one active GPU cache. When a different prompt needs its pages, the engine saves the full-attention keys, values and scales in their native layout. It pairs these with the sliding attention and optional draft windows from the same prompt boundary. Complete 256-token prefill pages can be replayed, leaving at least one prompt token to compute the next output. Generated tokens and short prefill tails can use different arithmetic. The engine retains an earlier complete prefix if needed and recomputes the rest on return.
+The live model keeps one active GPU cache. On a switch, the engine saves full-attention keys, values and scales in their native layout, paired with the sliding window at a committed 256-token boundary. Normal serving includes pages completed by short turns, decode and verification. A return must leave at least one prompt token for logits. Appending text can therefore reuse a full page that ended at the previous prompt length. Short batches and generated tokens can round differently from a cold prefill.
 
-The least recently used inactive conversations are discarded first. The default budget of 2,304 MiB covers inactive snapshots. The live checkpoint, an earlier aligned window during a hot continuation and temporary transfers can require additional RAM. Repeated returns can retain a copy of the active full-attention pages if they fit. Allocation pressure, an oversized entry or missing draft state can result in a cold prefill. The cache does not create conversation files. Image requests and sessions with strict memory admission use the existing live cache.
+The default 2,304 MiB RAM budget covers inactive snapshots, with least recently used entries evicted first. The live checkpoint, an earlier prompt window and temporary transfers can require additional RAM. A missing draft window still allows target reuse. DFlash can propose again after 2,048 contiguous new rows have been injected. Image requests and sessions with strict memory admission use the existing live cache.
 
-Use `--context-cache-mib N` when starting the server to change the budget in MiB. Zero disables inactive snapshots. Changing model IDs destroys the session, even when both entries use the same GGUF with different patches.
+Use `--context-cache-mib N` to change the RAM budget. Zero disables the RAM tier. With `--kv-cache-dir` enabled, hot checkpoints are persisted on a switch. Cold checkpoints are written on RAM eviction or session shutdown. Disk storage is limited by `--kv-cache-mib`. Changing model IDs destroys the resident session. The disk cache separates model, patch and configured draft identities and keeps live page variants separate from cold pages.
 
 ## Run the comparison
 

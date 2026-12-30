@@ -34,8 +34,9 @@ struct PrefixSnapshot {
   std::vector<ImageSpan> image_spans;
   std::vector<uint16_t> slide_k, slide_v;
   std::vector<std::vector<uint16_t>> draft_k, draft_v;
-  bool replayable = false; // Only uninterrupted, page-aligned prompt prefill.
+  bool replayable = false; // Cold-prefill arithmetic, independent of snapshot validity.
   std::unique_ptr<uint8_t[]> full;
+  bool valid_windows() const;
   size_t full_bytes() const { return size_t(aligned_pos / disk_kv::tokens) * disk_kv::page_bytes; }
   size_t host_bytes() const;
 };
@@ -55,8 +56,9 @@ public:
   const Stats& stats() const;
   bool fits(const PrefixSnapshot& snapshot) const noexcept;
   bool save(const PrefixSnapshot& snapshot) noexcept;
-  PrefixSnapshot load(const std::vector<int>& prompt, int longer_than, bool need_draft,
-                      uint64_t* bytes_read = nullptr) noexcept;
+  // Prefer draft KV on equal-length hits. A longer target-only prefix always wins.
+  PrefixSnapshot load(const std::vector<int>& prompt, int longer_than, bool prefer_draft,
+                      uint64_t* bytes_read = nullptr, bool cold_only = false) noexcept;
 private:
   DiskKVCache();
   std::unique_ptr<disk_kv::Store> impl_;

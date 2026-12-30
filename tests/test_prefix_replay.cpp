@@ -22,7 +22,8 @@
 
 namespace rdna4 {
 double now_ms() { return 1; }
-MemStats query_mem_stats() { return {}; }
+MemStats simulated_memory;
+MemStats query_mem_stats() { return simulated_memory; }
 void print_mem_stats(const char*) {}
 }
 
@@ -32,8 +33,26 @@ namespace rdna4 { using namespace ::rdna4; }
 #include "draft.h"
 
 #define CHECK(c) do { if (!(c)) throw std::runtime_error("line " + std::to_string(__LINE__) + ": " #c); } while (0)
+// With stub device pointers, tag each physical sliding slot by its absolute
+// input row. The staged upload width includes all rejected verification rows.
+std::array<uint16_t,rdna4::WINP> target_rows;
+hipError_t replay_upload(const void* src, size_t n, hipMemcpyKind kind) {
+  static int pos;
+  if (kind == hipMemcpyHostToDevice) {
+    if (n == sizeof(int)) pos = *static_cast<const int*>(src);
+    else if (n % (rdna4::H * sizeof(float)) == 0) {
+      const int count = int(n / (rdna4::H * sizeof(float)));
+      for (int i=pos; i<pos+count; ++i) target_rows[i % rdna4::WINP] = uint16_t(i+1);
+    }
+  }
+  return hipSuccess;
+}
 hipError_t replay_copy(void* dst, const void* src, size_t n) {
   if (dst && src) std::memcpy(dst, src, n);
+  else if (n == 2 * rdna4::disk_kv::slide_words) {
+    if (dst) std::memcpy(dst, target_rows.data(), sizeof(target_rows));
+    if (src) std::memcpy(target_rows.data(), src, sizeof(target_rows));
+  }
   return hipSuccess;
 }
 #define hipFree(...) hipSuccess
@@ -52,7 +71,7 @@ hipError_t replay_copy(void* dst, const void* src, size_t n) {
 #define hipGraphExecDestroy(...) hipSuccess
 #define hipGraphLaunch(...) hipSuccess
 #define hipMemsetAsync(...) hipSuccess
-#define hipMemcpyAsync(...) hipSuccess
+#define hipMemcpyAsync(dst,src,n,kind,stream) replay_upload(src,n,kind)
 #define hipModuleGetFunction(...) hipSuccess
 #define hipModuleLaunchKernel(...) hipSuccess
 #define hipModuleUnload(...) hipSuccess
@@ -71,13 +90,21 @@ hipError_t replay_copy(void* dst, const void* src, size_t n) {
 // Shadow the draft ring with absolute positions so gaps and stale wraps fail
 // independently of the engine's high-water accounting.
 std::vector<int> draft_rows(2064, -1);
+int draft_proposals = 0;
 namespace rdna4 {
 DFlashDraft::~DFlashDraft() = default;
-bool DFlashDraft::load(Engine&,const std::string&,std::string*) { return false; }
+bool DFlashDraft::load(Engine&,const std::string& path,std::string*) {
+  CHECK(path == "fixture-draft");
+  std::fill(draft_rows.begin(),draft_rows.end(),-1);
+  ready_ = true;
+  return true;
+}
 void DFlashDraft::inject(Engine&,int p,int n) {
   for (int i=p; i<p+n; ++i) draft_rows[i % 2064] = i;
 }
 void DFlashDraft::propose(Engine&,int,int p,int ids[15]) {
+  for (int i=std::max(0,p-WIN); i<p; ++i) CHECK(draft_rows[i % 2064] == i);
+  ++draft_proposals;
   for (int i=p; i<p+16; ++i) draft_rows[i % 2064] = -2;
   std::fill_n(ids,15,2);
 }
@@ -108,6 +135,9 @@ struct Fixture {
   std::vector<uint8_t> full, slide;
   Engine e;
   Fixture(bool draft = false) {
+    target_rows.fill(0);
+    simulated_memory = {};
+    draft_proposals = 0;
     e.cfg_.use_graphs = e.cfg_.use_spec = false;
     e.cfg_.context_cache_mib = 0;
     e.kv_.max_pages = e.cfg_.max_ctx / PAGE_TOKENS;
@@ -133,19 +163,19 @@ struct Fixture {
 
   // Give transfer_full_prefix and the sliding-ring helpers real CPU buffers.
   // The simulated kernels leave this known bit pattern in every plane.
-  void disk(const std::filesystem::path& dir, int ram_mib, uint8_t pattern) {
+  void disk(const std::filesystem::path& dir, int ram_mib, uint8_t pattern, int tokens = 1024) {
     auto model = (dir / "fixture.gguf").string();
     if (!std::filesystem::exists(model)) std::ofstream(model) << "GGUF fixture";
     e.cfg_.context_cache_mib = ram_mib;
     e.disk_cache_ = DiskKVCache::open(dir.string(), 768, {model, {}, e.draft_ ? model : ""});
     CHECK(e.disk_cache_);
-    full.assign(4 * KVPool::bytes_per_page_all(), pattern);
+    full.assign((tokens / PAGE_TOKENS) * KVPool::bytes_per_page_all(), pattern);
     auto* p = full.data();
     for (int i=0; i<FULL_LAYERS; ++i) {
-      e.kv_.full_k[i] = reinterpret_cast<int8_t*>(p); p += 1024 * KV_DIM;
-      e.kv_.full_v[i] = reinterpret_cast<int8_t*>(p); p += 1024 * KV_DIM;
-      e.kv_.full_ks[i] = reinterpret_cast<_Float16*>(p); p += 1024 * KVH * 2;
-      e.kv_.full_vs[i] = reinterpret_cast<_Float16*>(p); p += 1024 * KVH * 2;
+      e.kv_.full_k[i] = reinterpret_cast<int8_t*>(p); p += tokens * KV_DIM;
+      e.kv_.full_v[i] = reinterpret_cast<int8_t*>(p); p += tokens * KV_DIM;
+      e.kv_.full_ks[i] = reinterpret_cast<_Float16*>(p); p += tokens * KVH * 2;
+      e.kv_.full_vs[i] = reinterpret_cast<_Float16*>(p); p += tokens * KVH * 2;
     }
     CHECK(p == full.data() + full.size());
     slide.assign(4 * disk_kv::slide_words, pattern + 1);
@@ -169,7 +199,8 @@ struct Fixture {
     committed.insert(committed.end(),gen.out_ids.begin(),gen.out_ids.end()-1);
     CHECK(e.resident_ids_ == committed);
     if (e.draft_) {
-      for (int i=std::max(0,e.pos_-WIN);i<e.pos_;++i) CHECK(draft_rows[i%2064] == i);
+      const int first = std::max({0, e.pos_-WIN, e.draft_writes_.end - 2064});
+      for (int i=first;i<e.pos_;++i) CHECK(draft_rows[i%2064] == i);
     }
     return gen;
   }
@@ -195,12 +226,79 @@ int run_cases() {
     catch (const std::exception& e) { ++failed; std::fprintf(stderr,"FAIL %s: %s\n",name,e.what()); }
   };
   for (bool draft : {false,true}) {
-    test("disk shutdown, cold restart and earlier hot anchor", [=] {
+    test("hot decode growth, RAM eviction and disk restart", [=] {
+      CacheDir dir;
+      IDs chat(1024,3);
+      {
+        Fixture f(draft);
+        f.disk(dir.path, 384, 71, 4096);
+        CHECK(f.run(chat,true).cached_tokens == 0);
+        for (int end : {2048,3072,4096}) {
+          chat.resize(end - 8,4);
+          // The last eight inputs complete the page in decode. The ninth
+          // output is pending. verify16 also writes eight uncommitted rows.
+          if (draft && end == 4096) {
+            f.e.cfg_.use_spec = true;
+            std::fill_n(f.picks,16,2);
+          }
+          auto gen = f.run(chat,true,9);
+          CHECK(gen.cached_tokens == end - 1024 && f.e.pos_ == end);
+          CHECK(f.e.ckpt_.aligned_pos == end && !f.e.ckpt_.replayable);
+          CHECK(f.e.ckpt_.prefix_ids == f.e.resident_ids_ && f.e.ckpt_.valid_windows());
+          if (f.e.cfg_.use_spec) CHECK(gen.spec_accepted > 0 && f.e.target_writes_.end == end + 8);
+          chat = f.e.resident_ids_;
+        }
+        CHECK(f.run(IDs(32,6),true).cached_tokens == 0);
+        CHECK(!f.e.inactive_.empty() && f.e.inactive_.front().aligned_pos == 4096);
+        CHECK(f.e.disk_cache_->stats().pages_written == 16 && dir.tips() > 0);
+        chat.resize(4096+50,5);
+        // Prove the RAM hit without giving it a disk fallback.
+        f.e.disk_cache_.reset();
+        std::fill(f.full.begin(),f.full.end(),0);
+        std::fill(f.slide.begin(),f.slide.end(),0);
+        CHECK(f.run(chat,true).cached_tokens == 4096);
+        CHECK(std::all_of(f.full.begin(),f.full.end(),[](auto b){return b == 71;}));
+        CHECK(std::all_of(f.slide.begin(),f.slide.end(),[](auto b){return b == 72;}));
+      }
+      Fixture f(draft);
+      f.disk(dir.path, 0, 0, 4096);
+      int computed = -1;
+      auto hit = f.run(chat,true,1,[&](int,int,int cached,int rows,double) {
+        CHECK(cached == 4096);
+        computed = rows;
+        return true;
+      });
+      CHECK(hit.cached_tokens == 4096 && computed == 50 && !f.e.ckpt_.replayable);
+      CHECK(std::all_of(f.full.begin(),f.full.end(),[](auto b){return b == 71;}));
+      CHECK(std::all_of(f.slide.begin(),f.slide.end(),[](auto b){return b == 72;}));
+      CHECK(f.e.ckpt_.draft_k.empty() == !draft);
+    });
+    test("decode passes two boundaries before the next hot prefill", [=] {
+      Fixture f(draft);
+      f.e.cfg_.context_cache_mib = 384;
+      uint32_t state = 715;
+      auto gen = f.run(IDs(1000,3),true,301,{},[&](int) {
+        state = state * 1664525u + 1013904223u;
+        f.picks[0] = int(state >> 29);
+        return true;
+      });
+      CHECK(gen.out_ids.size() == 301 && f.e.pos_ == 1300 && f.e.ckpt_.aligned_pos == 1280);
+      auto chat = f.e.resident_ids_;
+      chat.resize(1350,5);
+      CHECK(f.run(chat,true).cached_tokens == 1300 && f.e.ckpt_.aligned_pos == 1280);
+      for (int n = 1400; n < 2100; n += 50) {
+        chat.resize(n,6);
+        CHECK(f.run(chat,true).cached_tokens == n-50);
+        CHECK(f.e.ckpt_.aligned_pos == n/PAGE_TOKENS*PAGE_TOKENS);
+      }
+    });
+    test("cold comparison mode retains earlier prefill anchor", [=] {
       CacheDir dir;
       IDs a(1025,3), more = a;
       more.resize(1600,4);
       {
         Fixture f(draft);
+        f.e.cfg_.cold_prefix_only = true;
         f.disk(dir.path, 0, 71);
         CHECK(f.run(a,true).cached_tokens == 0);
         CHECK(f.run(more,true).cached_tokens == 1025);
@@ -209,6 +307,7 @@ int run_cases() {
       }
       CHECK(dir.tips() == 1);
       Fixture f(draft);
+      f.e.cfg_.cold_prefix_only = true;
       f.disk(dir.path, 0, 0);
       int progress = -1;
       auto hit = f.run(a,true,1,[&](int, int, int cached, int, double) {
@@ -295,6 +394,154 @@ int run_cases() {
       CHECK(f.run(a,true).cached_tokens == 0);
     });
   }
+  for (int count : {5,13}) test("speculative writes straddle 4096", [=] {
+    Fixture f(true);
+    f.e.cfg_.context_cache_mib = 384;
+    f.e.cfg_.use_spec = true;
+    std::fill_n(f.picks,16,2);
+    auto gen = f.run(IDs(4088,3),true,count);
+    CHECK(gen.spec_accepted > 0 && f.e.target_writes_.end == 4104 && f.e.draft_writes_.end == 4104);
+    const int boundary = count == 5 ? 3840 : 4096;
+    const auto& s = f.e.ckpt_;
+    CHECK(s.aligned_pos == boundary && int(s.prefix_ids.size()) == boundary);
+    for (int i=boundary-WIN; i<boundary; ++i) {
+      CHECK(s.slide_k.at(i%WINP) == i+1 && s.slide_v.at(i%WINP) == i+1);
+      CHECK(s.draft_k.at(0).at(i%2064) == i);
+    }
+    auto next = f.e.resident_ids_;
+    next.resize(4150,5);
+    f.run(IDs(32,6),true);
+    CHECK(f.run(next,true).cached_tokens == boundary);
+    for (int i=4150-WIN; i<4150; ++i) CHECK(target_rows[i%WINP] == i+1);
+  });
+  test("shutdown persists a live hot prefix without a chat switch", [] {
+    CacheDir dir;
+    IDs a(1025,3);
+    {
+      Fixture f;
+      f.disk(dir.path, 384, 81, 1536);
+      f.run(a,true);
+      a.resize(1600,4);
+      CHECK(f.run(a,true).cached_tokens == 1025 && !dir.tips());
+      CHECK(f.e.ckpt_.aligned_pos == 1536 && !f.e.ckpt_.replayable);
+      f.e.shutdown();
+      CHECK(dir.tips() == 1);
+    }
+    Fixture f;
+    f.disk(dir.path, 0, 0, 1536);
+    CHECK(f.run(a,true).cached_tokens == 1536 && f.full.back() == 81 && f.slide.back() == 82);
+  });
+  test("rewind drops a decoded page before rewriting it", [] {
+    Fixture f(true);
+    f.e.cfg_.context_cache_mib = 384;
+    GenRequest req;
+    req.prompt_ids = IDs(4080,3);
+    req.max_new = 37;
+    bool rewound = false;
+    req.on_rewind = [&](size_t keep) {
+      CHECK(keep == 1 && f.e.pos_ == 4080 && f.e.ckpt_.aligned_pos == 3840);
+      rewound = true;
+    };
+    req.on_token = [&](int) { return !rewound; };
+    auto gen = f.e.generate(req);
+    CHECK(gen.escapes == 1 && rewound && f.e.pos_ == 4081 && f.e.ckpt_.aligned_pos == 3840);
+  });
+  for (int ram : {0,384}) for (bool shed_again : {false,true}) {
+    test("target-only snapshot survives a short-chat DFlash reload", [=] {
+      CacheDir dir;
+      Fixture f(true);
+      f.disk(dir.path, ram, 31, 6144);
+      f.e.cfg_.draft_path = "fixture-draft";
+      IDs chat(1025,3);
+      f.run(chat,true);
+      f.e.shed_draft();
+      chat.resize(4096,4);
+      CHECK(f.run(chat,true).cached_tokens == 1025);
+      CHECK(!f.e.has_draft() && f.e.ckpt_.aligned_pos == 4096 && f.e.ckpt_.draft_k.empty());
+      // Allow the real prepare_kv/maybe_reload_draft path to reload on the short request.
+      f.e.draft_reload_after_ms_ = 0;
+      simulated_memory.dxgi_ok = true;
+      simulated_memory.vram_local_budget = 4ull << 30;
+      CHECK(f.run(IDs(32,6),true).cached_tokens == 0 && f.e.has_draft());
+      CHECK(f.e.inactive_.empty() == !ram);
+      if (ram) f.e.disk_cache_.reset();
+      if (shed_again) simulated_memory.vram_local_budget = 0;
+      f.e.cfg_.use_spec = true;
+      chat.resize(4096+50,5);
+      CHECK(f.run(chat,true,5).cached_tokens == 4096);
+      CHECK(f.e.has_draft() != shed_again && f.e.pos_ == 4150 && !draft_proposals);
+      if (shed_again) return;
+      CHECK(!f.e.draft_writes_.retains(4150,WIN,2064));
+      chat = f.e.resident_ids_;
+      chat.resize(6143,6);
+      CHECK(f.run(chat,true).cached_tokens == 4150 && f.e.ckpt_.draft_k.empty());
+      CHECK(!f.e.draft_writes_.retains(6143,WIN,2064));
+      chat.push_back(5);
+      CHECK(f.run(chat,true).cached_tokens == 6143);
+      CHECK(f.e.draft_writes_.retains(6144,WIN,2064) && !f.e.ckpt_.draft_k.empty());
+      chat.push_back(7);
+      std::fill_n(f.picks,16,2);
+      CHECK(f.run(chat,true,9).cached_tokens == 6144 && draft_proposals > 0);
+    });
+  }
+  test("production lengths and 10-token eviction", [] {
+    // This large case exercises selection, shrink and growth with stub device
+    // pointers. The 4096 cases above check every byte in real host buffers.
+    Fixture f;
+    f.e.cfg_.context_cache_mib = 2304;
+    IDs a(61441,3);
+    f.run(a,true);
+    CHECK(f.e.ckpt_.aligned_pos == 61440);
+    for (int n : {100000,144640,158976,184500}) {
+      const auto before = int(a.size());
+      a.resize(n,4);
+      CHECK(f.run(a,true).cached_tokens == before);
+    }
+    CHECK(f.e.ckpt_.aligned_pos == 184320);
+    CHECK(f.run(IDs(10,6),true).cached_tokens == 0 && f.e.kv_.cap_pages == 64);
+    // The incident reported 61,440 cached plus 123,450 newly computed.
+    a.resize(61440+123450,5);
+    int computed = -1;
+    auto resumed = f.run(a,true,1,[&](int,int,int,int rows,double) {
+      computed = rows;
+      return true;
+    });
+    CHECK(resumed.cached_tokens == 184320 && computed == 570);
+    std::printf("Production replay: prompt=%d cached=%d computed=%d\n",
+                resumed.prompt_tokens, resumed.cached_tokens, computed);
+  });
+  test("draft reload during a hot continuation keeps target KV", [] {
+    Fixture f(true);
+    f.e.cfg_.context_cache_mib = 384;
+    f.e.cfg_.draft_path = "fixture-draft";
+    f.e.shed_draft();
+    IDs a(4097,3);
+    f.run(a,true);
+    simulated_memory.dxgi_ok = true;
+    simulated_memory.vram_local_budget = 4ull << 30;
+    f.e.draft_reload_after_ms_ = 0;
+    f.e.cfg_.use_spec = true;
+    a.resize(4147,4);
+    CHECK(f.run(a,true,5).cached_tokens == 4097 && f.e.has_draft());
+    CHECK(f.e.pos_ == 4151 && !draft_proposals && !f.e.draft_writes_.retains(4151,WIN,2064));
+  });
+  test("a longer disk hit beats an earlier RAM checkpoint", [] {
+    CacheDir dir;
+    IDs a(1025,3);
+    {
+      Fixture f;
+      f.disk(dir.path, 0, 54, 4096);
+      f.run(a,true);
+      a.resize(4097,4);
+      CHECK(f.run(a,true).cached_tokens == 1025);
+    }
+    Fixture f;
+    f.disk(dir.path, 384, 11, 4096);
+    f.run(IDs(1025,3),true);
+    f.run(IDs(32,6),true);
+    CHECK(f.e.inactive_.size() == 1 && f.e.inactive_.front().aligned_pos == 1024);
+    CHECK(f.run(a,true).cached_tokens == 4096 && f.full.back() == 54 && f.slide.back() == 55);
+  });
   test("disk write-back only on RAM eviction and model unload", [] {
     CacheDir dir;
     IDs a(1025,3), b(1025,4), c(1025,5);

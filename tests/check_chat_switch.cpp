@@ -208,6 +208,9 @@ void check_long(Engine& engine, const Tokenizer& tok, int n) {
 int main(int argc, char** argv) {
   try {
     EngineConfig config;
+    // This diagnostic compares every first-step logit to cold prefill,
+    // including continuations containing previously decoded tokens.
+    config.cold_prefix_only = true;
     config.model_dir.clear();
     config.hsaco_path.clear();
     int tokens = 4096, long_tokens = 0;

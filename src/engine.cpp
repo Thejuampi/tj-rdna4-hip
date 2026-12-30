@@ -499,6 +499,7 @@ void Engine::launch_timed(int bucket, const char* name, int gx, int gy, int gz, 
 
 void Engine::reset() {
   pos_ = 0;
+  last_prompt_ = 0;
   resident_ids_.clear();
   resident_spans_.clear();
   target_writes_ = draft_writes_ = {};
@@ -507,12 +508,13 @@ void Engine::reset() {
 void Engine::forget_live_checkpoint() {
   ckpt_ = {};
   replay_anchor_ = {};
+  last_prompt_ = 0;
 }
 
 // Raw diagnostics can bypass generate() and overwrite the device prefix
 // before shutdown. Never persist such rows under the previous request's IDs.
 void Engine::guard_prefix_write(int pos0) {
-  if (disk_cache_ && (pos0 < ckpt_.aligned_pos || pos0 < replay_anchor_.aligned_pos)) {
+  if (pos0 < ckpt_.aligned_pos || pos0 < replay_anchor_.aligned_pos) {
     forget_live_checkpoint();
     reset();
   }
@@ -554,14 +556,18 @@ bool Engine::transfer_full_prefix(PrefixSnapshot& s, bool restore) {
   return size_t(cursor - s.full.get()) == s.full_bytes();
 }
 
-PrefixSnapshot Engine::take_prefix(const std::vector<int>& prompt, int longer_than, bool need_draft) {
+PrefixSnapshot Engine::take_prefix(const std::vector<int>& prompt, int longer_than, bool prefer_draft) {
   auto best = inactive_.end();
   for (auto it = inactive_.begin(); it != inactive_.end(); ++it) {
     if (it->aligned_pos <= longer_than || size_t(it->aligned_pos) >= prompt.size()) continue;
-    if (need_draft && (it->draft_k.empty() || it->draft_v.empty())) continue;
+    if (cfg_.cold_prefix_only && !it->replayable) continue;
+    if (best != inactive_.end()) {
+      if (it->aligned_pos < best->aligned_pos) continue;
+      const bool better_draft = prefer_draft && best->draft_k.empty() && !it->draft_k.empty();
+      if (it->aligned_pos == best->aligned_pos && !better_draft) continue;
+    }
     if (!checkpoint_matches(*it, prompt, {})) continue;
     best = it;
-    longer_than = it->aligned_pos;
   }
   if (best == inactive_.end()) return {};
   auto result = std::move(*best);
@@ -570,18 +576,33 @@ PrefixSnapshot Engine::take_prefix(const std::vector<int>& prompt, int longer_th
 }
 
 // Called just before a different prompt can overwrite the live full KV.
-// The sliding and draft rings were captured at exactly the same boundary.
 void Engine::archive_prefix(bool flush) {
-  auto& s = ckpt_.replayable ? ckpt_ : replay_anchor_;
-  if (!s.replayable || !s.image_spans.empty() || !resident_spans_.empty() ||
-      !checkpoint_matches(s, resident_ids_, {})) return;
+  if (!resident_spans_.empty()) return;
+  // A checkpoint including the last prompt token cannot serve an identical
+  // retry. Keep its shorter prompt boundary too, with the newest entry MRU.
+  const bool retry = last_prompt_ > 0 && ckpt_.aligned_pos >= last_prompt_ &&
+                     replay_anchor_.aligned_pos > 0 && replay_anchor_.aligned_pos < last_prompt_;
+  bool saved_retry = false;
+  if (retry) {
+    const bool both_fit = replay_anchor_.host_bytes() + ckpt_.host_bytes() <=
+                          (size_t(cfg_.context_cache_mib) << 20);
+    saved_retry = archive_snapshot(replay_anchor_, flush || !both_fit);
+  }
+  if (!archive_snapshot(ckpt_, flush) && !saved_retry) archive_snapshot(replay_anchor_, flush);
+}
+
+bool Engine::archive_snapshot(PrefixSnapshot& s, bool flush) {
+  if (s.aligned_pos <= 0 || s.aligned_pos > pos_ || s.aligned_pos % PAGE_TOKENS || !s.image_spans.empty() ||
+      !resident_spans_.empty() || !s.valid_windows() || !checkpoint_matches(s, resident_ids_, {}) ||
+      (cfg_.cold_prefix_only && !s.replayable)) return false;
   const size_t budget = size_t(cfg_.context_cache_mib) << 20;
   const size_t bytes = s.host_bytes();
-  // A snapshot too large for RAM (including a zero RAM budget) is an
-  // immediate eviction. Otherwise the active and inactive chats stay in RAM.
-  const bool to_disk = flush || bytes > budget;
-  if (to_disk && (!disk_cache_ || !disk_cache_->fits(s))) return;
-  if (!to_disk) {
+  const bool keep = !flush && bytes <= budget;
+  // Persist hot progress on a switch even when the RAM mirror fits. Cold
+  // prefill entries retain the existing write-back policy.
+  const bool persist = disk_cache_ && (!keep || !s.replayable) && disk_cache_->fits(s);
+  if (!keep && !persist) return false;
+  if (keep) {
     size_t used = inactive_bytes();
     while (used > budget - bytes) {
       used -= inactive_.back().host_bytes();
@@ -594,18 +615,21 @@ void Engine::archive_prefix(bool flush) {
       const auto mem = query_mem_stats();
       // File-backed model pages can be reclaimed. Bound private allocations
       // by system commit as well as the per-engine cache budget.
-      if (mem.ram_ok && mem.ram_avail_commit_bytes < bytes + (512ull << 20)) return;
+      if (mem.ram_ok && mem.ram_avail_commit_bytes < bytes + (512ull << 20)) return false;
       s.full = std::make_unique_for_overwrite<uint8_t[]>(s.full_bytes());
       if (!transfer_full_prefix(s, false)) {
         s.full.reset();
-        return;
+        return false;
       }
     }
-    if (to_disk) disk_cache_->save(s);
-    else inactive_.push_front(std::move(s));
+    const bool saved = persist && disk_cache_->save(s);
+    if (keep) inactive_.push_front(std::move(s));
+    else s.full.reset(); // Release a disk-only retry before staging the latest prefix.
+    return saved || keep;
   } catch (const std::bad_alloc&) {
     // A cache miss is preferable to failing a request under memory pressure.
     s.full.reset();
+    return false;
   }
 }
 
@@ -1820,6 +1844,7 @@ GenResult Engine::generate(const GenRequest& req) {
   const double prepare_start = now_ms();
   const bool chat_cache = (cfg_.context_cache_mib > 0 || disk_cache_) && !cfg_.strict_memory &&
                           cfg_.max_t == PAGE_TOKENS && !mixed;
+  const bool live_cache = chat_cache && !cfg_.cold_prefix_only;
 
   // Level 1: Hot resident KV reuse (exact within ring slack)
   int lcp = 0;
@@ -1844,29 +1869,32 @@ GenResult Engine::generate(const GenRequest& req) {
   // Before the first wrap, even a rewind deeper than the ring's slack
   // is safe. After wrap, count physical writes including rejected proposals.
   bool hot = lcp > 0 && target_writes_.retains(lcp, WIN, WINP) &&
-      (!draft_on || draft_writes_.retains(lcp, WIN, draft_ring));
+      (live_cache || !draft_on || draft_writes_.retains(lcp, WIN, draft_ring));
   auto usable = [&](const PrefixSnapshot& s) {
-    return s.aligned_pos > 0 && s.aligned_pos < P &&
-           (!draft_on || (!s.draft_k.empty() && !s.draft_v.empty())) &&
+    return s.aligned_pos > 0 && s.aligned_pos < P && s.valid_windows() &&
+           (live_cache || !draft_on || !s.draft_k.empty()) &&
            checkpoint_matches(s, prompt, req.image_spans);
   };
   bool use_live = !hot && usable(ckpt_);
   // An edit can invalidate the newest snapshot while its earlier aligned
   // anchor still matches. Both reference the same untouched full KV pages.
-  if (!hot && !use_live && chat_cache && usable(replay_anchor_)) {
-    ckpt_ = std::move(replay_anchor_);
-    replay_anchor_ = {};
-    use_live = true;
-  }
+  const bool use_anchor = !hot && !use_live && chat_cache && usable(replay_anchor_);
   PrefixSnapshot incoming;
   uint64_t disk_bytes = 0;
   double disk_start = 0;
   if (chat_cache && req.external && (!inactive_.empty() || disk_cache_)) {
-    const int local = hot ? lcp : (use_live ? ckpt_.aligned_pos : 0);
+    int local = hot ? lcp : 0;
+    if (use_live) local = ckpt_.aligned_pos;
+    if (use_anchor) local = replay_anchor_.aligned_pos;
     incoming = take_prefix(prompt, local, draft_on);
-    if (!incoming.full && disk_cache_ && local < (P - 1) / PAGE_TOKENS * PAGE_TOKENS) {
+    const int floor = std::max(local, incoming.aligned_pos);
+    if (disk_cache_ && floor < (P - 1) / PAGE_TOKENS * PAGE_TOKENS) {
       disk_start = now_ms();
-      incoming = disk_cache_->load(prompt, local, draft_on, &disk_bytes);
+      auto disk = disk_cache_->load(prompt, floor, draft_on, &disk_bytes, cfg_.cold_prefix_only);
+      if (disk.full) {
+        if (incoming.full) inactive_.push_front(std::move(incoming));
+        incoming = std::move(disk);
+      }
     }
     if (incoming.full) hot = use_live = false;
   }
@@ -1875,13 +1903,21 @@ GenResult Engine::generate(const GenRequest& req) {
   if (hot) {
     cached = lcp;
     if (lcp < ckpt_.aligned_pos || lcp < replay_anchor_.aligned_pos) {
-      if (chat_cache && lcp < (ckpt_.replayable ? ckpt_.aligned_pos : replay_anchor_.aligned_pos))
-        archive_prefix();
+      // Recomputing the final logit of the identical aligned prompt will
+      // immediately recreate this page. Avoid duplicating it on every retry.
+      const bool same = ckpt_.aligned_pos == P && lcp == P - 1 &&
+                        resident_ids_.size() >= prompt.size() && resident_ids_[lcp] == prompt[lcp];
+      if (chat_cache && !same) archive_snapshot(ckpt_, false);
       ckpt_ = {};
       if (lcp < replay_anchor_.aligned_pos) replay_anchor_ = {};
     }
     resident_ids_.resize(lcp);
     pos_ = lcp;
+  } else if (use_anchor && !incoming.full) {
+    archive_snapshot(ckpt_, false);
+    ckpt_ = std::move(replay_anchor_);
+    replay_anchor_ = {};
+    use_live = true;
   } else if (!use_live) {
     // Save before shrinking, reusing, or overwriting any page of the outgoing chat.
     if (chat_cache) archive_prefix();
@@ -1892,20 +1928,14 @@ GenResult Engine::generate(const GenRequest& req) {
   }
 
   prepare_kv(P + std::min(max_new, 1024), !draft_on);
-  // A newly loaded draft has no resident ring. Rebuild it if the prefix lacks draft KV.
-  if (!draft_on && draft_ && (hot || (use_live && (ckpt_.draft_k.empty() || ckpt_.draft_v.empty())))) {
-    hot = use_live = false;
-    cached = 0;
-    reset();
-    forget_live_checkpoint();
-  }
+  // A reload has no old draft rows. A conservative high-water mark blocks
+  // proposals and draft snapshots until WIN new contiguous rows are injected.
+  if (hot && !draft_on && draft_ && draft_->ready()) draft_writes_ = {pos_ + draft_ring};
   if (mixed_cache) resident_spans_ = req.image_spans;
   draft_on = (draft_ && draft_->ready());
 
-  // Growth can move every full-attention pointer, and the draft may have
-  // reloaded since selection. Never restore an incomplete draft window.
-  if (incoming.full && (!draft_on || (!incoming.draft_k.empty() && !incoming.draft_v.empty())) &&
-      transfer_full_prefix(incoming, true)) {
+  // Growth can move every full-attention pointer and change draft availability.
+  if (incoming.full && transfer_full_prefix(incoming, true)) {
     // Keep a host mirror only if it fits alongside inactive chats. Repeated
     // switches then need just an upload, without re-reading the outgoing KV.
     if (inactive_bytes() + incoming.host_bytes() > (size_t(cfg_.context_cache_mib) << 20))
@@ -1917,7 +1947,8 @@ GenResult Engine::generate(const GenRequest& req) {
   if (use_live) {
     CK_HIP(hipStreamSynchronize(stream_));
     kv_.restore_sliding_from_host(ckpt_.slide_k, ckpt_.slide_v);
-    if (draft_on) draft_->restore_kv_from_host(ckpt_.draft_k, ckpt_.draft_v);
+    const bool restore_draft = draft_on && !ckpt_.draft_k.empty();
+    if (restore_draft) draft_->restore_kv_from_host(ckpt_.draft_k, ckpt_.draft_v);
     resident_ids_ = ckpt_.prefix_ids;
     cached = pos_ = ckpt_.aligned_pos;
     if (disk_bytes) {
@@ -1926,15 +1957,38 @@ GenResult Engine::generate(const GenRequest& req) {
     }
     // Only the window ending at the snapshot is guaranteed valid.
     target_writes_ = {pos_ + (WINP - WIN)};
-    draft_writes_ = {pos_ + (draft_ring - WIN)};
+    draft_writes_ = {pos_ + (restore_draft ? draft_ring - WIN : draft_ring)};
   }
+  const bool track_growth = live_cache && (req.external || last_prompt_ > 0);
+  last_prompt_ = track_growth ? P : 0;
   res.cached_tokens = cached;
   const bool replayable = chat_cache && (cached == 0 || (use_live && ckpt_.replayable));
 
-  // Aligned checkpoint boundary for external requests (multi-turn Pi tool loops!)
+  // C must leave a prompt row for logits. A later, complete page ending at
+  // or beyond P can still serve an appended turn after eviction.
   const int C = ((P - 1) / PAGE_TOKENS) * PAGE_TOKENS;
-  bool need_ckpt = req.external && C > 0 &&
+  bool need_ckpt = (req.external || track_growth) && C > 0 &&
                    (C != ckpt_.aligned_pos || !checkpoint_matches(ckpt_, prompt, req.image_spans));
+  auto capture_checkpoint = [&](int boundary, bool cold) {
+    // A verify16 batch can straddle the boundary. Test physical writes,
+    // including rejected rows, independently for the two ring capacities.
+    if (boundary <= 0 || boundary > pos_ || !target_writes_.retains(boundary, WIN, WINP)) return;
+    CK_HIP(hipStreamSynchronize(stream_));
+    if (cold) replay_anchor_ = {};
+    else if (chat_cache && ckpt_.aligned_pos > 0 &&
+             (ckpt_.replayable || (boundary >= P && ckpt_.aligned_pos < P)) &&
+             (disk_cache_ || ckpt_.host_bytes() <= (size_t(cfg_.context_cache_mib) << 20)))
+      replay_anchor_ = std::move(ckpt_);
+    ckpt_.full.reset(); // A shorter host mirror has different plane strides.
+    ckpt_.replayable = cold;
+    ckpt_.aligned_pos = boundary;
+    ckpt_.prefix_ids.assign(resident_ids_.begin(), resident_ids_.begin() + boundary);
+    ckpt_.image_spans = clip_spans(resident_spans_, boundary);
+    kv_.save_sliding_to_host(ckpt_.slide_k, ckpt_.slide_v);
+    if (draft_on && draft_writes_.retains(boundary, WIN, draft_ring))
+      draft_->save_kv_to_host(ckpt_.draft_k, ckpt_.draft_v);
+    else { ckpt_.draft_k.clear(); ckpt_.draft_v.clear(); }
+  };
 
   const auto& on_prefill = req.on_prefill;
   int last_T = 1;
@@ -1952,6 +2006,10 @@ GenResult Engine::generate(const GenRequest& req) {
 
     bool cancelled = false;
     bool skipped_draft = false;
+    if (need_ckpt && pos_ >= C) {
+      capture_checkpoint(C, false);
+      need_ckpt = false;
+    }
     while (pos_ < P) {
       int end = (need_ckpt && pos_ < C) ? C : P;
       int seg = std::min(cfg_.max_t, end - pos_);
@@ -1968,25 +2026,11 @@ GenResult Engine::generate(const GenRequest& req) {
       pos_ += seg;
       last_T = seg;
       if (need_ckpt && pos_ == C) {
-        CK_HIP(hipStreamSynchronize(stream_));
-        // A hot continuation may include decode1/verify16 or a short prompt
-        // tail. Its KV is valid locally but differs from a fresh page prefill.
-        // Retain the older cold-equivalent boundary for a future chat switch.
-        if (!replayable && ckpt_.replayable &&
-            (disk_cache_ || ckpt_.host_bytes() <= (size_t(cfg_.context_cache_mib) << 20)))
-          replay_anchor_ = std::move(ckpt_);
-        if (replayable) replay_anchor_ = {};
-        ckpt_.full.reset();
-        ckpt_.replayable = replayable;
-        ckpt_.aligned_pos = C;
-        ckpt_.prefix_ids.assign(prompt.begin(), prompt.begin() + C);
-        ckpt_.image_spans = clip_spans(req.image_spans, C);
-        kv_.save_sliding_to_host(ckpt_.slide_k, ckpt_.slide_v);
-        if (draft_on) draft_->save_kv_to_host(ckpt_.draft_k, ckpt_.draft_v);
-        else { ckpt_.draft_k.clear(); ckpt_.draft_v.clear(); }
-        skipped_draft = false; // The entire draft window at C was injected.
+        capture_checkpoint(C, replayable);
+        skipped_draft = false;
         need_ckpt = false;
       }
+      if (track_growth && pos_ == P && P % PAGE_TOKENS == 0) capture_checkpoint(P, false);
       if (!on_prefill) continue;
 
       if (pending != 0) {
@@ -2127,6 +2171,14 @@ GenResult Engine::generate(const GenRequest& req) {
       draft_writes_.record(pos_ + rows);
     }
   };
+  // Advance only after the committed input IDs and any draft injection.
+  // Exclude both the pending output and any rejected proposals.
+  auto advance_decode = [&](int rows) {
+    const int before = pos_;
+    pos_ += rows;
+    if (track_growth && pos_ / PAGE_TOKENS != before / PAGE_TOKENS)
+      capture_checkpoint(pos_ / PAGE_TOKENS * PAGE_TOKENS, false);
+  };
 
   while (cont) {
     // Invariant here: resident_ids_.size() == P + res.out_ids.size() - 1 == pos_
@@ -2150,6 +2202,11 @@ GenResult Engine::generate(const GenRequest& req) {
       res.out_ids.resize(keep);
       pos_ = new_pos;
       resident_ids_.resize(static_cast<size_t>(pos_));
+      if (ckpt_.aligned_pos > new_pos) {
+        ckpt_ = std::move(replay_anchor_);
+        replay_anchor_ = {};
+        if (ckpt_.aligned_pos > new_pos) ckpt_ = {};
+      }
       if (mixed) {
         resident_spans_ = clip_spans(resident_spans_, pos_);
         rebuild_history();
@@ -2159,7 +2216,7 @@ GenResult Engine::generate(const GenRequest& req) {
       indexed = 0;
       // During sampled recovery inject each committed row, but let the
       // gate propose only after the entire draft window is resident again.
-      if (!sampled_spec && !draft_writes_.retains(pos_, WIN, draft_ring)) draft_disabled = true;
+      if (!live_cache && !sampled_spec && !draft_writes_.retains(pos_, WIN, draft_ring)) draft_disabled = true;
       if (req.on_rewind) req.on_rewind(keep);
 
       // verify16 may have written another 15 rows beyond the committed prefix.
@@ -2205,7 +2262,7 @@ GenResult Engine::generate(const GenRequest& req) {
       if (mixed) append_history(anchor);
       int next_tok = escape_sampler->pick(logits_buf.data(), VOCAB, history, alw, avoid_tok);
       commit_rows(1);
-      pos_ += 1;
+      advance_decode(1);
       tok = next_tok;
       cont = emit_one(tok, alw != nullptr);
       continue;
@@ -2292,7 +2349,7 @@ GenResult Engine::generate(const GenRequest& req) {
             for (int j = 0; j < committed; ++j) append_history(ids16[j]);
           }
         }
-        pos_ += committed;
+        advance_decode(committed);
         // A stop, callback or sampler boundary can end on a match, before
         // the bonus row. Preserve the existing greedy accounting.
         const bool final_match = sampling && committed <= candidate.size && tok == candidate.ids[committed-1];
@@ -2325,14 +2382,14 @@ GenResult Engine::generate(const GenRequest& req) {
     commit_rows(1);
     if (can_spec) gate.observe_decode(now_ms() - t_st);
     resident_ids_.push_back(anchor);
-    pos_ += 1;
+    advance_decode(1);
     tok = next_tok;
     cont = emit_one(tok, allowed != nullptr);
   }
 
   res.decode_ms = now_ms() - t_dec0;
-  // Never carry an incomplete draft window into a subsequent request.
-  if (draft_on && (draft_disabled || !draft_writes_.retains(pos_, WIN, draft_ring))) reset();
+  // Serving can retain a complete target while the draft window warms across turns.
+  if (draft_on && (draft_disabled || (!live_cache && !draft_writes_.retains(pos_, WIN, draft_ring)))) reset();
   return res;
 }
 

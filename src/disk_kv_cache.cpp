@@ -22,6 +22,15 @@ size_t PrefixSnapshot::host_bytes() const {
   return bytes;
 }
 
+bool PrefixSnapshot::valid_windows() const {
+  if (slide_k.size() != disk_kv::slide_words || slide_v.size() != disk_kv::slide_words ||
+      draft_k.size() != draft_v.size() ||
+      (!draft_k.empty() && draft_k.size() != disk_kv::draft_layers)) return false;
+  for (size_t i = 0; i < draft_k.size(); ++i)
+    if (draft_k[i].size() != disk_kv::draft_words || draft_v[i].size() != disk_kv::draft_words) return false;
+  return true;
+}
+
 namespace disk_kv {
 namespace fs = std::filesystem;
 static_assert(std::endian::native == std::endian::little && sizeof(int) == 4);
@@ -285,6 +294,16 @@ std::vector<Hash> chain(Hash parent, const int* ids, size_t count) {
   return pages;
 }
 
+// Keep the v1 file layout and the original cold namespace. The same token
+// prefix can have different native KV after different batching/decoding paths.
+// Bind each live page to its bytes so dedup cannot splice those paths together.
+Hash live_page(const Hash& prefix, const uint8_t* bytes) {
+  Sha256 h;
+  h.field(prefix);
+  h.add(bytes, page_bytes);
+  return h.finish();
+}
+
 struct PageHeader {
   char magic[8] = "TJKVP01";
   uint32_t schema = version, index = 0;
@@ -357,14 +376,9 @@ bool rings(Snapshot& s, Visit visit) {
 }
 
 bool valid(const PrefixSnapshot& s) {
-  if (!s.replayable || !s.full || !s.image_spans.empty() || s.aligned_pos <= 0 ||
-      s.aligned_pos % tokens || s.prefix_ids.size() != size_t(s.aligned_pos) ||
-      s.slide_k.size() != slide_words || s.slide_v.size() != slide_words ||
-      s.draft_k.size() != s.draft_v.size() ||
-      (!s.draft_k.empty() && s.draft_k.size() != draft_layers)) return false;
-  for (size_t i = 0; i < s.draft_k.size(); ++i)
-    if (s.draft_k[i].size() != draft_words || s.draft_v[i].size() != draft_words) return false;
-  return true;
+  return s.full && s.image_spans.empty() && s.aligned_pos > 0 &&
+         s.aligned_pos % tokens == 0 && s.prefix_ids.size() == size_t(s.aligned_pos) &&
+         s.valid_windows();
 }
 
 // File locks serialize admission, publication, lookup and GC across engines
@@ -499,7 +513,7 @@ struct Store {
   fs::path root;
   uint64_t budget = 0;
   Handle inputs[3];
-  Hash key;
+  Hash key, live_key;
   std::vector<Tip> tips; // All namespaces count toward the same directory budget.
   fs::file_time_type indexed{};
   DiskKVCache::Stats stats;
@@ -580,19 +594,30 @@ struct Store {
     if (!valid(s) || (!s.draft_k.empty() && inputs[2].h == INVALID_HANDLE_VALUE)) return false;
     Tip tip;
     auto& h = tip.header;
-    h.model = key;
+    h.model = s.replayable ? key : live_key;
     h.aligned = uint32_t(s.aligned_pos);
     h.has_draft = !s.draft_k.empty();
     if (h.total() > budget) return false;
     tip.pages = chain(key, s.prefix_ids.data(), h.count());
     auto page = std::make_unique_for_overwrite<uint8_t[]>(page_bytes);
+    if (!s.replayable) {
+      for (size_t i = 0; i < tip.pages.size(); ++i) {
+        copy_page(s, i, page.get(), false);
+        tip.pages[i] = live_page(tip.pages[i], page.get());
+      }
+    }
+    rings(s, [&](const void* data, size_t n) {
+      h.ring_crc = crc(h.ring_crc, data, n);
+      return true;
+    });
     DirectoryLock lock(root);
     scan();
     auto path = tip_path(tip);
     bool reuse = false;
     for (auto it = tips.begin(); it != tips.end(); ++it) {
       if (it->id() != tip.id()) continue;
-      reuse = it->pages == tip.pages && it->header.model == key &&
+      reuse = it->pages == tip.pages && it->header.model == h.model &&
+              (s.replayable || it->header.ring_crc == h.ring_crc) &&
               read_tip(path, *it, s.prefix_ids.data(), nullptr, page.get());
       if (reuse) h = it->header;
       else fs::remove(path);
@@ -619,10 +644,6 @@ struct Store {
       stats.page_bytes_written += page_file_bytes;
     }
     if (!reuse) {
-      rings(s, [&](const void* data, size_t n) {
-        h.ring_crc = crc(h.ring_crc, data, n);
-        return true;
-      });
       h.manifest = tip.manifest();
       Publication write(path);
       write.write(&h, sizeof(h));
@@ -639,7 +660,8 @@ struct Store {
     return true;
   }
 
-  PrefixSnapshot load(const std::vector<int>& prompt, int floor, bool draft, uint64_t* bytes) {
+  PrefixSnapshot load(const std::vector<int>& prompt, int floor, bool prefer_draft,
+                      uint64_t* bytes, bool cold_only) {
     if (prompt.size() <= tokens) return {};
     DirectoryLock lock(root);
     if (fs::last_write_time(root / "tips") != indexed) {
@@ -649,16 +671,22 @@ struct Store {
     std::vector<Tip*> candidates;
     for (auto& t : tips) {
       const auto& h = t.header;
-      if (h.model == key && int(h.aligned) > floor && h.aligned < prompt.size() &&
-          (!draft || h.has_draft)) candidates.push_back(&t);
+      if ((h.model == key || (!cold_only && h.model == live_key)) &&
+          int(h.aligned) > floor && h.aligned < prompt.size()) candidates.push_back(&t);
     }
     if (candidates.empty()) return {};
-    std::sort(candidates.begin(), candidates.end(), [](const Tip* a, const Tip* b) {
-      return a->header.aligned > b->header.aligned;
+    std::sort(candidates.begin(), candidates.end(), [prefer_draft](const Tip* a, const Tip* b) {
+      if (a->header.aligned != b->header.aligned) return a->header.aligned > b->header.aligned;
+      if (prefer_draft && a->header.has_draft != b->header.has_draft)
+        return a->header.has_draft > b->header.has_draft;
+      return a->used > b->used;
     });
     auto expected = chain(key, prompt.data(), candidates.front()->pages.size());
     for (auto* tip : candidates) {
-      if (!std::equal(tip->pages.begin(), tip->pages.end(), expected.begin())) continue;
+      const bool cold = tip->header.model == key;
+      if (cold && !std::equal(tip->pages.begin(), tip->pages.end(), expected.begin())) continue;
+      // A live page name also depends on its payload. read_tip checks all
+      // token IDs before allocating rings or reading any full-attention page.
       PrefixSnapshot result;
       if (!read_tip(tip_path(*tip), *tip, prompt.data(), &result, nullptr)) continue;
       result.full = std::make_unique_for_overwrite<uint8_t[]>(result.full_bytes());
@@ -668,12 +696,13 @@ struct Store {
       };
       if (!read_blocks(tip->pages.size(), page_bytes, read, [&](const Block& b) noexcept {
         if (crc(0, b.data.get(), page_bytes) != b.checksum) return false;
+        if (!cold && live_page(expected[b.index], b.data.get()) != tip->pages[b.index]) return false;
         copy_page(result, b.index, b.data.get(), true);
         return true;
       })) continue;
       touch(*tip);
       if (bytes) *bytes = tip->header.total();
-      result.replayable = true;
+      result.replayable = cold;
       return result;
     }
     return {};
@@ -702,6 +731,10 @@ std::unique_ptr<DiskKVCache> DiskKVCache::open(const std::string& directory, int
     c.root = std::filesystem::absolute(directory);
     c.budget = uint64_t(mib) << 20;
     c.key = disk_kv::fingerprint(model, c.inputs);
+    disk_kv::Sha256 live;
+    live.field("TJ-KV-LIVE");
+    live.field(c.key);
+    c.live_key = live.finish();
     for (const auto* folder : {"pages", "tips"}) {
       const auto path = c.root / folder;
       std::filesystem::create_directories(path);
@@ -728,11 +761,11 @@ bool DiskKVCache::save(const PrefixSnapshot& snapshot) noexcept {
   }
 }
 
-PrefixSnapshot DiskKVCache::load(const std::vector<int>& prompt, int longer_than, bool need_draft,
-                                 uint64_t* bytes_read) noexcept {
+PrefixSnapshot DiskKVCache::load(const std::vector<int>& prompt, int longer_than, bool prefer_draft,
+                                 uint64_t* bytes_read, bool cold_only) noexcept {
   if (bytes_read) *bytes_read = 0;
   try {
-    return impl_->load(prompt, longer_than, need_draft, bytes_read);
+    return impl_->load(prompt, longer_than, prefer_draft, bytes_read, cold_only);
   } catch (const std::exception& e) {
     std::fprintf(stderr, "[KV-DISK] miss: %s\n", e.what());
     return {};

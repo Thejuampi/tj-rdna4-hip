@@ -32,6 +32,7 @@ struct EngineConfig {
   bool spec_sample = true; // --spec-sample=off keeps greedy speculation enabled
   const Tokenizer* tokenizer = nullptr; // Borrowed from the owning model session.
   bool strict_memory = false;
+  bool cold_prefix_only = false; // Diagnostic comparisons against a fresh page prefill.
   int context_cache_mib = 2304; // host memory for inactive text conversations, 0 disables
   std::string kv_cache_dir; // empty disables all persistent cache I/O
   int kv_cache_mib = 8192;
@@ -169,14 +170,16 @@ private:
   ModelWeights weights_;
   KVPool kv_;
   PrefixSnapshot ckpt_;
-  PrefixSnapshot replay_anchor_;  // last cold-equivalent prefix while the live chat advances
+  PrefixSnapshot replay_anchor_;  // earlier prompt boundary for edits and exact-prompt retries
+  int last_prompt_ = 0;
   std::list<PrefixSnapshot> inactive_;  // MRU first, scoped to this loaded model
   std::unique_ptr<DiskKVCache> disk_cache_;
   void forget_live_checkpoint();
   void guard_prefix_write(int pos0);
   size_t inactive_bytes() const;
   void archive_prefix(bool flush = false);
-  PrefixSnapshot take_prefix(const std::vector<int>& prompt, int longer_than, bool need_draft);
+  bool archive_snapshot(PrefixSnapshot& snapshot, bool flush);
+  PrefixSnapshot take_prefix(const std::vector<int>& prompt, int longer_than, bool prefer_draft);
   bool transfer_full_prefix(PrefixSnapshot& snapshot, bool restore);
   float* d_draft_feats_ = nullptr;
 

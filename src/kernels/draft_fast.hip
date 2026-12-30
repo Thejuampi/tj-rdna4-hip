@@ -494,8 +494,19 @@ __device__ __forceinline__ void step4(State& s, F4 dots, const Half4* v) {
     for (int i = 0; i < 4; ++i) {
       float b = __builtin_amdgcn_exp2f(x[i]);
       s.z += b;
+      uint2 packed = __builtin_bit_cast(uint2, v[i]);
       #pragma unroll
-      for (int d = 0; d < 4; ++d) s.y[d] += r3::keep_f32(b*float(v[i][d]));
+      for (int pair = 0; pair < 2; ++pair) {
+        uint32_t word = pair == 0 ? packed.x : packed.y;
+        float lo, hi;
+        // FP32 -0 preserves signed zero. The assembly rounds before the adds.
+        asm("v_fma_mix_f32 %0, %1, %2, neg(0) op_sel:[0,0,0] op_sel_hi:[0,1,0]"
+            : "=v"(lo) : "v"(b), "v"(word));
+        asm("v_fma_mix_f32 %0, %1, %2, neg(0) op_sel:[0,1,0] op_sel_hi:[0,1,0]"
+            : "=v"(hi) : "v"(b), "v"(word));
+        s.y[2*pair] += lo;
+        s.y[2*pair+1] += hi;
+      }
     }
   } else {
     #pragma unroll

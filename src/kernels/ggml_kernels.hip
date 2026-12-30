@@ -828,8 +828,18 @@ struct IqHalfScale {
 };
 
 template <int QT>
-__device__ __forceinline__ IqHalfScale iq_scale_r16(_Float16 bd, uint32_t s) {
-  constexpr _Float16 unit = QT == 21 ? 1.0f : QT == 18 ? 0.25f : 0.125f;
+inline constexpr _Float16 iq_scale_unit = QT == 21 ? 1.0f : QT == 18 ? 0.25f : 0.125f;
+
+template <int QT, bool ScaleLut = false>
+__device__ __forceinline__ IqHalfScale iq_scale_r16(_Float16 bd, uint32_t s,
+                                                   uint32_t lane_scale_ab = 0) {
+  if constexpr (ScaleLut) {
+    // Select alpha and bias from the same VGPR with packed FMA operand selectors.
+    auto word = __builtin_amdgcn_permlane16_var(0, lane_scale_ab, s, true, false);
+    half2v ab = __builtin_bit_cast(half2v, word);
+    return {{ab[0], ab[0]}, {ab[1], ab[1]}, {bd, bd}};
+  }
+  constexpr _Float16 unit = iq_scale_unit<QT>;
   // Encode 1024 + (2*s+1) in half, then remove the bias at the exact scale.
   _Float16 magic = __builtin_bit_cast(_Float16, (uint16_t)(0x6401u | (s << 1)));
   _Float16 a = __builtin_elementwise_fma(magic, unit, (_Float16)(-1024 * unit));
@@ -842,18 +852,23 @@ __device__ __forceinline__ uint2 nibble_mask(uint32_t n) {
   return {(bits << 15) & 0x80008000u, (bits << 13) & 0x80008000u};
 }
 
+__device__ __forceinline__ vu4 gather_iq_sign_masks(uint8_t signs, uint2 lane_masks) {
+  // SRC1[3:0] selects within each 16-lane row.
+  auto gather = [](uint32_t word, uint32_t selector) {
+    return (uint32_t)__builtin_amdgcn_permlane16_var(0, word, selector, true, false);
+  };
+  return {gather(lane_masks.x, signs), gather(lane_masks.y, signs),
+          gather(lane_masks.x, signs >> 4), gather(lane_masks.y, signs >> 4)};
+}
+
 template<bool PerLane>
 __device__ __forceinline__ half8 iq_half8_r16(IqHalfScale d, uint32_t g0, uint32_t g1,
                                               uint8_t signs, uint2 lane_masks) {
   uint32_t spread = signs | ((uint32_t)signs << 15);
   vu4 masks;
   if constexpr (PerLane) {
-    // Gather before masking row tails. SRC1[3:0] selects within each 16-lane row.
-    auto gather = [](uint32_t word, uint32_t selector) {
-      return (uint32_t)__builtin_amdgcn_permlane16_var(0, word, selector, true, false);
-    };
-    masks = {gather(lane_masks.x, signs), gather(lane_masks.y, signs),
-             gather(lane_masks.x, signs >> 4), gather(lane_masks.y, signs >> 4)};
+    // Gather before masking row tails.
+    masks = gather_iq_sign_masks(signs, lane_masks);
   }
   vu4 pairs;
   #pragma unroll
@@ -879,11 +894,11 @@ __device__ __forceinline__ half2v magic_pair(uint32_t bytes, int pair) {
 }
 
 // Decode1 alone widens each four-byte grid word to four exact half integers.
-// The 16 masks follow the magnitudes in LDS. WMMA keeps the compact byte grids.
+// Signs stay in registers. WMMA keeps the compact byte grids.
 template <int QT> struct GemvGridLds {
   static constexpr bool expand = QT == 18 || QT == 21 || QT == 22;
   static constexpr int entries = IqGridLds<QT>::WORDS;
-  static constexpr int WORDS = QT == 23 ? 256 : expand ? 2 * (entries + 16) : entries;
+  static constexpr int WORDS = QT == 23 ? 256 : expand ? 2 * entries : entries;
 
   __device__ __forceinline__ static void load(uint32_t* dst, int tid) {
     if constexpr (QT == 23) {
@@ -904,7 +919,6 @@ template <int QT> struct GemvGridLds {
         lut[i] = {__builtin_bit_cast(uint32_t, magic_pair(bytes, 0) - bias),
                   __builtin_bit_cast(uint32_t, magic_pair(bytes, 1) - bias)};
       }
-      if (tid < 16) lut[entries + tid] = nibble_mask(tid);
     } else {
       IqGridLds<QT>::load(dst, tid);
     }
@@ -1047,10 +1061,12 @@ __device__ __forceinline__ LaneBlock load_lane_r16(const uint16_t* g, int h, int
   return b;
 }
 
-template <int QT, bool Packed, bool Stream = false, bool PerLane = false, typename Fn>
+template <int QT, bool Packed, bool Stream = false, bool PerLane = false,
+          bool ScaleLut = false, typename Fn>
 __device__ __forceinline__ void lane_ib_r16(const uint16_t* g, const LaneBlock& b, int j,
                                             int z, int h, int c, const uint32_t* grid,
-                                            Fn&& fn, bool valid, uint2 lane_masks = {}) {
+                                            Fn&& fn, bool valid, uint2 lane_masks = {},
+                                            uint32_t lane_scale_ab = 0) {
   int ib = 2 * j + z;
   uint16_t pair = (uint16_t)(b.pairs[j >> 1] >> (16 * (j & 1)));
   vu4 q;
@@ -1123,11 +1139,14 @@ __device__ __forceinline__ void lane_ib_r16(const uint16_t* g, const LaneBlock& 
         uint16_t qp = (uint16_t)(b.indices[j] >> (16 * sub));
         uint32_t i0 = qp & 255u, i1 = qp >> 8;
         if constexpr (QT == 21) {
-          uint32_t high = b.high >> (8 * j + 2 * il);
+          // Share one lane shift across the stripe to free VGPRs for the scale LUT.
+          uint32_t high = ScaleLut ? (b.high >> (2 * h)) >> (8 * j + 4 * sub)
+                                   : b.high >> (8 * j + 2 * il);
           i0 |= (high & 1u) << 8;
           i1 |= (high & 2u) << 7;
           signs = (uint8_t)(pair >> (8 * sub));
-          s = (b.scales >> (4 * ib)) & 15u;
+          s = b.scales >> (4 * ib);
+          if constexpr (!ScaleLut) s &= 15u; // permlane reads only the low nibble
         } else {
           signs = iq2xs_signs_alu((b.aux[j] >> (7 * il)) & 127u);
           s = b.aux[j] >> 28;
@@ -1143,12 +1162,10 @@ __device__ __forceinline__ void lane_ib_r16(const uint16_t* g, const LaneBlock& 
       }
       _Float16 bd = __builtin_bit_cast(_Float16, b.bd);
       if constexpr (Packed) {
-        auto d = iq_scale_r16<QT>(bd, s);
+        auto d = iq_scale_r16<QT, ScaleLut>(bd, s, lane_scale_ab);
         fn(u, mask_half8(valid, iq_half8_r16<PerLane>(d, g0, g1, signs, lane_masks)));
       } else {
-        const auto* masks = reinterpret_cast<const uint2*>(grid) + GemvGridLds<QT>::entries;
-        uint2 hi = masks[signs >> 4], lo = masks[signs & 15u];
-        vu4 signed_mag = mag ^ (vu4){lo.x, lo.y, hi.x, hi.y};
+        vu4 signed_mag = mag ^ gather_iq_sign_masks(signs, lane_masks);
         float d = iq_scale_r16<QT>((float)bd, s);
         float w[8];
         // Decode1: only src0 is FP16. Select each half in place and use FP32
@@ -1595,7 +1612,11 @@ __device__ __forceinline__ void ggml_gemv_r16_sk_impl(const float* __restrict__ 
   int h = lane >> 4;
   int rb = group * (blockDim.x >> 5) + warp;
   int row = rb * 16 + c;
-  if (row >= rows) return;
+  constexpr bool per_lane = GemvGridLds<QT>::expand;
+  // R16 weights are padded to 16 rows. Keep every source lane in a tail wave
+  // active for the gathers and guard the output store below.
+  if ((per_lane ? rb * 16 : row) >= rows) return;
+  const uint2 lane_masks = per_lane ? nibble_mask(c) : uint2{};
 
   int nsb = K >> 8;
   int sb0 = (sk * nsb) / nsk;
@@ -1606,7 +1627,7 @@ __device__ __forceinline__ void ggml_gemv_r16_sk_impl(const float* __restrict__ 
   for (int sb = sb0; sb < sb1; sb++) {
     const uint16_t* sb_u16 = wrb + (int64_t)sb * N16 * 16;
     const float* xsb = x + (sb << 8);
-    for_each_u_r16<QT, false, false, true>(sb_u16, 0, 16, h, c, grid_lds, [&](int u, const float wv[8]) {
+    for_each_u_r16<QT, false, false, true, false, per_lane>(sb_u16, 0, 16, h, c, grid_lds, [&](int u, const float wv[8]) {
       int k0 = u * 16 + h * 8;
       float4 x0 = *(const float4*)(xsb + k0);
       float4 x1 = *(const float4*)(xsb + k0 + 4);
@@ -1618,11 +1639,11 @@ __device__ __forceinline__ void ggml_gemv_r16_sk_impl(const float* __restrict__ 
       acc = fmaf(wv[5], x1.y, acc);
       acc = fmaf(wv[6], x1.z, acc);
       acc = fmaf(wv[7], x1.w, acc);
-    });
+    }, true, lane_masks);
   }
   // The same output row occupies matching lanes in the two wave32 halves.
   acc += attn_xor16(acc);
-  if (h == 0) {
+  if (h == 0 && (!per_lane || row < rows)) {
     y[(int64_t)sk * rows + row] = acc;
   }
 }
@@ -2077,6 +2098,10 @@ __device__ __forceinline__ void ggml_gemm_pre64_four_wave(const _Float16* __rest
   int row0 = 64 * blockIdx.x, r = 16 * wv + c;
   // Each 16-lane row holds all 16 sign nibbles in two VGPRs for the entire K loop.
   const uint2 lane_masks = nibble_mask(c);
+  // One packed scale entry per lane, replicated in both 16-lane rows.
+  const _Float16 alpha = (_Float16)((2 * c + 1) * (float)iq_scale_unit<QT>);
+  const half2v ab = {alpha, (_Float16)(-1024.0f * alpha)};
+  const uint32_t lane_scale_ab = __builtin_bit_cast(uint32_t, ab);
   auto& ash = pre64_direct_ash<QT>();
   auto& grid = pre64_direct_grid<QT>();
   // Cover the two halves of the existing 256-thread IQ table loader.
@@ -2147,8 +2172,8 @@ __device__ __forceinline__ void ggml_gemm_pre64_four_wave(const _Float16* __rest
         int k8 = ((u - 4 * j) << 1) | h;
         *reinterpret_cast<half8*>(&ash[j & 1][r * 64 + ((k8 ^ (r & 7)) << 3)]) = a;
       };
-      lane_ib_r16<QT, true, false, /*PerLane=*/true>(
-          sb, z ? odd : even, j, z, h, c, grid, store_a, true, lane_masks);
+      lane_ib_r16<QT, true, false, /*PerLane=*/true, /*ScaleLut=*/true>(
+          sb, z ? odd : even, j, z, h, c, grid, store_a, true, lane_masks, lane_scale_ab);
     };
     if (first) {
       produce(0, 0);

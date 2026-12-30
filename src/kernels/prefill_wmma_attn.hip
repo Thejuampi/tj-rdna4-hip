@@ -98,6 +98,14 @@ __device__ __forceinline__ void run(
   _Float16 sk;
   int physical = 0, slot = Sliding ? span.first % ring : 0;
   int next_page = 0;
+  // Full Q8 pages are 64 KiB per data plane and 1 KiB per scale
+  // plane. Keep the physical base wide and only the offsets unsigned.
+  const unsigned k_lane = key * KV_DIM + kv * HD + 8*d8;
+  const unsigned v_lane = (kv * HD + dim) * page + 8*k8;
+  const unsigned ks_lane = (8*h + (c & 7) + 16*(c >> 3)) * KVH + kv;
+  const unsigned vs_lane = kv * page + 8*k8;
+  const auto *kp = kb, *vp = vt;
+  const auto *ksp = ks, *vsp = vs;
   if constexpr (!Sliding) next_page = ptable[span.first >> PAGE_SHIFT];
   auto fetch = [&](int start, bool first) {
     // Aligned tiles cannot straddle a page or the end of the physical ring.
@@ -107,169 +115,205 @@ __device__ __forceinline__ void run(
       // the next boundary so it can overlap the current page's tile loads.
       if (first || !slot) {
         physical = __builtin_amdgcn_readfirstlane(next_page);
+        if constexpr (Q8) {
+          const int64_t offset = (int64_t)physical * page * KVH;
+          kp = kb + offset * HD;
+          vp = vt + offset * HD;
+          ksp = ks + offset;
+          vsp = vs + offset;
+        }
         const int pg = start >> PAGE_SHIFT;
         if (pg < ((span.stop - 1) >> PAGE_SHIFT)) next_page = ptable[pg + 1];
       }
     }
-    const TileAddress<HD, KVH, stride> addr{physical, slot, kv};
-    pk = *(const Pack*)(kb + addr.k(key, 8*d8));
-    pv = *(const Pack*)(vt + addr.v(dim, 8*k8));
-    if constexpr (Q8) {
-      sk = ks[addr.ks(8*h + (c & 7) + 16*(c >> 3))];
-      sv = *(const half8*)(vs + addr.vs(8*k8));
+    if constexpr (Q8 && !Sliding) {
+      const unsigned s = slot;
+      pk = *(const Pack*)(kp + (s * KV_DIM + k_lane));
+      pv = *(const Pack*)(vp + (s + v_lane));
+      sk = ksp[s * KVH + ks_lane];
+      sv = *(const half8*)(vsp + (s + vs_lane));
+    } else {
+      const TileAddress<HD, KVH, stride> addr{physical, slot, kv};
+      pk = *(const Pack*)(kb + addr.k(key, 8*d8));
+      pv = *(const Pack*)(vt + addr.v(dim, 8*k8));
+      if constexpr (Q8) {
+        sk = ks[addr.ks(8*h + (c & 7) + 16*(c >> 3))];
+        sv = *(const half8*)(vs + addr.vs(8*k8));
+      }
+      if constexpr (Sliding) slot = slot + keys == ring ? 0 : slot + keys;
     }
-    if constexpr (Sliding) slot = slot + keys == ring ? 0 : slot + keys;
   };
   fetch(span.first, true);
 
   float m = -1e30f, l = 0.f;
   int best = 0;
-  #pragma unroll 1
-  for (int start = span.first; start < span.stop; start += keys) {
-    const int bank = (start / keys) & 1;
-    Bank& tile = banks[bank];
-    float scale;
-    if constexpr (Q8) {
-      // Signed bytes are exact in half. Apply the per-key K multiplier
-      // once to the FP32 score. Dequantize V here, never fold Vs into P.
-      tile.k[key][kpack(key, d8)] = lc::unpack8(pk);
-      tile.v[dim][vpack(dim, k8)] = lc::unpack8(pv) * sv;
-      scale = (float)sk * ATTN_SCALE;
-    } else {
-      tile.k[key][kpack(key, d8)] = pk;
-      tile.v[dim][vpack(dim, k8)] = pv;
-    }
-    // Publish this bank and retire the previous one. Only LDS crosses
-    // waves. Preload the next compressed tile while consuming this one.
-    lc::lds_barrier();
-    if (start + keys < span.stop) fetch(start + keys, false);
-    if (tok >= t || start >= end || start + keys <= lo) continue;
+  // The earliest query bounds the prefix visible to every active wave.
+  // Leave partial groups and shorter prefills entirely on the general path.
+  constexpr bool split_loop = Q8 && !Sliding;
+  int interior_stop = span.first;
+  if constexpr (split_loop) {
+    if (t == 256 && base + rows - 1 < t)
+      interior_stop = min(span.stop, (pos + base + 1) & -keys);
+  }
 
-    // Load in reverse pairs so a single wait covers both operands. Keep
-    // one more pair in flight while accumulating the current K16 step.
-    // The scheduling barrier places the reads before WMMA. The empty
-    // asm bounds live fragments without a hardware fence.
-    half8 next_a, next_b;
-    auto load_k = [&](int u) {
-      const int col = kpack(c, 2*u + h);
-      next_b = tile.k[c+16][col];
-      next_a = tile.k[c][col];
-    };
-    load_k(0);
-    float8 a = {}, b = {};
-    #pragma unroll
-    for (int u = 0; u < 8; ++u) {
-      const half8 k0 = next_a, k1 = next_b;
-      if (u < 7) load_k(u + 1);
-      __builtin_amdgcn_sched_barrier(0);
-      a = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(k0, query[u], a);
-      b = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(k1, query[u], b);
-      asm volatile("" : : "v"(a), "v"(b) : "memory");
-    }
-    if constexpr (Q8) {
-      // Lanes 0..7 of each DPP16 row hold a's multipliers, 8..15 hold b's.
-      #pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        asm("v_mul_f32_dpp %0, %1, %2 row_share:%3" : "=v"(a[i]) : "v"(scale), "v"(a[i]), "n"(i));
-        asm("v_mul_f32_dpp %0, %1, %2 row_share:%3" : "=v"(b[i]) : "v"(scale), "v"(b[i]), "n"(i+8));
-      }
-    } else {
-      a *= ATTN_SCALE;
-      b *= ATTN_SCALE;
-    }
-    const bool edge = start < lo || start + keys > end;
-    vu4 mask0, mask1;
-    if (edge) {
-      lc::mask8 keep0, keep1;
-      #pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        const int k = start + 8*h + i;
-        keep0[i] = -(k >= lo && k < end);
-        keep1[i] = -(k + 16 >= lo && k + 16 < end);
-        if (!keep0[i]) a[i] = -1e30f;
-        if (!keep1[i]) b[i] = -1e30f;
-      }
-      mask0 = __builtin_bit_cast(vu4, keep0);
-      mask1 = __builtin_bit_cast(vu4, keep1);
-      asm("" : "+v"(mask0), "+v"(mask1));
-    }
-
-    float nm = m, sf = 1.f;
-    bool rescale = false;
-    const float8 da = m - a, db = m - b;
-    if (Q8 && !Sliding && safe_differences(da, db, m)) [[likely]] {
-      #pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        a[i] = __builtin_amdgcn_exp2f(da[i] * -LOG2E);
-        b[i] = __builtin_amdgcn_exp2f(db[i] * -LOG2E);
-      }
-    } else {
-      const float peak = r3_attn_reduce<true>(a, b);
-      nm = fmaxf(m, peak);
-      const float low = __builtin_reduce_minimum(__builtin_elementwise_minimum(a, b));
-      const bool safe_scores = ((low - nm) * LOG2E >= -125.f) & isfinite(nm);
-      // A seen, unchanged finite maximum makes delta zero and sf exactly one.
-      if (__all((peak <= m) & (m > -1e29f) & safe_scores)) [[likely]] {
-        native_probabilities(a, b, nm);
-      } else {
-        sf = probabilities(a, b, m, nm, safe_scores);
-        rescale = !__all(sf == 1.f);
-      }
-    }
-    l = fmaf(l, sf, r3_attn_reduce<false>(a, b));
-    if (rescale) {
+  // Unroll only the two phases. Both loops share the rolling state, and
+  // the last interior fetch still looks ahead to span.stop across the seam.
+  int phase = 0;
+  #pragma unroll 2
+  do {
+    const bool interior = split_loop && phase == 0;
+    const int first = interior ? span.first : max(span.first, interior_stop);
+    const int stop = interior ? interior_stop : span.stop;
+    #pragma unroll 1
+    for (int start = first; start < stop; start += keys) {
+      const int bank = (start / keys) & 1;
+      Bank& tile = banks[bank];
+      float scale;
       if constexpr (Q8) {
-        // Only a new maximum can become the unique majority key. The
-        // other half wave owns the other eight rows of each fragment.
-        int hit = 0;
+        // Signed bytes are exact in half. Apply the per-key K multiplier
+        // once to the FP32 score. Dequantize V here, never fold Vs into P.
+        tile.k[key][kpack(key, d8)] = lc::unpack8(pk);
+        tile.v[dim][vpack(dim, k8)] = lc::unpack8(pv) * sv;
+        scale = (float)sk * ATTN_SCALE;
+      } else {
+        tile.k[key][kpack(key, d8)] = pk;
+        tile.v[dim][vpack(dim, k8)] = pv;
+      }
+      // Publish this bank and retire the previous one. Only LDS crosses
+      // waves. Preload the next compressed tile while consuming this one.
+      lc::lds_barrier();
+      if (start + keys < span.stop) fetch(start + keys, false);
+      if (!interior && (tok >= t || start >= end || start + keys <= lo)) continue;
+
+      // Load in reverse pairs so a single wait covers both operands. Keep
+      // one more pair in flight while accumulating the current K16 step.
+      // The scheduling barrier places the reads before WMMA. The empty
+      // asm bounds live fragments without a hardware fence.
+      half8 next_a, next_b;
+      auto load_k = [&](int u) {
+        // h is one bit. Share the lane XOR across all eight K reads.
+        const int col = (Q8 && !Sliding) ? (kpack(c, h) ^ (2*u)) : kpack(c, 2*u + h);
+        next_b = tile.k[c+16][col];
+        next_a = tile.k[c][col];
+      };
+      load_k(0);
+      float8 a = {}, b = {};
+      #pragma unroll
+      for (int u = 0; u < 8; ++u) {
+        const half8 k0 = next_a, k1 = next_b;
+        if (u < 7) load_k(u + 1);
+        __builtin_amdgcn_sched_barrier(0);
+        a = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(k0, query[u], a);
+        b = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(k1, query[u], b);
+        asm volatile("" : : "v"(a), "v"(b) : "memory");
+      }
+      if constexpr (Q8) {
+        // Lanes 0..7 of each DPP16 row hold a's multipliers, 8..15 hold b's.
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
-          if (a[i] == 1.f) hit = 8*h + i;
-          if (b[i] == 1.f) hit = 8*h + i + 16;
+          asm("v_mul_f32_dpp %0, %1, %2 row_share:%3" : "=v"(a[i]) : "v"(scale), "v"(a[i]), "n"(i));
+          asm("v_mul_f32_dpp %0, %1, %2 row_share:%3" : "=v"(b[i]) : "v"(scale), "v"(b[i]), "n"(i+8));
         }
-        int peer = __builtin_amdgcn_permlanex16(hit, hit, 0x76543210u, 0xfedcba98u, false, false);
-        if (sf != 1.f) best = start + max(hit, peer);
+      } else {
+        a *= ATTN_SCALE;
+        b *= ATTN_SCALE;
       }
+      const bool edge = !interior && (start < lo || start + keys > end);
+      vu4 mask0, mask1;
+      if (edge) {
+        lc::mask8 keep0, keep1;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const int k = start + 8*h + i;
+          keep0[i] = -(k >= lo && k < end);
+          keep1[i] = -(k + 16 >= lo && k + 16 < end);
+          if (!keep0[i]) a[i] = -1e30f;
+          if (!keep1[i]) b[i] = -1e30f;
+        }
+        mask0 = __builtin_bit_cast(vu4, keep0);
+        mask1 = __builtin_bit_cast(vu4, keep1);
+        asm("" : "+v"(mask0), "+v"(mask1));
+      }
+
+      float nm = m, sf = 1.f;
+      bool rescale = false;
+      const float8 da = m - a, db = m - b;
+      if (Q8 && !Sliding && safe_differences(da, db, m)) [[likely]] {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          a[i] = __builtin_amdgcn_exp2f(da[i] * -LOG2E);
+          b[i] = __builtin_amdgcn_exp2f(db[i] * -LOG2E);
+        }
+      } else {
+        const float peak = r3_attn_reduce<true>(a, b);
+        nm = fmaxf(m, peak);
+        const float low = __builtin_reduce_minimum(__builtin_elementwise_minimum(a, b));
+        const bool safe_scores = ((low - nm) * LOG2E >= -125.f) & isfinite(nm);
+        // A seen, unchanged finite maximum makes delta zero and sf exactly one.
+        if (__all((peak <= m) & (m > -1e29f) & safe_scores)) [[likely]] {
+          native_probabilities(a, b, nm);
+        } else {
+          sf = probabilities(a, b, m, nm, safe_scores);
+          rescale = !__all(sf == 1.f);
+        }
+      }
+      l = fmaf(l, sf, r3_attn_reduce<false>(a, b));
+      if (rescale) {
+        if constexpr (Q8) {
+          // Only a new maximum can become the unique majority key. The
+          // other half wave owns the other eight rows of each fragment.
+          int hit = 0, origin = 8*h;
+          // Keep the 15 derived key offsets out of the loop's live set.
+          if constexpr (!Sliding) asm volatile("" : "+v"(origin));
+          #pragma unroll
+          for (int i = 0; i < 8; ++i) {
+            if (a[i] == 1.f) hit = origin + i;
+            if (b[i] == 1.f) hit = origin + i + 16;
+          }
+          int peer = __builtin_amdgcn_permlanex16(hit, hit, 0x76543210u, 0xfedcba98u, false, false);
+          if (sf != 1.f) best = start + max(hit, peer);
+        }
+        #pragma unroll
+        for (int u = 0; u < 8; ++u) o[u] *= sf;
+      }
+      m = nm;
+      const half8 p0 = __builtin_convertvector(a, half8);
+      const half8 p1 = __builtin_convertvector(b, half8);
+      // Release the FP32 scores before issuing V reads.
+      asm volatile("" : : "v"(p0), "v"(p1) : "memory");
+      // Alternate two independent output rows, first p0 then p1. Fetch
+      // the next pair before consuming either fragment of the current one.
+      half8 next_v0, next_v1;
+      auto load_v = [&](int step) {
+        const int u = step & ~1, col = vpack(c, h + 2*(step & 1));
+        next_v1 = tile.v[16*(u+1) + c][col];
+        next_v0 = tile.v[16*u + c][col];
+      };
+      load_v(0);
       #pragma unroll
-      for (int u = 0; u < 8; ++u) o[u] *= sf;
-    }
-    m = nm;
-    const half8 p0 = __builtin_convertvector(a, half8);
-    const half8 p1 = __builtin_convertvector(b, half8);
-    // Release the FP32 scores before issuing V reads.
-    asm volatile("" : : "v"(p0), "v"(p1) : "memory");
-    // Alternate two independent output rows, first p0 then p1. Fetch
-    // the next pair before consuming either fragment of the current one.
-    half8 next_v0, next_v1;
-    auto load_v = [&](int step) {
-      const int u = step & ~1, col = vpack(c, h + 2*(step & 1));
-      next_v1 = tile.v[16*(u+1) + c][col];
-      next_v0 = tile.v[16*u + c][col];
-    };
-    load_v(0);
-    #pragma unroll
-    for (int step = 0; step < 8; ++step) {
-      half8 v0 = next_v0, v1 = next_v1;
-      if (step < 7) load_v(step + 1);
-      __builtin_amdgcn_sched_barrier(0);
-      if (!(step & 1) && edge) [[unlikely]] {
-        // Mask both rows for p0 now and p1 before the next step.
-        // A zero probability does not suppress a stale NaN in a masked slot.
-        auto masked = [](half8 v, vu4 mask) {
-          return __builtin_bit_cast(half8, __builtin_bit_cast(vu4, v) & mask);
-        };
-        v0 = masked(v0, mask0);
-        v1 = masked(v1, mask0);
-        next_v0 = masked(next_v0, mask1);
-        next_v1 = masked(next_v1, mask1);
+      for (int step = 0; step < 8; ++step) {
+        half8 v0 = next_v0, v1 = next_v1;
+        if (step < 7) load_v(step + 1);
+        __builtin_amdgcn_sched_barrier(0);
+        if (!(step & 1) && edge) [[unlikely]] {
+          // Mask both rows for p0 now and p1 before the next step.
+          // A zero probability does not suppress a stale NaN in a masked slot.
+          auto masked = [](half8 v, vu4 mask) {
+            return __builtin_bit_cast(half8, __builtin_bit_cast(vu4, v) & mask);
+          };
+          v0 = masked(v0, mask0);
+          v1 = masked(v1, mask0);
+          next_v0 = masked(next_v0, mask1);
+          next_v1 = masked(next_v1, mask1);
+        }
+        const int u = step & ~1;
+        const half8 p = step & 1 ? p1 : p0;
+        o[u] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(v0, p, o[u]);
+        o[u+1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(v1, p, o[u+1]);
+        asm volatile("" : : "v"(o[u]), "v"(o[u+1]) : "memory");
       }
-      const int u = step & ~1;
-      const half8 p = step & 1 ? p1 : p0;
-      o[u] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(v0, p, o[u]);
-      o[u+1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(v1, p, o[u+1]);
-      asm volatile("" : : "v"(o[u]), "v"(o[u+1]) : "memory");
     }
-  }
+  } while (split_loop && ++phase < 2);
   if (tok >= t) return;
   if constexpr (Q8) {
     // If one key owns > 1/2 of this split, its unnormalized P is exactly

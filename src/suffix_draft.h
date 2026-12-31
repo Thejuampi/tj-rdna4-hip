@@ -21,16 +21,18 @@ struct RingWrites {
   }
 };
 
+inline constexpr int kMaxDraft = 31;
+
 struct DraftProposal {
   // Unused rows are valid input padding for the fixed width target. They
   // are never compared or committed, even when a target pick is zero.
-  std::array<int, 15> ids{};
+  std::array<int, kMaxDraft> ids{};
   int size = 0;
   DraftRoute route = DraftRoute::None;
-  int match = 0;     // length of the longest previously seen token suffix
+  int match = 0;     // previous suffix length or hypothetical DFlash match
   int support = 0;   // occurrences of the winning next token
   int total = 0;     // occurrences with a continuation
-  bool has_more = false; // local source has a 16th ID beyond the 15 proposed
+  bool has_more = false; // local source has at least 16 IDs (even if truncated)
 };
 
 // Snapshot of the last Engine::generate on this thread. Keep diagnostics
@@ -54,8 +56,10 @@ int commit_target_first(const DraftProposal& draft, PickRow pick_row, Emit emit)
   }
 }
 
-template<class Emit>
-int commit_verified(const DraftProposal& draft, const int (&picks)[16], Emit emit) {
+template<size_t N, class Emit>
+int commit_verified(DraftProposal draft, const int (&picks)[N], Emit emit) {
+  static_assert(N == 16 || N == kMaxDraft + 1);
+  if (draft.size >= int(N)) draft.size = int(N) - 1;
   return commit_target_first(draft, [&](int i) { return picks[i]; }, emit);
 }
 
@@ -67,6 +71,8 @@ public:
   void reset(std::span<const int> prompt, int max_new, const Tokenizer* tokenizer = nullptr);
   void append(int token);
   DraftProposal propose() const;
+  // Follow a hypothetical neural prefix without adding edges or moving the live cursor.
+  void extend_dflash(DraftProposal& draft) const;
   size_t reserved_bytes() const;
   size_t peak_index_bytes() const { return peak_bytes_; }
   int longest_match() const;
@@ -81,17 +87,20 @@ private:
   std::vector<int> slots_;
   int last_ = 0, limit_ = 0, generated_ = 0;
   size_t peak_bytes_ = 0;
-  int& slot(int from, int token);
-  int find_edge(int from, int token);
+  size_t slot(int from, int token) const;
+  int find_edge(int from, int token) const;
+  DraftProposal continuation(int state, int match, int limit) const;
   void add_edge(int from, int token, int to);
   void extend(int token, bool online);
   void count_prompt();
 
   const Tokenizer* tokenizer_ = nullptr;  // borrowed from the active session
   std::vector<int> edit_;
-  int edit_pos_ = 0, edit_gap_ = 0;
-  std::array<int, 3> edit_anchor_{};
-  void advance_edit(int token);
+  struct Cursor {
+    int pos = 0, gap = 0;
+    std::array<int, 3> anchor{};
+  } edit_cursor_;
+  void advance_edit(Cursor& cursor, int token) const;
   std::string identifiers_, prefix_;
   std::array<int, 8> prefix_ids_{};
   void prepare_text(std::span<const int> prompt);
@@ -104,17 +113,18 @@ class SpeculationGate {
 public:
   explicit SpeculationGate(int context);
   DraftRoute choose(const DraftProposal& cpu, bool dflash, int remaining) const;
-  double expected_tps(const DraftProposal& draft, int remaining, bool paid = false) const;
+  int width(const DraftProposal& draft, int remaining) const;
+  double expected_tps(const DraftProposal& draft, int remaining, bool paid = false, int width = 16) const;
   void observe_decode(double ms);
   void observe_verify(const DraftProposal& draft, int committed, double verify_ms,
                       double proposal_ms = 0);
 
 private:
-  enum Band { Short, Long, Rare, Edit, Neural, Bands };
+  enum Band { Short, Long, Rare, Edit, Neural, Copy, Extended, Bands };
   static Band band(const DraftProposal& draft);
-  static constexpr std::array<double, Bands> prior_ = {0.52, 0.84, 0.90, 0.97, 0.68};
+  static constexpr std::array<double, Bands> prior_ = {0.52, 0.84, 0.90, 0.97, 0.68, 0.96, 0.94};
   std::array<double, Bands> acceptance_ = prior_;
-  double decode_ms_, verify_ms_, draft_ms_;
+  double decode_ms_, verify16_ms_, verify32_ms_, draft_ms_;
 };
 
 } // namespace rdna4

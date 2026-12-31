@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -163,7 +164,8 @@ public:
     if (model.projector && !activate_projector(*model.projector, *projector_plan, error)) return false;
     std::printf("[MODEL] loaded %s (ctx=%d, draft=%s, spec=%s, spec-sample=%s)\n", model.id.c_str(), config.max_ctx,
                 engine.has_draft() ? config.draft_path.c_str() : "none", config.use_spec ? "on" : "off",
-                config.use_spec && config.spec_sample ? "wmma" : "off");
+                !config.use_spec || config.spec_sample == rdna4::SpecSample::Off ? "off" :
+                config.spec_sample == rdna4::SpecSample::Reject ? "reject" : "wmma");
     std::fflush(stdout);
     return true;
   }
@@ -493,6 +495,46 @@ std::filesystem::path executable_directory(const char* argv0) {
   }
 }
 
+// Keep full-logit readbacks out of --bench. Replay the very same prefix
+// and inputs across a page edge, the logical window, and the physical ring.
+bool check_verify32(rdna4::Engine& engine) {
+  using namespace rdna4;
+  if (!engine.can_verify32()) return true;
+  std::vector<int> ids(WINP + 32);
+  for (int i = 0; i < int(ids.size()); ++i) ids[i] = 256 + (7919 * i) % 100000;
+  std::vector<float> wide(32 * VOCAB), ref(32 * VOCAB);
+  int a[32], b[32], pos = 0;
+  bool ok = true;
+  engine.clear_prefix_ckpt();
+  engine.reset();
+  for (int start : {0, PAGE_TOKENS - 7, WIN - 8, WINP - 8}) {
+    if (start + 32 > engine.max_ctx()) break;
+    while (pos < start) {
+      const int n = std::min(engine.config().max_t, start - pos);
+      engine.forward_tokens(ids.data() + pos, n, pos);
+      pos += n;
+    }
+    engine.verify32(ids.data() + pos, pos, a, wide.data());
+    for (int t : {0, 16})
+      engine.verify16(ids.data() + pos + t, pos + t, b + t, ref.data() + t * VOCAB);
+    int different = 0;
+    float peak = 0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+      const float error = std::abs(wide[i] - ref[i]);
+      if (!std::isfinite(error)) throw std::runtime_error("Nonfinite verify32 comparison");
+      peak = std::max(peak, error);
+      different += std::memcmp(&wide[i], &ref[i], sizeof(float)) != 0;
+    }
+    const bool picks = std::equal(a, a + 32, b);
+    std::printf("[VERIFY32 pos=%d] picks=%s | FP32 bit differences=%d | max_abs=%.9g\n",
+                pos, picks ? "MATCH" : "FAIL", different, peak);
+    ok &= picks && peak < 1e-6f;
+    pos += 32;
+  }
+  engine.reset();
+  return ok;
+}
+
 struct CommandLine {
   rdna4::EngineConfig cfg;
   std::string ids_str;
@@ -653,7 +695,7 @@ std::optional<int> CommandLine::parse(int argc, char** argv) {
                   "  --dump-logits FILE    (write raw fp32 logits [202048] after prompt)\n"
                   "  --max-new N           (generate up to N tokens)\n"
                   "  --no-spec             (disable all speculation)\n"
-                  "  --spec-sample=wmma|off (sampled verification, default wmma)\n"
+                  "  --spec-sample=wmma|reject|off (sampled verification, default wmma)\n"
                   "  --prompt/--ids sampling: --temperature T --top-k K --top-p P --min-p P --seed N\n"
                   "                           --repetition-penalty R --frequency-penalty F --presence-penalty P\n"
                   "  --quality-gate        (run math/code/tools/needle quality gates)\n"
@@ -831,6 +873,7 @@ int CommandLine::run() {
     }
 
     if (verify_spec_exact) {
+      if (!check_verify32(eng)) rc = 3;
       const bool use_spec = config.use_spec;
       struct Case { const char* name; const char* prompt; int max_n; };
       static const Case CASES[] = {
@@ -892,20 +935,30 @@ int CommandLine::run() {
       CK_HIP(hipStreamSynchronize(eng.stream()));
       double pre_ms = (rdna4::now_ms() - t0) / npre;
       // Verify T=16 (graphed, lossless FP16-WMMA)
-      int picks[16];
+      int picks[32];
       eng.verify16(dummy.data(), pos, picks);
       t0 = rdna4::now_ms();
       int nver = 8;
       for (int i = 0; i < nver; i++) eng.verify16(dummy.data(), pos, picks);
       double ver_ms = (rdna4::now_ms() - t0) / nver;
+      std::string wide;
+      if (eng.can_verify32()) {
+        eng.verify32(dummy.data(), pos, picks);
+        rdna4::print_mem_stats("bench-after-verify32-capture");
+        t0 = rdna4::now_ms();
+        for (int i = 0; i < nver; ++i) eng.verify32(dummy.data(), pos, picks);
+        char timing[48];
+        std::snprintf(timing, sizeof(timing), " | verify32=%.2fms", (rdna4::now_ms() - t0) / nver);
+        wide = timing;
+      }
       // Decode T=1 (graphed)
       eng.decode1(954, pos);
       t0 = rdna4::now_ms();
       int ndec = 10;
       for (int i = 0; i < ndec; i++) eng.decode1(954, pos);
       double dec_ms = (rdna4::now_ms() - t0) / ndec;
-      std::printf("[BENCH pos=%6d] prefill256=%.2fms (%.0f tok/s) | verify16=%.2fms | decode1=%.2fms (%.2f tok/s)\n",
-                  pos, pre_ms, 256000.0 / pre_ms, ver_ms, dec_ms, 1000.0 / dec_ms);
+      std::printf("[BENCH pos=%6d] prefill256=%.2fms (%.0f tok/s) | verify16=%.2fms%s | decode1=%.2fms (%.2f tok/s)\n",
+                  pos, pre_ms, 256000.0 / pre_ms, ver_ms, wide.c_str(), dec_ms, 1000.0 / dec_ms);
       std::fflush(stdout);
     }
   };

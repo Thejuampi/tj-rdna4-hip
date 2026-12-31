@@ -12,11 +12,11 @@ Measured on an RX 9070 XT (16 GB, Windows) running `Muse-Glimmer-1.5-30B-GSQ-RCO
 
 | Workload | Speed | Details |
 |---|---:|---|
-| **Code / edit (DFlash-2)** | **438–628 tok/s** | Lossless speculative decoding |
-| **Tool calling (DFlash-2)** | **229–404 tok/s** | Multi-turn reasoning and tool calls |
-| **Sampled decode (`T=0.35–1.0`)** | **78–80 tok/s** | 2.0× vs non-speculative, exact target distribution |
-| **Raw decode (no draft)** | **47.3 tok/s** | `44.4 tok/s` @ 80K, `43.0 tok/s` @ 142K |
-| **Prefill** | **2,309 tok/s** | `1,955 tok/s` @ 16K, `1,627 tok/s` @ 80K, `1,344 tok/s` @ 142K |
+| **Code / edit (DFlash-2 + `verify32`)** | **436–924 tok/s** | Adaptive 16/32-token lossless speculative decoding |
+| **Tool calling (DFlash-2)** | **230–404 tok/s** | Multi-turn reasoning and tool calls |
+| **Sampled decode (`T=0.6–1.0`, K=64, P=0.95)** | **78–170 tok/s** | Exact target distribution (`--spec-sample=reject` tree verification, avg `~108–115 tok/s`) |
+| **Raw decode (no draft)** | **47.7 tok/s** | `44.5 tok/s` @ 80K, `43.1 tok/s` @ 142K |
+| **Prefill** | **2,389 tok/s** | `2,006 tok/s` @ 16K, `1,684 tok/s` @ 80K, `1,382 tok/s` @ 142K |
 | **NVMe KV restore** | **38×–126× TTFT** | `0.23s` @ 16K, `0.53s` @ 80K, `0.77s` @ 142K (bitwise exact) |
 | **VRAM (16K KV)** | **12.12 GiB** | Paged Q8 KV cache, up to `295K` context |
 
@@ -68,7 +68,7 @@ Pass `--models-config <path>` or place `models.config.json` next to `tj-rdna4-hi
 - Relative paths resolve against the config file's directory.
 - Precedence: built-in defaults `<` JSON config `<` explicit CLI flags (field by field). For HTTP sampling, per-model `sampling_defaults` override global defaults, and per-request fields win last.
 - Persistent KV cache is enabled when `kv_cache.directory` is non-empty unless `enabled` is `false`. Use `--kv-cache-dir PATH` to override or `--kv-cache-dir ""` to disable.
-- Valid values: `reasoning_effort` in `low | medium | high | xhigh`; `spec_sample` in `wmma | off`.
+- Valid values: `reasoning_effort` in `low | medium | high | xhigh`; `spec_sample` in `wmma | reject | off`.
 
 ## Caching
 
@@ -78,5 +78,5 @@ Pass `--models-config <path>` or place `models.config.json` next to `tj-rdna4-hi
 ## Highlights
 
 - **Custom RDNA4 HIP kernels (`gfx1201`):** Vectorized load-time GGUF repacking, WMMA FlashAttention-2 prefill, fused speculative verification, and `build\audit_hsaco.exe` to verify zero register spills.
-- **Lossless & sampled speculation:** DFlash-2 + suffix matching for greedy decode, plus exact target-distribution sampled verification (`--spec-sample=wmma`).
+- **Lossless & sampled speculation:** DFlash-2 + 31-token SAM/edit drafting with adaptive `verify16`/`verify32`, plus exact target-distribution sampled verification (`--spec-sample=wmma` linear and `--spec-sample=reject` tree).
 - **OpenAI-compatible server:** Native Muse-Glimmer-1.5 reasoning and tool calling, HTTP request queueing with SSE keepalive and disconnect cancellation, lazy model switching, and optional vision projector / `GLMDLT01` weight-delta sidecars.

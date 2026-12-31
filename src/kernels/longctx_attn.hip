@@ -1,6 +1,7 @@
 #pragma once
 #include <type_traits>
 #include "verify16_layout.h"
+#include "verify_tree.h"
 
 namespace prefill_wmma {
 __device__ __forceinline__ bool safe_differences(float8 da, float8 db, float m);
@@ -118,7 +119,7 @@ __device__ __forceinline__ void stage_tile(int tid, const PackedTile& packed,
   }
 }
 
-template<bool IsQ8, bool Verify, bool Sliding = false>
+template<bool IsQ8, bool Verify, bool Sliding = false, bool Tree = false>
 __device__ __forceinline__ void split_k(
     const float* __restrict__ Q, const KV<IsQ8>* __restrict__ Kb,
     const KV<IsQ8>* __restrict__ Vtp, const _Float16* __restrict__ Ks,
@@ -145,7 +146,10 @@ __device__ __forceinline__ void split_k(
   const int tok = Verify ? group + wave : 0;
   const int head = kv * 16 + c;
   const int pos = *pos0p;
-  const auto interval = v16::range<Sliding>(pos + tok, split);
+  // Physical rows stay distinct. Attention must use the same logical positions,
+  // split boundaries and WMMA lanes as a linear verification of this path.
+  const int depth = Tree ? reinterpret_cast<const VerifyPosition*>(pos0p)->depth[tok] : tok;
+  const auto interval = v16::range<Sliding>(pos + depth, split);
   const int base = DirectSlide ? max(0, pos + 1 - WIN_LOGICAL) : 0;
   const int chunk = (pos + tok + S - base) / S;
   const int lo = Shared16 ? interval.lo : base + split * chunk;
@@ -191,7 +195,7 @@ __device__ __forceinline__ void split_k(
     const auto* Ksrc = Kb + (int64_t)slot * KV_DIM + kv * HD;
     const auto* Vsrc = Sliding ? Vtp + kv * HD * ring + slot
                                : Vtp + (int64_t)pagekv * HD * PAGE_TOKENS + off;
-    const int bank = Shared16 ? (kb >> 5) & 1 : 0;
+    const int bank = Shared16 && !Tree ? (kb >> 5) & 1 : 0;
     const _Float16 *ks = nullptr, *vs = nullptr;
     const KV<DirectQ8> *K = nullptr, *V = nullptr;
     if constexpr (Shared16) {
@@ -200,6 +204,21 @@ __device__ __forceinline__ void split_k(
         stage_tile<false>(tid, packed, nullptr, nullptr, Ksh[bank], Vsh[bank], factors[bank]);
       } else {
         stage_tile<true>(tid, packed, Ksrc, Vsrc, Ksh[bank], Vsh[bank], nullptr);
+      }
+      if constexpr (Tree && !Interior) {
+        // A logical key in this tile can live in the next physical tile.
+        // Both are in the reserved 16-write span, even at page/ring wrap.
+        if (kb + 32 > pos && kb + 32 < pos + 16) {
+          if constexpr (Sliding) {
+            const int next = (kb + 32) % ring;
+            stage_tile<true>(tid, packed, Kb + next * KV_DIM + kv * HD,
+                             Vtp + kv * HD * ring + next, Ksh[1], Vsh[1], nullptr);
+          } else {
+            PackedTile extra;
+            load_tile(extra, tid, kb + 32, ptable[(kb + 32) >> PAGE_SHIFT], kv, Kb, Vtp, Ks, Vs);
+            stage_tile<false>(tid, extra, nullptr, nullptr, Ksh[1], Vsh[1], factors[1]);
+          }
+        }
       }
       lds_barrier();
     } else if constexpr (Verify) {
@@ -249,14 +268,23 @@ __device__ __forceinline__ void split_k(
       }
       __builtin_amdgcn_sched_barrier(0);
     }
+    // A path packs one physical row per logical depth in four bits.
+    const bool gather = Tree && !Interior && depth != tok && kb + 32 > pos;
+    const uint64_t path = Tree ? reinterpret_cast<const VerifyPosition*>(pos0p)->path[tok] : 0;
+    auto source = [&](int key) {
+      const int j = kb + key - pos;
+      const int physical = (path >> (4 * (j & 15))) & 15;
+      return gather && unsigned(j) <= unsigned(depth) ? pos - kb + physical : key;
+    };
+    const int k0row = source(c), k1row = source(c + 16);
     float8 a = {}, b = {};
     if (active) {
       #pragma unroll
       for (int u = 0; u < 8; ++u) {
         const int col = (16*u + 8*h) ^ (Verify ? kxor(c) : 0);
-        const half8 k0 = Shared16 ? Ksh[bank][v16::kfrag(c, 2*u + h)] :
+        const half8 k0 = Shared16 ? Ksh[bank + (k0row >> 5)][v16::kfrag(k0row & 31, 2*u + h)] :
                          DirectQ8 ? unpack8(packed_k[u][0]) : load8<DirectQ8>(K + c * kstride + col);
-        const half8 k1 = Shared16 ? Ksh[bank][v16::kfrag(c + 16, 2*u + h)] :
+        const half8 k1 = Shared16 ? Ksh[bank + (k1row >> 5)][v16::kfrag(k1row & 31, 2*u + h)] :
                          DirectQ8 ? unpack8(packed_k[u][1]) : load8<DirectQ8>(K + (c + 16) * kstride + col);
         a = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(k0, Qf[u], a);
         b = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(k1, Qf[u], b);
@@ -271,6 +299,14 @@ __device__ __forceinline__ void split_k(
       if constexpr (SharedQ8) {
         scale0 = *(const float8*)&factors[bank][8*h];
         scale1 = *(const float8*)&factors[bank][8*h + 16];
+        if (gather) {
+          #pragma unroll
+          for (int i = 0; i < 8; ++i) {
+            int a = source(8*h+i), b = source(8*h+i+16);
+            scale0[i] = factors[a >> 5][a & 31];
+            scale1[i] = factors[b >> 5][b & 31];
+          }
+        }
       }
       // K * Q^T puts keys 8*h+i and 16+8*h+i in head column c.
       #pragma unroll
@@ -393,6 +429,18 @@ __device__ __forceinline__ void split_k(
         if constexpr (Shared16) {
           v0 = Vsh[bank][v16::vfrag(16*d + c, h)];
           v1 = Vsh[bank][v16::vfrag(16*d + c, h + 2)];
+          if (gather) {
+            auto value = [&](int key) {
+              const int a = source(key);
+              const auto* base = reinterpret_cast<const _Float16*>(&Vsh[a >> 5][v16::vfrag(16*d+c, (a & 31) >> 3)]);
+              return base[a & 7];
+            };
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+              v0[i] = value(8*h+i);
+              v1[i] = value(8*h+i+16);
+            }
+          }
         } else if constexpr (DirectQ8) {
           v0 = (d < 4 ? unpack8(packed_v[d][0]) : load8<true>(v + 8*h)) * vs0;
           v1 = (d < 4 ? unpack8(packed_v[d][1]) : load8<true>(v + 8*h + 16)) * vs1;
@@ -413,7 +461,7 @@ __device__ __forceinline__ void split_k(
         if ((d + 1) % (Decode ? 4 : 2) == 0) asm volatile("" : : "v"(O[d-1]), "v"(O[d]) : "memory");
       }
     }
-    if constexpr (Verify && !Shared16) __syncthreads();
+    if constexpr (Tree || (Verify && !Shared16)) __syncthreads();
   };
 
   // Verify intervals and page lookups are uniform across the workgroup.
@@ -505,4 +553,52 @@ extern "C" __global__ void __launch_bounds__(512, 8)
 lc_attn_ver16_slide(const float* Q, const _Float16* Kb, const _Float16* Vtp,
     float* pacc, float* pm, float* pl, const int* pos0p) {
   lc::split_k<false, true, true>(Q, Kb, Vtp, nullptr, nullptr, nullptr, pacc, pm, pl, pos0p);
+}
+
+extern "C" __global__ void __launch_bounds__(512, 1)
+tree_attn_ver16_q8(const float* Q, const int8_t* Kb, const int8_t* Vtp,
+    const _Float16* Ks, const _Float16* Vs,
+    const int* ptable, float* pacc, float* pm, float* pl, const int* pos0p) {
+  lc::split_k<true, true, false, true>(Q, Kb, Vtp, Ks, Vs, ptable, pacc, pm, pl, pos0p);
+}
+
+extern "C" __global__ void __launch_bounds__(512, 1)
+tree_attn_ver16_slide(const float* Q, const _Float16* Kb, const _Float16* Vtp,
+    float* pacc, float* pm, float* pl, const int* pos0p) {
+  lc::split_k<false, true, true, true>(Q, Kb, Vtp, nullptr, nullptr, nullptr, pacc, pm, pl, pos0p);
+}
+
+// Each lane owns one column for the entire move. Physical indices strictly
+// increase along the path, so a forward in-place gather cannot clobber an
+// unread source. Include the draft's five residual taps before injection.
+extern "C" __global__ void tree_commit(VerifyCache cache, int pos, uint64_t path, int count) {
+  const int layer = blockIdx.x, d = threadIdx.x;
+  for (int i = 1; i < count; ++i) {
+    int src = (path >> (4*i)) & 15;
+    if (src == i) continue;
+    int a = pos + src, b = pos + i;
+    if (layer < 39) {
+      int x = a % 2304, y = b % 2304;
+      auto* k = cache.slide_k + layer * 2304 * KV_DIM + d;
+      auto* v = cache.slide_v + (layer * KV_DIM + d) * 2304;
+      k[y * KV_DIM] = k[x * KV_DIM];
+      v[y] = v[x];
+    } else if (layer < 52) {
+      const int f = layer - 39;
+      const int pa = cache.pages[f][a >> PAGE_SHIFT], pb = cache.pages[f][b >> PAGE_SHIFT];
+      const int x = a & PAGE_MASK, y = b & PAGE_MASK;
+      const int sa = pa * PAGE_TOKENS + x, sb = pb * PAGE_TOKENS + y;
+      cache.k[f][sb * KV_DIM + d] = cache.k[f][sa * KV_DIM + d];
+      cache.v[f][(pb * KV_DIM + d) * PAGE_TOKENS + y] =
+          cache.v[f][(pa * KV_DIM + d) * PAGE_TOKENS + x];
+      if (d < KVH) {
+        cache.ks[f][sb * KVH + d] = cache.ks[f][sa * KVH + d];
+        cache.vs[f][(pb * KVH + d) * PAGE_TOKENS + y] =
+            cache.vs[f][(pa * KVH + d) * PAGE_TOKENS + x];
+      }
+    } else {
+      auto* col = cache.features + (layer - 52) * KV_DIM + d;
+      col[i * H_DIM * 5] = col[src * H_DIM * 5];
+    }
+  }
 }

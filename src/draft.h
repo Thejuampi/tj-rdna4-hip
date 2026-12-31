@@ -38,7 +38,7 @@ public:
   void free_all();
 
   // Encode teacher captured features [0..T) at positions [p0..p0+T) into draft KV rings.
-  void inject(Engine& eng, int p0, int T);
+  void inject(Engine& eng, int p0, int T, int feature_row = 0);
 
   // Propose 15 candidate tokens for positions [pos+1..pos+15] (row0 = anchor).
   // Uses a single HIP Graph for the entire 5-block draft + teacher lm_head + argmax!

@@ -155,6 +155,7 @@ r3_q8_kv256(const _Float16* __restrict__ packed, const uint8_t* __restrict__ wK,
 namespace r3 {
 // Verify16 always writes the sliding ring here. Keep the original prefill256
 // writers below in their own entry points to preserve their generated ISA.
+template<bool Tree = false>
 __device__ __forceinline__ void write_slide(
     float* q, float val, float v, _Float16* kpool, _Float16* vtp,
     const float* invf, const int* pos0p, int wphys, float q_scale, int t, int head) {
@@ -166,7 +167,10 @@ __device__ __forceinline__ void write_slide(
   float scale = head < HEADS ? q_scale : 1.f;
   float normed = val * (scale / sqrtf(ss * (1.f / HD) + 1e-5f));
   // GGUF sliding RoPE pairs adjacent lanes within each 16-lane row.
-  float ang = (float)p * invf[d >> 1];
+  // K/V use physical slots even when several nodes share a RoPE depth.
+  int rope_pos = p;
+  if constexpr (Tree) rope_pos = *pos0p + reinterpret_cast<const VerifyPosition*>(pos0p)->depth[t];
+  float ang = (float)rope_pos * invf[d >> 1];
   float c = cosf(ang), s = sinf(ang);
   float part = pre16_xor<0x161>(normed);
   float a = r3::keep_f32(normed * c), b = r3::keep_f32(part * s);
@@ -288,9 +292,10 @@ __device__ __forceinline__ float sum26(const float* p) {
 
 // One lane per head dimension. Q and gate use the same column, as do
 // K and V. Only Q and the gate need to survive the writer in FP32.
+template<int T>
 __device__ __forceinline__ void verify_qkvg(const float* part, float* gate, int t, int head,
                                              int d, float& val, float& v) {
-  constexpr int nq = 16 * Q_DIM, nk = 16 * KV_DIM;
+  constexpr int nq = T * Q_DIM, nk = T * KV_DIM;
   const float* k = part + 4 * nq;
   const float* vp = k + 26 * nk;
   if (head < HEADS) {
@@ -320,8 +325,18 @@ ver16_qk_write(const float* __restrict__ part, float* __restrict__ q, float* __r
                const float* invf, const int* pos0p, int wphys, float q_scale) {
   int t = blockIdx.x / 34, head = blockIdx.x % 34;
   float val, v;
-  r6::verify_qkvg(part, gate, t, head, threadIdx.x, val, v);
+  r6::verify_qkvg<16>(part, gate, t, head, threadIdx.x, val, v);
   r3::write_slide(q, val, v, kpool, vtp, invf, pos0p, wphys, q_scale, t, head);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+tree_ver16_qk_write(const float* __restrict__ part, float* __restrict__ q, float* __restrict__ gate,
+               _Float16* __restrict__ kpool, _Float16* __restrict__ vtp,
+               const float* invf, const int* pos0p, int wphys, float q_scale) {
+  int t = blockIdx.x / 34, head = blockIdx.x % 34;
+  float val, v;
+  r6::verify_qkvg<16>(part, gate, t, head, threadIdx.x, val, v);
+  r3::write_slide<true>(q, val, v, kpool, vtp, invf, pos0p, wphys, q_scale, t, head);
 }
 
 extern "C" __global__ void __launch_bounds__(128)
@@ -331,7 +346,28 @@ ver16_qk_write_q8(const float* __restrict__ part, float* __restrict__ q, float* 
                   const int* ptable, const int* pos0p, float q_scale) {
   int t = blockIdx.x / 34, head = blockIdx.x % 34;
   float val, v;
-  r6::verify_qkvg(part, gate, t, head, threadIdx.x, val, v);
+  r6::verify_qkvg<16>(part, gate, t, head, threadIdx.x, val, v);
+  write_full_q8(q, val, v, kpool, vtp, ks, vs, ptable, pos0p, q_scale, t, head);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+ver32_qk_write(const float* __restrict__ part, float* __restrict__ q, float* __restrict__ gate,
+               _Float16* __restrict__ kpool, _Float16* __restrict__ vtp,
+               const float* invf, const int* pos0p, int wphys, float q_scale) {
+  int t = blockIdx.x / 34, head = blockIdx.x % 34;
+  float val, v;
+  r6::verify_qkvg<32>(part, gate, t, head, threadIdx.x, val, v);
+  r3::write_slide(q, val, v, kpool, vtp, invf, pos0p, wphys, q_scale, t, head);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+ver32_qk_write_q8(const float* __restrict__ part, float* __restrict__ q, float* __restrict__ gate,
+                  int8_t* __restrict__ kpool, int8_t* __restrict__ vtp,
+                  _Float16* __restrict__ ks, _Float16* __restrict__ vs,
+                  const int* ptable, const int* pos0p, float q_scale) {
+  int t = blockIdx.x / 34, head = blockIdx.x % 34;
+  float val, v;
+  r6::verify_qkvg<32>(part, gate, t, head, threadIdx.x, val, v);
   write_full_q8(q, val, v, kpool, vtp, ks, vs, ptable, pos0p, q_scale, t, head);
 }
 
@@ -365,4 +401,10 @@ extern "C" __global__ void __launch_bounds__(256)
 ggml_sum_silu_f16(const float* __restrict__ part, _Float16* __restrict__ out) {
   int i = blockIdx.x * 256 + threadIdx.x;
   out[i] = (_Float16)r6::sum_silu<16 * r6::ffn_dim>(part + i);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+ver32_sum_silu_f16(const float* __restrict__ part, _Float16* __restrict__ out) {
+  int i = blockIdx.x * 256 + threadIdx.x;
+  out[i] = (_Float16)r6::sum_silu<32 * r6::ffn_dim>(part + i);
 }

@@ -38,13 +38,19 @@ struct Replay {
   int compact = 0, full = 0, single = 0, injected = 0;
   int prompt = 16;
   bool forcing_loop = false;
-  int recovery_rounds = 0;
+  int recovery_rounds = 0, gathers = 0;
+  bool draft_batch = false, tree_graph = false;
+  int step(int row) const {
+    const auto* v = reinterpret_cast<const VerifyPosition*>(engine->d_pos_);
+    return next + (tree_graph ? v->depth[row] : row);
+  }
   static int id(int step, int rank) { return (step * 73 + rank) % 251; }
   static float score(int rank) { return 21.f - 0.27f * rank; }
 
   hipError_t graph(hipGraphExec_t g) {
     Engine& e = *engine;
-    const bool verify = g == e.graph_ver16_;
+    tree_graph = g == e.graph_ver16_tree_;
+    const bool verify = tree_graph || g == e.graph_ver16_;
     CHECK(verify || g == e.graph_dec1_ || g == e.graph_pre256_);
     const int pos = *e.d_pos_;
     CHECK(pos == e.pos());
@@ -54,27 +60,48 @@ struct Replay {
     for (int r = 0; r < (verify ? 16 : 1); ++r) {
       float* raw = e.d_logits_batch_ + r * VOCAB;
       std::fill_n(raw, VOCAB, -100.f);
-      for (int j = 0; j < 251; ++j) raw[id(next+r, j)] = score(j);
+      const int logical = verify ? step(r) : next+r;
+      for (int j = 0; j < 251; ++j) raw[id(logical, j)] = score(j);
       e.d_pick_ids_[r] = id(next+r, 0);
     }
     return hipSuccess;
   }
   hipError_t kernel(std::string_view name, int gx, int gy, int gz, int bx, void** args) {
+    if (name == "tree_commit") {
+      const auto path = *static_cast<uint64_t*>(args[2]);
+      const int n = *static_cast<int*>(args[3]);
+      for (int i = 1; i < n; ++i) inputs[i] = inputs[(path >> (4*i)) & 15];
+      ++gathers;
+      return hipSuccess;
+    }
     if (!name.starts_with("sample_top128_")) return hipSuccess;
     CHECK(gy == 16 && gz == 1 && bx == topk::threads);
     auto* base = reinterpret_cast<topk::Entry*>(engine->d_part_);
     if (name == "sample_top128_tiles") {
       CHECK(gx == topk::tiles && *static_cast<float**>(args[0]) == engine->d_logits_batch_);
-      CHECK(*static_cast<topk::Entry**>(args[1]) == base && ++tiles + full == verifies);
+      CHECK(*static_cast<topk::Entry**>(args[1]) == base);
+      ++tiles;
+      if (engine->cfg_.spec_sample != SpecSample::Reject) CHECK(tiles + full == verifies);
     } else {
       CHECK(name == "sample_top128_rows" && gx == 1 && ++rows == tiles);
       CHECK(*static_cast<topk::Entry**>(args[0]) == base);
       auto* out = *static_cast<topk::Batch**>(args[1]);
       CHECK(out == reinterpret_cast<topk::Batch*>(base + topk::partials));
       for (int r = 0; r < 16; ++r) {
-        for (int j = 0; j < 128; ++j) out->row[r].store(j, {score(j), id(next+r, j)});
+        for (int j = 0; j < 128; ++j) {
+          if (draft_batch) {
+            const int at = engine->pos() - prompt + r;
+            const int target = at < int(oracle.size()) ? oracle[at] : 0;
+            // Force the oracle onto a noncontiguous branch in the first row.
+            const int rank = r == 1 && j < 2 ? 1-j : j;
+            out->row[r].store(j, {j == 0 ? 10.f : j == 1 ? (r == 1 ? 9.9f : 9.f) : -float(j), target+rank});
+          } else {
+            out->row[r].store(j, {score(j), id(step(r), j)});
+          }
+        }
         out->row[r].excluded = score(128);
       }
+      draft_batch = false;
     }
     return hipSuccess;
   }
@@ -145,7 +172,8 @@ DFlashDraft::~DFlashDraft() = default;
 bool DFlashDraft::load(Engine&, const std::string&, std::string*) { CHECK(false); }
 void DFlashDraft::save_kv_to_host(std::vector<std::vector<uint16_t>>&, std::vector<std::vector<uint16_t>>&) const { CHECK(false); }
 void DFlashDraft::restore_kv_from_host(const std::vector<std::vector<uint16_t>>&, const std::vector<std::vector<uint16_t>>&) { CHECK(false); }
-void DFlashDraft::inject(Engine& e, int pos, int n) {
+void DFlashDraft::inject(Engine& e, int pos, int n, int feature_row) {
+  CHECK(feature_row == 0);
   CHECK(pos == e.pos() && pos == replay.injected && n > 0);
   if (pos >= replay.prompt && !replay.forcing_loop && !replay.oracle.empty()) {
     const int at = pos - replay.prompt;
@@ -162,6 +190,7 @@ void DFlashDraft::propose(Engine& e, int anchor, int pos, int* ids) {
   }
   const int at = pos - replay.prompt;
   CHECK(replay.oracle.at(at) == anchor);
+  replay.draft_batch = e.cfg_.spec_sample == SpecSample::Reject && !e.cfg_.draft_path.empty();
   constexpr int matches[] = {5, 15, 0, 3};
   const int n = matches[replay.proposals++ % 4];
   for (int r = 0; r < 15; ++r) {
@@ -184,10 +213,11 @@ void compare(Case test) {
   e.cfg_.max_t = 16;
   e.kv_.cap_pages = 16;
   e.alloc_workspace();
-  int graphs[3]{};
+  int graphs[4]{};
   e.graph_dec1_ = reinterpret_cast<hipGraphExec_t>(graphs);
   e.graph_ver16_ = reinterpret_cast<hipGraphExec_t>(graphs+1);
   e.graph_pre256_ = reinterpret_cast<hipGraphExec_t>(graphs+2);
+  e.graph_ver16_tree_ = reinterpret_cast<hipGraphExec_t>(graphs+3);
   e.graph_kv_gen_ = e.kv_.generation;
   e.draft_ = std::make_unique<DFlashDraft>();
   e.draft_->ready_ = true;
@@ -220,16 +250,21 @@ void compare(Case test) {
     CHECK(test.loop && replay.forcing_loop && emitted == 36);
     CHECK(keep == size_t(std::max(1, test.published)));
     CHECK(e.pos() == replay.prompt + int(keep) - 1);
-    if (e.cfg_.use_spec && e.cfg_.spec_sample)
+    if (e.cfg_.use_spec && e.cfg_.spec_sample != SpecSample::Off)
       CHECK(e.draft_writes_.retains(e.pos(), WIN, WIN + 16) == (test.published == emitted));
     replay.forcing_loop = false;
     replay.injected = e.pos();
     emitted = int(keep);
   };
-  auto run = [&](bool use_spec, bool sample, const IDs& expected) {
+  auto run = [&](bool use_spec, bool sample, const IDs& expected, bool tree = false) {
     e.reset();
     e.cfg_.use_spec = use_spec;
-    e.cfg_.spec_sample = sample;
+    e.weights_.is_gguf = tree;
+    e.weights_.g_head.type = GGML_TYPE_IQ4_XS;
+    e.weights_.g_head.rows = VOCAB;
+    e.weights_.g_head.K = H;
+    e.cfg_.draft_path = tree ? "fixture" : "";
+    e.cfg_.spec_sample = tree ? SpecSample::Reject : sample ? SpecSample::Wmma : SpecSample::Off;
     emitted = 0;
     replay = {&e, expected, {}};
     replay.prompt = int(req.prompt_ids.size());
@@ -263,19 +298,28 @@ void compare(Case test) {
     CHECK(on.out_ids[3] >= 253 && replay.single == 2 && on.spec_accepted == 3);
     CHECK(replay.verifies == 1 && e.pos() == replay.prompt + 3);
     CHECK(e.target_writes_.end == replay.prompt + 16 && e.draft_writes_.end == replay.prompt + 16);
-    if (test.wrapped) {
-      // Cancel again at prefix selection. The three committed inputs can be
-      // reused. An edit one row before the proposal needs overwritten draft KV.
-      GenRequest next;
-      next.prompt_ids = req.prompt_ids;
-      next.prompt_ids.insert(next.prompt_ids.end(), on.out_ids.begin(), on.out_ids.end());
-      next.max_new = 1;
-      next.external = false;
-      next.on_prefill = [](int, int, int, int, double) { return false; };
-      CHECK(e.generate(next).cached_tokens == replay.prompt + 3);
-      next.prompt_ids[replay.prompt - 1] = 0;
-      CHECK(e.generate(next).cached_tokens == 0);
-    }
+  }
+  if (!test.loop && !test.greedy && !test.penalty && !test.wrapped) {
+    const auto branched = run(true, true, baseline.out_ids, true);
+    CHECK(branched.out_ids == baseline.out_ids);
+    CHECK(replay.gathers > 0);
+    CHECK(replay.compact == replay.proposals + (test.k && test.k <= 128 ? replay.verifies : 0));
+    CHECK(replay.full == 0 && replay.single >= 1);
+    if (test.k == 0 || test.k > 128) CHECK(replay.single == emitted);
+    if (test.cancel || test.stop) CHECK(replay.single == 2 && e.pos() == replay.prompt+3);
+  }
+  if ((test.cancel || test.stop) && test.wrapped) {
+    // Cancel again at prefix selection. The three committed inputs can be
+    // reused. An edit one row before the proposal needs overwritten draft KV.
+    GenRequest next;
+    next.prompt_ids = req.prompt_ids;
+    next.prompt_ids.insert(next.prompt_ids.end(), on.out_ids.begin(), on.out_ids.end());
+    next.max_new = 1;
+    next.external = false;
+    next.on_prefill = [](int, int, int, int, double) { return false; };
+    CHECK(e.generate(next).cached_tokens == replay.prompt + 3);
+    next.prompt_ids[replay.prompt - 1] = 0;
+    CHECK(e.generate(next).cached_tokens == 0);
   }
 }
 } // namespace
@@ -294,7 +338,7 @@ int main() {
     compare({.loop=true, .published=7});
     compare({.loop=true, .published=36});
     compare({.cancel=true, .wrapped=true});
-    std::puts("PASS 14 Engine::generate CPU cases, modes, masks, stops, mixed input, published rewind, KV and injection");
+    std::puts("PASS 14 Engine::generate CPU cases including 6 tree replays, modes, masks, stops, mixed input, published rewind, KV and injection");
     return 0;
   } catch (const std::exception& error) {
     std::fprintf(stderr, "FAIL %s\n", error.what());

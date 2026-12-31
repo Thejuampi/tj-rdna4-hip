@@ -96,9 +96,11 @@ void validate_effort(std::string_view effort, const std::string& label) {
   }
 }
 
-bool spec_mode(std::string_view mode, const std::string& label) {
-  if (mode != "wmma" && mode != "off") throw std::invalid_argument(label + " must be wmma or off");
-  return mode == "wmma";
+SpecSample spec_mode(std::string_view mode, const std::string& label) {
+  if (mode == "wmma") return SpecSample::Wmma;
+  if (mode == "reject") return SpecSample::Reject;
+  if (mode == "off") return SpecSample::Off;
+  throw std::invalid_argument(label + " must be wmma, reject or off");
 }
 
 // Keep validation in the HTTP sampler, but give startup errors a field and bounds.

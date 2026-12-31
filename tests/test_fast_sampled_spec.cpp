@@ -1,6 +1,7 @@
 // CPU only. Replay the two HIP selection passes, then use the engine's
 // target-first loop and sampler. The oracle always sees the whole vocabulary.
 #include "sampler.h"
+#include "sample_tree.h"
 #include "suffix_draft.h"
 
 #include <algorithm>
@@ -227,18 +228,18 @@ void penalty_traces() {
 void boundaries() {
   Floats raw(VOCAB, -50.f), capped(VOCAB);
   topk::Batch batch{};
-  auto check = [&](SamplerParams p, const IDs* mask, bool need_full) {
+  auto check = [&](SamplerParams p, const IDs* mask, bool need_full, int avoid = -1) {
     extract(raw.data(), batch, 0);
     reference_logits(raw.data(), capped.data());
     const IDs history{42, 42, 123, 13, 0};
     Sampler a(p), b(p);
-    const int expected = a.pick(capped.data(), VOCAB, history, mask);
+    const int expected = a.pick(capped.data(), VOCAB, history, mask, avoid);
     int reads = 0;
     Floats copy = raw;
     const int got = b.sample_row(&batch, 0, history, mask, [&](int row) {
       CHECK(row == 0 && ++reads == 1 && b.rng_state() == std::mt19937_64(p.seed));
       return copy.data();
-    });
+    }, avoid);
     CHECK(got == expected && a.rng_state() == b.rng_state() && reads == int(need_full));
   };
   auto p = params(1, 101);
@@ -260,6 +261,7 @@ void boundaries() {
     }
     CHECK(rejected && live.rng_state() == before);
   }
+  check(p, nullptr, true, VOCAB-1);
   check(p, &mask, true); // a constraint appeared after compact readback
   for (int k : {0, 1, 63, 64, 127, 128, 129, VOCAB}) {
     p.top_k = k;
@@ -288,12 +290,103 @@ void boundaries() {
   check(p, nullptr, true);
   raw[203] = std::numeric_limits<float>::quiet_NaN();
   check(p, nullptr, true);
-  std::puts("PASS K boundaries, single penalties, late mask, signed zeros, saturation, infinities and NaN");
+  std::puts("PASS K boundaries, single penalties, avoid, late mask, signed zeros, saturation, infinities and NaN");
+}
+
+void tree_distribution() {
+  topk::Batch draft{};
+  for (int d = 1; d <= 15; ++d)
+    for (int j = 0; j < 128; ++j)
+      draft.row[d].store(127-j, {-0.6f*j, j});
+  SampleTree tree;
+  tree.build(draft, 999, 253, 0.7);
+  CHECK(tree.child(0, 0) > 0 && tree.child(0, 1) > 0 && tree.child(0, VOCAB-1) == -1);
+  for (int i = 1; i < 16; ++i) {
+    const int d = tree.layout.depth[i], parent = tree.parent[i];
+    CHECK(parent < i && d == tree.layout.depth[parent]+1);
+    CHECK(tree.child(parent, tree.token[i]) == i);
+    CHECK(tree.layout.path[i] == (tree.layout.path[parent] | (uint64_t(i) << (4*d))));
+  }
+
+  // Exhaustively push target mass through the production walk, including
+  // all misses, every sibling and each leaf. A callback can stop on a hit.
+  std::vector<double> p(VOCAB), mass(VOCAB);
+  for (int i = 0; i < VOCAB; ++i) p[i] = 1.0 / (i+1);
+  const double sum = std::accumulate(p.begin(), p.end(), 0.0);
+  for (double& x : p) x /= sum;
+  double error = 0;
+  for (int node = 0; node < 16; ++node) {
+    std::fill(mass.begin(),mass.end(),0);
+    const int depth = tree.layout.depth[node];
+    for (int x = 0; x < VOCAB; ++x) {
+      int step = 0;
+      auto result = tree.walk([&](int row) {
+        CHECK(row == int((tree.layout.path[node] >> (4*step)) & 15));
+        if (step == depth) return x;
+        return tree.token[(tree.layout.path[node] >> (4*(step+1))) & 15];
+      }, [&](int id) {
+        if (step++ < depth) return true;
+        mass[id] += p[(x + node) % VOCAB];
+        return false;
+      });
+      CHECK(result.last == node && result.rows == depth+1);
+      CHECK(result.final_match == (tree.child(node,x) >= 0));
+    }
+    for (int x = 0; x < VOCAB; ++x)
+      error = std::max(error, std::abs(mass[x] - p[(x + node) % VOCAB]));
+  }
+  CHECK(error < 1e-12);
+
+  // Joint law of two draws with different conditional distributions,
+  // including second draws outside the tree after a root miss.
+  constexpr int N = 200000, bins = 4;
+  int counts[bins][bins]{};
+  SamplerParams sp{.temp=0.7, .seed=117, .has_seed=true};
+  Sampler sampler(sp);
+  float scores[bins+1][bins]{};
+  double prob[bins+1][bins]{};
+  for (int r = 0; r <= bins; ++r) {
+    double z = 0;
+    for (int j = 0; j < bins; ++j) {
+      scores[r][j] = -0.27f * ((j+r) % bins);
+      z += prob[r][j] = std::exp(scores[r][j] / sp.temp);
+    }
+    for (double& w : prob[r]) w /= z;
+  }
+  // Keep one high-mass token outside the root's children.
+  for (int j = 1; j < 16; ++j) if (tree.token[j] == 2) tree.token[j] = VOCAB-1;
+  int misses = 0;
+  for (int i = 0; i < N; ++i) {
+    int a = -1, b = -1;
+    const auto r = tree.walk([&](int row) {
+      return sampler.pick(scores[row ? tree.token[row]+1 : 0],bins,{});
+    }, [&](int id) {
+      if (a < 0) { a = id; return true; }
+      b = id;
+      return false;
+    });
+    if (r.rows == 1) {
+      CHECK(b < 0);
+      ++misses;
+      b = sampler.pick(scores[a+1],bins,{});
+    }
+    ++counts[a][b];
+  }
+  CHECK(misses > 0 && misses < N);
+  double chi = 0;
+  for (int a = 0; a < bins; ++a) for (int b = 0; b < bins; ++b) {
+    const double expected = N * prob[0][a] * prob[a+1][b];
+    chi += std::pow(counts[a][b] - expected, 2) / expected;
+  }
+  CHECK(chi < 37.70); // 15 df, 0.1% upper tail
+  std::printf("PASS tree marginals 16 x %d max error %.3g, joint chi-square %.5f (15 df, N=%d, misses=%d)\n",
+              VOCAB, error, chi, N, misses);
 }
 } // namespace
 
 int main() {
   try {
+    tree_distribution();
     boundaries();
     compact_traces();
     penalty_traces();

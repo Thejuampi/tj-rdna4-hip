@@ -619,7 +619,7 @@ void DFlashDraft::ensure_graphs(Engine& eng) {
   graph_propose_ = capture([&]() { run_propose_body(eng); });
 }
 
-void DFlashDraft::inject(Engine& eng, int p0, int T) {
+void DFlashDraft::inject(Engine& eng, int p0, int T, int feature_row) {
   if (!ready_ || T <= 0) return;
   hipStream_t st = eng.stream();
   int slot = h2d_slot_ & 1;
@@ -628,6 +628,13 @@ void DFlashDraft::inject(Engine& eng, int p0, int T) {
   *h_pos_[slot] = p0;
   CK_HIP(hipMemcpyAsync(d_pos_, h_pos_[slot], 4, hipMemcpyHostToDevice, st));
   CK_HIP(hipEventRecord(ev_h2d_[slot], st));
+  if (feature_row) {
+    // Graphs bind the FC input to row zero. On the same stream the first
+    // injection has consumed [0,16) before we reuse it for the disjoint tail.
+    constexpr size_t stride = 5 * H;
+    CK_HIP(hipMemcpyAsync(d_feats_, d_feats_ + feature_row * stride, T * stride * sizeof(float),
+                          hipMemcpyDeviceToDevice, st));
+  }
   auto graph = T <= 16 ? graph_inject_[T - 1] : T == maxt_ ? graph_inject_max_ : nullptr;
   if (graph) CK_HIP(hipGraphLaunch(graph, st));
   else run_inject_body(eng, T);

@@ -13,7 +13,7 @@ template<int T, int Splits, class Out4>
 __device__ __forceinline__ void finish(float* __restrict__ x, const float* __restrict__ src,
                                         const float* __restrict__ post, const float* __restrict__ pre,
                                         Out4* __restrict__ out4) {
-  static_assert((T == 1 || T == 16) && (Splits == 1 || Splits == 4));
+  static_assert((T == 1 || T == 16 || T == 32) && (Splits == 1 || Splits == 4));
   static_assert(H_DIM == 6656);
   constexpr int n4 = H_DIM / 4, items = (n4 + 255) / 256;
   const int base = T == 1 ? 0 : blockIdx.x * n4;
@@ -71,7 +71,7 @@ __device__ __forceinline__ void finish(float* __restrict__ x, const float* __res
       float4 v = values[j], w = scale[j];
       float4 z = {v.x * norm * (1.f + w.x), v.y * norm * (1.f + w.y),
                   v.z * norm * (1.f + w.z), v.w * norm * (1.f + w.w)};
-      if constexpr (T == 16) {
+      if constexpr (T != 1) {
         // Round to FP32 before f32_to_f16_plain's conversion.
         out4[base + i] = {(_Float16)r3::keep_f32(z.x), (_Float16)r3::keep_f32(z.y),
                           (_Float16)r3::keep_f32(z.z), (_Float16)r3::keep_f32(z.w)};
@@ -157,6 +157,12 @@ ver16_norm_split4(float* __restrict__ x, const float* __restrict__ src,
 }
 
 extern "C" __global__ void __launch_bounds__(256)
+ver32_norm_split4(float* __restrict__ x, const float* __restrict__ src,
+                  const float* __restrict__ post, const float* __restrict__ pre, r3::half4* __restrict__ out) {
+  raw_norm::finish<32, 4>(x, src, post, pre, out);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
 raw_norm_delta(float* __restrict__ x, const float* __restrict__ src,
                const float* __restrict__ post, const float* __restrict__ pre, float4* __restrict__ out) {
   raw_norm::finish<1, 1>(x, src, post, pre, out);
@@ -166,6 +172,12 @@ extern "C" __global__ void __launch_bounds__(256)
 ver16_norm_delta(float* __restrict__ x, const float* __restrict__ src,
                  const float* __restrict__ post, const float* __restrict__ pre, r3::half4* __restrict__ out) {
   raw_norm::finish<16, 1>(x, src, post, pre, out);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+ver32_norm_delta(float* __restrict__ x, const float* __restrict__ src,
+                 const float* __restrict__ post, const float* __restrict__ pre, r3::half4* __restrict__ out) {
+  raw_norm::finish<32, 1>(x, src, post, pre, out);
 }
 
 // One argmax per grid row. Every lane, wave and block covers a contiguous interval of

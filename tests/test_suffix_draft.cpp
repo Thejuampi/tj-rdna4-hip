@@ -106,7 +106,7 @@ Stats replay(const Tokenizer& tok, const IDs& prompt, const IDs& target, int max
   bool more = emit(target.front()); // target prefill
   while (more) {
     const int rem = max_new - static_cast<int>(output.size());
-    const DraftProposal p = old ? legacy(history) : index.propose();
+    DraftProposal p = old ? legacy(history) : index.propose();
     const auto route = old ? p.route : gate.choose(p, false, rem);
     if (output.size() == 1) stats.first = route;
     if (rem < 2 || route == DraftRoute::None) {
@@ -116,9 +116,11 @@ Stats replay(const Tokenizer& tok, const IDs& prompt, const IDs& target, int max
       if (!old) gate.observe_decode(prompt.size() < 16384 ? 21.16 : prompt.size() < 100000 ? 22.54 : 23.25);
       continue;
     }
-    REQUIRE(p.size > 0 && p.size <= 15);
-    int picks[16];
-    std::fill_n(picks, 16, -123456);
+    REQUIRE(p.size > 0 && p.size <= kMaxDraft);
+    const int width = old ? 16 : gate.width(p, rem);
+    p.size = std::min(p.size, width - 1);
+    int picks[32];
+    std::fill_n(picks, 32, -123456);
     for (int j = 0; j <= p.size && output.size() + j < target.size(); ++j) {
       picks[j] = target[output.size() + j];
       if (j == p.size || picks[j] != p.ids[j]) break;
@@ -127,7 +129,7 @@ Stats replay(const Tokenizer& tok, const IDs& prompt, const IDs& target, int max
     ++stats.rounds;
     stats.accepted += n - 1;
     stats.misses += n == 1;
-    if (!old) gate.observe_verify(p, n, prompt.size() < 16384 ? 22.95 : prompt.size() < 100000 ? 26.26 : 28.23);
+    if (!old) gate.observe_verify(p, n, width == 32 ? 28.5 : prompt.size() < 16384 ? 22.95 : prompt.size() < 100000 ? 26.26 : 28.23);
   }
   REQUIRE(output == target);
   REQUIRE(1 + stats.singles + stats.rounds + stats.accepted == int(target.size()));
@@ -168,7 +170,7 @@ void edits(const Tokenizer& tok) {
   REQUIRE(target.size() == 112 && fingerprint(target) == 0xa8b881367a95e19aull);
   auto [a,b] = compare("native edit", tok, plain(tok, native_edit), target, 220);
   REQUIRE(a.singles == 8 && a.rounds == 8 && a.accepted == 95);
-  REQUIRE(b.first == DraftRoute::Edit && !b.singles && b.rounds == 7 && b.accepted == 104);
+  REQUIRE(b.first == DraftRoute::Edit && !b.singles && b.rounds == 4 && b.accepted == 107);
 
   auto check = [&](const char* name, std::string instruction, std::string source, std::string answer) {
     auto p = plain(tok, instruction + ":\n\n" + source);
@@ -247,7 +249,7 @@ void realignment(const Tokenizer& tok) {
   };
   auto check_tail = [&] {
     const auto p = index.propose();
-    REQUIRE(p.route == DraftRoute::Edit && p.size == std::min(15, int(source.size()-pos)));
+    REQUIRE(p.route == DraftRoute::Edit && p.size == std::min(kMaxDraft, int(source.size()-pos)));
     REQUIRE(p.has_more == (source.size()-pos >= 16));
     REQUIRE(std::equal(p.ids.begin(), p.ids.begin()+p.size, source.begin()+pos));
   };
@@ -374,13 +376,13 @@ void byte_boundaries(const Tokenizer& tok) {
     REQUIRE(p.route == DraftRoute::Bytes && p.size == int(ids.size())-1 && !p.has_more);
     REQUIRE(std::equal(ids.begin()+1, ids.end(), p.ids.begin()));
   }
-  const std::string label = "ORB-123-456-789-012-345-678-901-234-567-890";
+  const std::string label = "ORB-123-456-789-012-345-678-901-234-567-890-123-456-789-012-345-678-901-234";
   const auto ids = tok.encode(label);
-  REQUIRE(ids.size() > 16);
+  REQUIRE(ids.size() > 32);
   index.reset(plain(tok, "Find the label [" + label + "]."), 64, &tok);
   index.append(ids[0]);
   p = index.propose();
-  REQUIRE(p.route == DraftRoute::Bytes && p.size == 15 && p.has_more);
+  REQUIRE(p.route == DraftRoute::Bytes && p.size == 31 && p.has_more);
   REQUIRE(std::equal(p.ids.begin(), p.ids.end(), ids.begin()+1));
   std::puts("bytes: ambiguity, noncanonical split, alternate identifiers and punctuation OK");
 }
@@ -415,13 +417,13 @@ Below her, the girl tried again. This time the thin, unsteady sound lasted all t
 
 void commit_boundaries() {
   int cases = 0;
-  for (int width = 1; width <= 15; ++width) {
+  for (int width = 1; width <= kMaxDraft; ++width) {
     DraftProposal p;
     p.size = width;
     for (int j = 0; j < width; ++j) p.ids[j] = 7 + j;
     for (int mismatch = 0; mismatch <= width; ++mismatch) {
-      for (int stop = 1; stop <= 16; ++stop) {
-        int picks[16] = {}; // zeros deliberately match all padding
+      for (int stop = 1; stop <= 32; ++stop) {
+        int picks[32] = {}; // zeros deliberately match all padding
         for (int i = 0; i < mismatch; ++i) picks[i] = p.ids[i];
         int emitted = 0;
         const int count = commit_verified(p, picks, [&](int id) {
@@ -457,13 +459,13 @@ void automaton() {
   sam.reset(long_copy, 128);
   for (int i = 0; i < 73; ++i) sam.append(i);
   p = sam.propose();
-  REQUIRE(p.match == 73 && p.size == 15 && p.ids[0] == 73 && p.ids[14] == 87);
+  REQUIRE(p.match == 73 && p.size == 31 && p.ids[0] == 73 && p.ids[22] == 95 && p.ids[30] == 7);
   REQUIRE(p.has_more);
-  for (int n : {15,16}) {
+  for (int n : {15,16,30,31,32}) {
     sam.reset(std::span<const int>(long_copy).first(n), 3);
     for (int i = 0; i < 3; ++i) sam.append(i);
     p = sam.propose();
-    REQUIRE(p.size == 15 && p.has_more == (n == 16));
+    REQUIRE(p.size == std::min(n, 31) && p.has_more == (n >= 16));
   }
 
   std::mt19937 rng(0x2051);
@@ -483,7 +485,7 @@ void automaton() {
         REQUIRE(sam.longest_match() == len);
         p = sam.propose();
         if (len >= 3) {
-          REQUIRE(p.match == len && p.size && p.size <= 15);
+          REQUIRE(p.match == len && p.size && p.size <= kMaxDraft);
           IDs observed(hist.end() - len, hist.end());
           observed.insert(observed.end(), p.ids.begin(), p.ids.begin() + p.size);
           REQUIRE(std::search(hist.begin(), hist.end(), observed.begin(), observed.end()) != hist.end());
@@ -550,6 +552,63 @@ void rewind(const Tokenizer& tok) {
   std::puts("rollback: cold/reused prompt, changed branches, page and ring boundaries, deep rewind OK");
 }
 
+void extensions(const Tokenizer& tok) {
+  IDs source(64);
+  for (int i = 0; i < 64; ++i) source[i] = 1000 + i;
+  SuffixDraft sam;
+  sam.reset(source, 128);
+  sam.append(999);
+  DraftProposal neural;
+  neural.route = DraftRoute::DFlash;
+  neural.size = 15;
+  std::copy_n(source.begin(), 15, neural.ids.begin());
+  const auto before = sam.propose();
+  const auto allocations = meter::calls;
+  auto extended = neural;
+  sam.extend_dflash(extended);
+  REQUIRE(extended.size == 31 && extended.match == 15);
+  REQUIRE(std::equal(extended.ids.begin(), extended.ids.end(), source.begin()));
+  REQUIRE(sam.longest_match() == 0 && sam.propose().ids == before.ids && meter::calls == allocations);
+  auto partial = neural;
+  partial.ids[6] = 9000;
+  sam.extend_dflash(partial);
+  REQUIRE(partial.match == 8 && partial.size == 31 && partial.ids[15] == source[15]);
+  auto weak = neural;
+  weak.ids[7] = 9000;
+  sam.extend_dflash(weak);
+  REQUIRE(weak.size == 15);
+  IDs ambiguous = source;
+  ambiguous.insert(ambiguous.end(), source.begin(), source.begin() + 15);
+  ambiguous.push_back(9999);
+  sam.reset(ambiguous, 128);
+  sam.append(999);
+  auto disputed = neural;
+  sam.extend_dflash(disputed);
+  REQUIRE(disputed.size == 15);
+  sam.reset(std::span<const int>(source).first(18), 128);
+  sam.append(source[18]);
+  auto short_tail = neural;
+  sam.extend_dflash(short_tail);
+  REQUIRE(short_tail.size == 19 && short_tail.ids[18] == source[18]);
+
+  std::string body = "start";
+  for (int i = 100; i < 150; ++i) body += " " + std::to_string(i);
+  const IDs edit = tok.encode(body);
+  sam.reset(plain(tok, "Copy verbatim:\n" + body), 128, &tok);
+  sam.append(edit.front());
+  const auto live = sam.propose();
+  REQUIRE(live.route == DraftRoute::Edit && live.size == 31);
+  std::copy_n(edit.begin() + 1, 15, neural.ids.begin());
+  neural.ids[0] = 9999; // rejoin the edit cursor after this substitution
+  sam.extend_dflash(neural);
+  REQUIRE(neural.size == 31 && neural.match == 14 && neural.ids[0] == 9999);
+  REQUIRE(std::equal(neural.ids.begin() + 15, neural.ids.end(), edit.begin() + 16));
+  REQUIRE(sam.propose().ids == live.ids);
+  sam.append(edit[1]);
+  REQUIRE(sam.propose().ids[0] == edit[2]);
+  std::puts("DFlash extensions: exact, partial, weak, ambiguous, short and edit resync OK");
+}
+
 void economics() {
   SpeculationGate gate(0);
   DraftProposal neural;
@@ -576,6 +635,35 @@ void economics() {
   REQUIRE(SpeculationGate(80*1024).choose(weak, false, 2) == DraftRoute::None);
   REQUIRE(gate.choose({}, true, 16) == DraftRoute::DFlash);
   REQUIRE(gate.expected_tps(neural, 16, true) > gate.expected_tps(neural, 16));
+  for (int context : {0, 81920, 145408}) {
+    SpeculationGate prices(context);
+    DraftProposal copy;
+    copy.route = DraftRoute::Edit;
+    for (int n = 1; n <= 31; ++n) {
+      copy.size = n;
+      for (int rem = 1; rem <= 35; ++rem) {
+        auto narrow = copy;
+        narrow.size = std::min(n, 15);
+        const bool win = prices.expected_tps(copy, rem, true, 32) >
+                         prices.expected_tps(narrow, rem, true, 16);
+        REQUIRE(prices.width(copy, rem) == (win ? 32 : 16));
+      }
+    }
+    REQUIRE(prices.width(copy, 32) == 32 && prices.width(copy, 17) == 16);
+    auto hybrid = neural;
+    hybrid.size = 31;
+    REQUIRE(prices.width(hybrid, 32) == 16);
+    hybrid.match = 15;
+    REQUIRE(prices.width(hybrid, 32) == 32);
+    const auto narrow_ms = prices.expected_tps(neural, 16, true);
+    for (int i = 0; i < 12; ++i) prices.observe_verify(copy, 32, 80);
+    REQUIRE(prices.width(copy, 32) == 16);
+    REQUIRE(prices.expected_tps(neural, 16, true) == narrow_ms);
+    for (int i = 0; i < 12; ++i) prices.observe_verify(copy, 32, 25);
+    REQUIRE(prices.width(copy, 32) == 32);
+    prices.observe_verify(copy, 1, 25);
+    REQUIRE(prices.width(copy, 32) == 16);
+  }
   int trials = 0;
   for (int i = 0; i < 128; ++i) {
     if (gate.choose({}, true, 16) == DraftRoute::DFlash) {
@@ -685,6 +773,7 @@ int main(int argc, char** argv) {
     automaton();
     rewind(tok);
     economics();
+    extensions(tok);
     edits(tok);
     rename_replay(tok);
     realignment(tok);

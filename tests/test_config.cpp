@@ -74,7 +74,7 @@ void discovery_and_legacy(const Fixture& f) {
     auto app = load_app_config(f.file);
     CHECK(app.server.host == "127.0.0.1" && app.server.port == 8090 && !app.server.lazy_load);
     CHECK(app.kv_cache.directory.empty() && app.kv_cache.max_mib == 8192 && app.kv_cache.context_cache_mib == 2304);
-    CHECK(app.sampling.spec_sample && app.sampling.reasoning_effort == "high");
+    CHECK(app.sampling.spec_sample == SpecSample::Wmma && app.sampling.reasoning_effort == "high");
     auto p = app.registry.models().front().sampling_defaults;
     CHECK(p.temp == 0 && p.top_p == 1 && p.min_p == 0 && p.top_k == 0 && !p.has_penalties() && !p.has_seed);
     CHECK(app.registry.default_model().id == "b" && app.registry.default_model().sampling_defaults.top_k == 5);
@@ -111,7 +111,7 @@ void precedence(const Fixture& f) {
   CHECK(app.server.host == "localhost" && app.server.port == 65535 && !app.server.lazy_load);
   CHECK(app.kv_cache.directory == f.dir / u8"data/\u7f13\u5b58/kv");
   CHECK(app.kv_cache.max_mib == 512 && app.kv_cache.context_cache_mib == 128);
-  CHECK(!app.sampling.spec_sample && app.sampling.reasoning_effort == "low");
+  CHECK(app.sampling.spec_sample == SpecSample::Off && app.sampling.reasoning_effort == "low");
   CHECK(fs::path(app.registry.default_model().model_path) == f.dir / "nested/weights/model.gguf");
   CHECK(fs::path(app.registry.default_model().tokenizer_path) == f.dir / "nested/tokenizer.json");
   auto p = app.registry.find("plain")->sampling_defaults;
@@ -132,7 +132,7 @@ void precedence(const Fixture& f) {
     CHECK(s.top_k == (key == "--default-top-k" ? 0 : p.top_k));
     CHECK(s.penalty == (key == "--default-rep-penalty" ? 0.3 : p.penalty));
     CHECK(s.frequency == p.frequency && s.presence == p.presence && s.has_seed && s.seed == p.seed);
-    CHECK(!one.sampling.spec_sample && one.server.port == 65535 && one.kv_cache.max_mib == 512);
+    CHECK(one.sampling.spec_sample == SpecSample::Off && one.server.port == 65535 && one.kv_cache.max_mib == 512);
   }
 
   auto cli = flags({"--host","127.0.0.1","--port","8090","--lazy-load","--kv-cache-dir","local",
@@ -142,7 +142,7 @@ void precedence(const Fixture& f) {
   auto all = load_app_config(f.file, {}, cli);
   CHECK(all.server.host == "127.0.0.1" && all.server.port == 8090 && all.server.lazy_load);
   CHECK(all.kv_cache.directory == "local" && all.kv_cache.max_mib == 0 && all.kv_cache.context_cache_mib == 2304);
-  CHECK(all.sampling.spec_sample && all.sampling.reasoning_effort == "xhigh");
+  CHECK(all.sampling.spec_sample == SpecSample::Wmma && all.sampling.reasoning_effort == "xhigh");
   auto plain = all.registry.find("plain")->sampling_defaults;
   CHECK(plain.temp == 0 && plain.top_p == 1 && plain.top_k == 12 && plain.min_p == 0 && plain.penalty == 1);
   CHECK(plain.has_seed && plain.seed == 17 && plain.frequency == -0.1 && plain.presence == 0.4);
@@ -158,7 +158,7 @@ void precedence(const Fixture& f) {
   model.id = "single";
   model.model_path = "m.gguf";
   auto single = resolve_app_config(model, flags({"--spec-sample","off","--default-temp",".5","--port","1"}));
-  CHECK(!single.sampling.spec_sample && single.server.port == 1);
+  CHECK(single.sampling.spec_sample == SpecSample::Off && single.server.port == 1);
   CHECK(single.registry.default_model().sampling_defaults.temp == 0.5);
 }
 
@@ -189,7 +189,12 @@ void cache_and_paths(const Fixture& f) {
   CHECK(app.server.lazy_load && app.server.port == 1);
   CHECK(app.sampling.defaults.temp == 10 && app.sampling.defaults.top_k == INT_MAX);
   CHECK(app.sampling.defaults.has_seed && app.sampling.defaults.seed == 0);
-  CHECK(app.sampling.reasoning_effort == "medium" && app.sampling.spec_sample);
+  CHECK(app.sampling.reasoning_effort == "medium" && app.sampling.spec_sample == SpecSample::Wmma);
+  root.get("sampling")->set("spec_sample", "reject");
+  f.write(json::dumps(root));
+  CHECK(load_app_config(f.file).sampling.spec_sample == SpecSample::Reject);
+  CHECK(load_app_config(f.file, {}, flags({"--spec-sample=off"})).sampling.spec_sample == SpecSample::Off);
+  CHECK(load_app_config(f.file, {}, flags({"--spec-sample=reject"})).sampling.spec_sample == SpecSample::Reject);
 }
 
 void invalid_json(const Fixture& f) {

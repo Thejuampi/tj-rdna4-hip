@@ -69,7 +69,7 @@ struct KvCacheConfig {
 struct SamplingConfig {
   SamplerParams defaults;
   std::string reasoning_effort = kDefaultReasoningEffort;
-  bool spec_sample = true;
+  SpecSample spec_sample = SpecSample::Wmma;
 };
 
 struct AppConfig {
@@ -87,7 +87,7 @@ struct AppCliOverrides {
   std::optional<int> kv_cache_mib;
   std::optional<int> context_cache_mib;
   std::optional<std::string> reasoning_effort;
-  std::optional<bool> spec_sample;
+  std::optional<SpecSample> spec_sample;
   // Only explicitly supplied --default-* fields, keyed like the HTTP sampler.
   json::Value sampling = json::Value::object();
 

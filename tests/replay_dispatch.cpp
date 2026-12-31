@@ -93,12 +93,25 @@ hipError_t record(const char* name, int gx, int gy, int gz, int bx, void** args)
     CHECK(bx == 256 && gx == (rows + 127) / 128 && gy == 1 && gz == *static_cast<int*>(args[6]));
     if (rows == rdna4::VOCAB) CHECK((l.name == "ggml_gemm_v16_full_IQ4_XS" || l.name == "ggml_gemm_v16_sk_Q4_K") && gz == 1);
   }
+  if (l.name.starts_with("ggml_gemm_v32_full_")) {
+    l.dst = pointer(args[2]);
+    l.rows = *static_cast<int*>(args[4]);
+    CHECK(*static_cast<int*>(args[3]) == 32 && bx == 256 && gx == (l.rows + 127) / 128);
+    CHECK(gy == 1 && gz == *static_cast<int*>(args[6]));
+  }
+  if (l.name == "ver32_kv_q8_0") {
+    CHECK(gx == 4 && gy == 1 && gz == 26 && bx == 256);
+    CHECK(pointer(args[4]) == static_cast<const float*>(pointer(args[3])) + 26 * 32 * rdna4::KV_DIM);
+  }
+  if (l.name.starts_with("lc_attn_ver16_") || l.name.starts_with("tree_attn_ver16_")) {
+    l.buffer = pointer(args[0]);
+    l.side = pointer(args[l.name.ends_with("_q8") ? 9 : 6]);
+    CHECK(gx == 64 && gy == 1 && gz == 1 && bx == 512);
+  }
   if (l.name == "ver16_kv_q8_0") {
     CHECK(gx == 4 && gy == 1 && gz == 26 && bx == 256);
     CHECK(pointer(args[4]) == static_cast<const float*>(pointer(args[3])) + 26 * 16 * rdna4::KV_DIM);
   }
-  if (l.name == "lc_attn_ver16_q8" || l.name == "lc_attn_ver16_slide")
-    CHECK(gx == 64 && gy == 1 && gz == 1 && bx == 512);
 #endif
   if (l.name == "weight_delta") {
     l.dst = pointer(args[0]);
@@ -250,12 +263,12 @@ void check_slots(Engine& e, int t) {
       const auto& next = trace.at(i+1);
       if (boundary == 2*LAYERS-1) CHECK(next.name == "rms_norm_add");
       else {
-        CHECK(next.name == (t == 1 ? "raw_norm_delta" : "ver16_norm_delta"));
+        CHECK(next.name == (t == 1 ? "raw_norm_delta" : t == 32 ? "ver32_norm_delta" : "ver16_norm_delta"));
         CHECK(next.buffer == (branch ? e.d_downbuf_ : e.d_obuf_));
       }
       ++applied;
     } else {
-      CHECK(l.name == (t == 1 ? "raw_norm_split4" : "ver16_norm_split4"));
+      CHECK(l.name == (t == 1 ? "raw_norm_split4" : t == 32 ? "ver32_norm_split4" : "ver16_norm_split4"));
       CHECK(l.buffer == e.d_part_);
     }
     ++boundary;
@@ -554,7 +567,7 @@ void registry_replay(const GgufFile& model, const char* base, const std::filesys
         trace.clear();
         e.run_forward_body(t, t != 256);
         if (t == 1) e.run_head_t1(1);
-        if (t == 16) e.run_head_t16();
+        if (t == 16) e.run_verify_head(16);
         const auto eager = trace;
         trace.clear();
         CHECK(replay(t == 1 ? e.graph_dec1_ : t == 16 ? e.graph_ver16_ : e.graph_pre256_) == hipSuccess);
@@ -713,6 +726,90 @@ void prefill_attention(Engine& e) {
 }
 #endif
 
+#ifndef REPLAY_V090
+void wide_teacher(Engine& e, WeightDeltaFile& patch) {
+  CHECK(e.estimate_gguf_workspace(256) == 110754560);
+  CHECK(e.can_verify32());
+  std::vector<float> parts(128 * INTER), q(32 * Q_DIM), gate(32 * Q_DIM), logits(32 * VOCAB);
+  std::vector<_Float16> half(256 * INTER);
+  alignas(VerifyPosition) int pos[sizeof(VerifyPosition) / sizeof(int)]{};
+  float markers[5]{};
+  e.d_part_ = parts.data(); e.d_zh_ = half.data(); e.d_qbuf_ = q.data();
+  e.d_gatebuf_ = gate.data(); e.d_pos_ = pos;
+  e.d_logits_batch_ = e.d_m1_ = logits.data();
+  e.d_m2_ = logits.data() + 256 * INTER;
+  e.d_h_ = markers; e.d_obuf_ = markers+1; e.d_downbuf_ = markers+2;
+  for (bool patched : {false,true}) {
+    if (patched) {
+      e.delta_ = std::make_unique<Engine::DeviceDelta>();
+      e.delta_->slots = patch.slots;
+      e.delta_->data = patch.payload.data();
+      e.delta_->residual = patch.residual;
+    }
+    for (bool taps : {false,true}) {
+      e.d_draft_feats_ = taps ? markers+3 : nullptr;
+      e.ensure_graphs();
+      CHECK(!e.graph_ver32_ && !e.graph_ver16_tree_);
+      const auto narrow = e.graph_ver16_;
+      e.ensure_graphs(true);
+      CHECK(e.graph_ver32_ && narrow == e.graph_ver16_);
+      trace.clear();
+      e.run_forward_body(32,true);
+      e.run_verify_head(32);
+      CHECK(trace == *reinterpret_cast<Trace*>(e.graph_ver32_));
+      CHECK(int(trace.size()) == 737 + 68*patched + 5*taps);
+      CHECK(count("ggml_gemm_v32_full_") == 4*LAYERS+1 && !count("ggml_gemm_v16_"));
+      CHECK(count("ver32_ffn_gate_") == LAYERS && count("ver32_ffn_up_") == LAYERS);
+      CHECK(count("ver32_kv_q8_0") == LAYERS && count("ver32_qk_write") == LAYERS);
+      CHECK(count("lc_attn_ver16_q8") == 2*FULL_LAYERS && count("lc_attn_ver16_slide") == 2*SLIDE_LAYERS);
+      CHECK(count("ver16_merge_gate") == 2*LAYERS && count("capture_feat") == 5*taps);
+      int group = 0;
+      for (size_t i = 0; i < trace.size(); ++i) {
+        const auto& l = trace[i];
+        if (!l.name.starts_with("lc_attn_ver16_")) continue;
+        int offset = (group & 1) * 16 * Q_DIM;
+        CHECK(l.buffer == q.data()+offset && l.side == pos+(group&1));
+        const auto& merge = trace.at(i+1);
+        CHECK(merge.name == "ver16_merge_gate" && merge.grid == 16*HEADS);
+        CHECK(merge.side == gate.data()+offset && merge.dst == half.data()+offset);
+        ++group;
+      }
+      const auto& head = trace[trace.size()-3];
+      CHECK(head.name == "ggml_gemm_v32_full_IQ4_XS" && head.rows == VOCAB && head.gz == 1);
+      CHECK(head.dst == e.d_m1_ && head.weight == e.weights_.g_head.data);
+      CHECK(trace[trace.size()-2].gy == 32 && trace.back().gy == 32 && count("raw_pick_") == 2);
+      if (patched) check_slots(e,32);
+      const auto wide = e.graph_ver32_;
+      e.ensure_graphs(false, true);
+      CHECK(e.graph_ver16_tree_ && narrow == e.graph_ver16_ && wide == e.graph_ver32_);
+      trace.clear();
+      e.run_forward_body(16, true, true);
+      e.run_verify_head(16);
+      CHECK(trace == *reinterpret_cast<Trace*>(e.graph_ver16_tree_));
+      CHECK(count("tree_ver16_qk_write") == SLIDE_LAYERS && count("ver16_qk_write_q8") == FULL_LAYERS);
+      CHECK(count("tree_attn_ver16_q8") == FULL_LAYERS && count("tree_attn_ver16_slide") == SLIDE_LAYERS);
+      CHECK(!count("lc_attn_ver16_") && !count("ver32_") && count("ver16_merge_gate") == LAYERS);
+      for (const auto& l : trace)
+        if (l.name.starts_with("tree_attn_ver16_")) CHECK(l.buffer == q.data() && l.side == pos);
+      CHECK(count("capture_feat") == 5*taps);
+      if (patched) check_slots(e,16);
+      trace.clear();
+      e.run_forward_body(16, true);
+      e.run_verify_head(16);
+      CHECK(trace == *reinterpret_cast<Trace*>(narrow) && !count("tree_"));
+      e.destroy_graphs();
+      CHECK(!e.graph_ver32_ && !e.graph_ver16_tree_);
+    }
+    e.delta_.reset();
+  }
+  e.d_part_ = e.d_gatebuf_ = e.d_qbuf_ = e.d_h_ = e.d_m1_ = e.d_m2_ = e.d_logits_batch_ = nullptr;
+  e.d_draft_feats_ = e.d_obuf_ = e.d_downbuf_ = nullptr;
+  e.d_zh_ = nullptr; e.d_pos_ = nullptr;
+  std::puts("PASS verify32 graph/eager base + delta, with/without taps, both attention groups and one head");
+  std::puts("PASS tree verify16 graph/eager alongside linear verify16 and verify32, GGUF arena 110754560 B");
+}
+#endif
+
 void teacher(Engine& e, WeightDeltaFile& patch) {
   std::vector<float> parts(8 * 16 * INTER);
   float markers[6]{};
@@ -727,7 +824,11 @@ void teacher(Engine& e, WeightDeltaFile& patch) {
     e.d_draft_feats_ = taps ? markers+5 : nullptr;
     trace.clear();
     e.run_forward_body(t, grouped);
+#ifdef REPLAY_V090
     if (t == 16) e.run_head_t16(); else e.run_head_t1(t);
+#else
+    if (t == 16) e.run_verify_head(16); else e.run_head_t1(t);
+#endif
     CHECK(count("capture_feat") == (taps ? 5 : 0));
     return int(trace.size());
   };
@@ -963,6 +1064,7 @@ int run(int argc, char** argv) {
 #ifndef REPLAY_V090
   if (argc == 4) registry_replay(model, argv[1], argv[3], patch);
   prefill_gemm(e, patch);
+  wide_teacher(e, patch);
 #endif
   teacher(e, patch);
   drafter(e);

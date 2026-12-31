@@ -13,8 +13,8 @@
 
 namespace rdna4 {
 
-// One complete copy plus up to 15 further tokens committed by verify16.
-inline constexpr size_t kCycleRewindLimit = kMaxCyclePeriod + 15;
+// One complete copy plus up to 31 further tokens committed by verify32.
+inline constexpr size_t kCycleRewindLimit = kMaxCyclePeriod + 31;
 
 // Each projected row occupies one physical prompt position, outside the vocabulary.
 inline constexpr int kImageRow = -1;

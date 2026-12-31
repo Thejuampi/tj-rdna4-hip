@@ -41,7 +41,12 @@ static uint32_t byte_perm(uint32_t hi, uint32_t lo, uint32_t sel) {
 #define __syncwarp() ((void)0)
 #define __builtin_amdgcn_perm byte_perm
 #define __builtin_amdgcn_sched_barrier(x) ((void)0)
+// Emulate a read from one of three wave registers. Each register holds
+// one value per column in both 16-lane rows. Initialize before parallel work.
+static uint32_t lane_table[3][16];
+#define __builtin_amdgcn_permlane16_var(old, reg, sel, fi, bc) lane_table[reg][(sel) & 15]
 #include "r16.inc"
+#undef __builtin_amdgcn_permlane16_var
 thread_local unsigned native_exp_calls;
 static float native_exp(float x) { ++native_exp_calls; return std::exp2(x); }
 #define __all(x) (x)
@@ -114,13 +119,18 @@ template<int QT> void weights(const GgufFile& file) {
   constexpr bool compact = QT == 18 || QT == 21 || QT == 22;
   constexpr bool masks = QT == 16 || QT == 17 || compact;
   constexpr int words = IqGridLds<QT>::WORDS;
-  alignas(16) uint32_t grid[QT == 23 ? 256 : words + (masks ? 32 : 0)]{}, old_grid[words]{};
+  alignas(16) uint32_t grid[QT == 23 ? 256 : words]{}, old_grid[words]{};
   for (int t = 0; t < 256; ++t) {
     if constexpr (QT == 23)
       reinterpret_cast<v16::H2*>(grid)[t] = v16::iq4_pair(t, kvalues_iq4nl);
     else {
       IqGridLds<QT>::load(grid, t);
-      if (masks && t < 16) reinterpret_cast<uint2*>(grid + words)[t] = nibble_mask(t);
+      if (masks && t < 16) {
+        const auto m = nibble_mask(t);
+        lane_table[0][t] = m.x;
+        lane_table[1][t] = m.y;
+        lane_table[2][t] = make_lane_scale_ab<QT, masks>(t);
+      }
     }
     if constexpr (compact || QT == 23) {
       IqGridLds<QT>::load(old_grid, t);
@@ -179,10 +189,10 @@ template<int QT> void weights(const GgufFile& file) {
               half8 a = wmma_half8_r16(true, w);
               std::memcpy(actual + u*16 + 8*h, &a, sizeof(a));
             };
-            for_each_u_r16<QT, packed_wmma_r16<QT>, false, false, masks || QT == 23>(
-                sb, 0, 16, h, c, grid, emit);
+            for_each_u_r16<QT, packed_wmma_r16<QT>, false, false, QT == 23, masks, masks>(
+                sb, 0, 16, h, c, grid, emit, true, uint2{0,1}, 2);
             if constexpr (compact) {
-              // Check the W1-A nibble-mask table against ALU sign masks too.
+              // Check the lane-register tables against ALU sign masks too.
               for_each_u_r16<QT, true>(sb, 0, 16, h, c, old_grid, [&](int u, half8 a) {
                 std::memcpy(original + u*16 + 8*h, &a, sizeof(a));
               });

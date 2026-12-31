@@ -5,6 +5,7 @@
 #include "server.h"
 #include "suffix_draft.h"
 #include "weights.h"
+#include "kernels/verify_tree.h"
 #include <array>
 #include <functional>
 #include <initializer_list>
@@ -29,7 +30,7 @@ struct EngineConfig {
   bool fp32_q4_scales = false;
   bool use_graphs = true;
   bool use_spec = true;
-  bool spec_sample = true; // --spec-sample=off keeps greedy speculation enabled
+  SpecSample spec_sample = SpecSample::Wmma; // --spec-sample=off keeps greedy speculation enabled
   const Tokenizer* tokenizer = nullptr; // Borrowed from the owning model session.
   bool strict_memory = false;
   bool cold_prefix_only = false; // Diagnostic comparisons against a fresh page prefill.
@@ -58,6 +59,12 @@ public:
   // Verify T=16 tokens with lossless FP16-WMMA forward + FP16-WMMA lm_head + GPU argmax.
   // Copies top-1 argmax IDs [16] to h_picks. If h_logits_out != nullptr, also copies [16, VOCAB].
   void verify16(const int* ids16, int pos0, int* h_picks, float* h_logits_out = nullptr);
+
+  // The GGUF head borrows both consecutive FFN slots after the last layer.
+  bool can_verify32() const {
+    return weights_.is_gguf && cfg_.max_t >= 32 && 2ull * cfg_.max_t * INTER >= 32ull * VOCAB;
+  }
+  void verify32(const int* ids32, int pos0, int* h_picks, float* h_logits_out = nullptr);
 
   // Single decode step T=1: runs HIP graph (forward(1) + lm_head + draft_argmax), returns next token.
   // If h_logits_out != nullptr, copies [VOCAB] raw logits to host.
@@ -113,7 +120,7 @@ public:
   void upload_pos(int pos0, int slot);
   void wait_h2d(int slot);
   void record_h2d(int slot);
-  void ensure_graphs();
+  void ensure_graphs(bool need_ver32 = false, bool need_tree = false);
   void destroy_graphs();
   void profile_at(int pos0);
 
@@ -138,16 +145,18 @@ private:
   size_t workspace_layout(int max_t, bool gguf, bool allocate);
   void free_workspace();
   void submit_prefill(int slot, int pos0, int T);
-  void run_forward_body(int T, bool with_head);
-  template<bool Patched> void run_forward_impl(int T, bool with_head);
+  void run_forward_body(int T, bool with_head, bool tree = false);
+  template<bool Patched> void run_forward_impl(int T, bool with_head, bool tree);
   struct DeviceDelta;
   std::unique_ptr<DeviceDelta> delta_;
   bool load_weight_delta(std::string* err);
   void apply_weight_delta(int layer, int branch, int T, float* y, const float* x,
                           const _Float16* packed);
   void run_head_t1(int T);
-  void run_head_t16();
-  void submit_verify16(const int* ids16, int pos0);
+  void run_verify_head(int T);
+  void submit_verify(const int* ids, int pos0, int T, const VerifyPosition* layout = nullptr);
+  void commit_tree(uint64_t path, int rows);
+  void read_verify(int T, int* picks, float* logits);
   const topk::Batch* read_top128();
   float* read_logit_rows(int first, int count);
 
@@ -157,10 +166,10 @@ private:
   void run_linear_silu_down(const TernaryWeight& w, float* m1, float* m2, float* out, int T);
   const _Float16* prepare_gguf_input(const float* xin, int T, int K,
                                      std::initializer_list<const GgufWeight*> consumers);
-  // T <= 16. Write [split][token][row] and leave reduction to the caller.
+  // T <= 16 or verify32. Write [split][token][row] and leave reduction to the caller.
   void launch_gguf_splitk(const GgufWeight& w, float* xin, float* dst, int T, int nsk, int bucket);
   void run_gguf_linear(const GgufWeight& w, float* xin, float* out, int T, bool x_already_f16 = false,
-                       int bucket = 2, const _Float16* packed256 = nullptr);
+                       int bucket = 2, const _Float16* packed256 = nullptr, bool verify32 = false);
 
   EngineConfig cfg_;
   hipModule_t mod_ = nullptr;
@@ -188,6 +197,8 @@ private:
   uint64_t graph_kv_gen_ = UINT64_MAX;
   bool graphs_warmed_ = false;
   hipGraphExec_t graph_dec1_ = nullptr;     // forward(1) + head(1) + argmax(1)
+  hipGraphExec_t graph_ver16_tree_ = nullptr; // captured on first branched verify
+  hipGraphExec_t graph_ver32_ = nullptr;    // captured on first wide verify
   hipGraphExec_t graph_ver16_ = nullptr;    // forward(16) FP16 + head(16) + argmax(16)
   hipGraphExec_t graph_pre256_ = nullptr;   // forward(256)
 
@@ -220,17 +231,17 @@ private:
   float* d_attn_acc_ = nullptr;
   float* d_attn_m_ = nullptr;
   float* d_attn_l_ = nullptr;
-  float* d_logits_batch_ = nullptr; // [16, VOCAB] (row 0 also serves T=1!)
-  int* d_pos_ = nullptr;
-  int* d_pick_ids_ = nullptr;       // [16]
-  float* d_pick_vals_ = nullptr;    // [16]
+  float* d_logits_batch_ = nullptr; // 16 rows, or 32 across both FFN slots
+  int* d_pos_ = nullptr;            // one or two linear bases, or a VerifyPosition
+  int* d_pick_ids_ = nullptr;       // [32]
+  float* d_pick_vals_ = nullptr;    // [32]
 
   // Double-buffered pinned host staging + event fences (zero async race!)
   float* h_eraw_[2] = {nullptr, nullptr};
   int* h_pos_[2] = {nullptr, nullptr};
   hipEvent_t ev_h2d_[2] = {nullptr, nullptr};
   int h2d_slot_ = 0;
-  int* h_pick_ids_ = nullptr;       // [16]
+  int* h_pick_ids_ = nullptr;       // [32]
   // Lazy pinned staging. Greedy requests allocate neither buffer.
   topk::Batch* h_top128_ = nullptr;
   float* h_verify_logits_ = nullptr;

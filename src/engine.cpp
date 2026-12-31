@@ -2,6 +2,7 @@
 #include "draft.h"
 #include "npz_reader.h"
 #include "sampler.h"
+#include "sample_tree.h"
 #include "weight_delta.h"
 #include "kernels/prefill_wmma_layout.h"
 #include <algorithm>
@@ -232,6 +233,7 @@ constexpr int Q_SPLITS = gguf_splits(Q_DIM, H);
 constexpr int KV_SPLITS = gguf_splits(KV_DIM, H);
 constexpr int FFN_SPLITS = gguf_splits(INTER, H);
 static_assert(Q_SPLITS == 4 && KV_SPLITS == 26 && FFN_SPLITS == 2);
+static_assert(KV_SPLITS == H / 256); // v32 K/V uses one superblock per split
 static_assert(INTER == 19968 && INTER % 256 == 0);
 
 } // namespace
@@ -367,7 +369,7 @@ void Engine::shutdown() {
 size_t Engine::workspace_layout(int M, bool gguf, bool allocate) {
   constexpr int S_ATTN = 32;
   static_assert(S_ATTN * 16 == prefill_wmma::scratch_rows);
-  const int S_GEMM = 8;
+  constexpr int S_GEMM = 8;
 
   size_t off = 0;
   auto reserve = [&](size_t bytes) {
@@ -396,22 +398,29 @@ size_t Engine::workspace_layout(int M, bool gguf, bool allocate) {
   size_t o_zh       = reserve((size_t)M * INTER * 2);
   size_t o_qa       = gguf ? 0 : reserve((size_t)M * INTER * 1);
   size_t o_asc      = gguf ? 0 : reserve((size_t)(INTER / 128) * M * 4);
-  // The two projection groups reuse the same arena, with at most 16 tokens in either.
-  static_assert(2 * (Q_SPLITS * Q_DIM + KV_SPLITS * KV_DIM) <= S_GEMM * INTER);
-  static_assert(2 * FFN_SPLITS * INTER <= S_GEMM * INTER);
+  // Projections reuse one slot. Q/K/V/gate coexist, O and down do not.
+  constexpr size_t partials = S_GEMM * 16 * INTER;
+  static_assert(32 * 2 * (Q_SPLITS * Q_DIM + KV_SPLITS * KV_DIM) <= partials);
+  static_assert(32 * gguf_splits(H, Q_DIM) * H <= partials);
+  static_assert(32 * gguf_splits(H, INTER) * H <= partials);
+  static_assert(32 * 2 * FFN_SPLITS * INTER == partials);
+  static_assert(gguf_splits(VOCAB, H) == 1 && INTER * sizeof(float) % 256 == 0);
+  static_assert(2ull * DEFAULT_MAXT * INTER >= 32ull * VOCAB);
   static_assert(topk::partials * sizeof(topk::Entry) + sizeof(topk::Batch) <=
-                S_GEMM * 16 * INTER * sizeof(float));
-  size_t part_floats = std::max<size_t>((size_t)S_GEMM * 16 * INTER, (size_t)16 * M * KV_DIM);
+                partials * sizeof(float));
+  size_t part_floats = std::max<size_t>(partials, (size_t)16 * M * KV_DIM);
   size_t o_part     = reserve(part_floats * 4);
   size_t o_aacc     = reserve((size_t)S_ATTN * 16 * Q_DIM * 4);
   size_t o_am       = reserve((size_t)S_ATTN * 16 * HEADS * 4);
   size_t o_al       = reserve((size_t)S_ATTN * 16 * HEADS * 4);
-  // The target and draft heads run outside the layer loop, after m1 dies.
+  // All heads run after the FFN slots die. The wide head uses both slots.
   size_t o_logits   = gguf && (size_t)M * INTER >= 16ull * VOCAB
                         ? o_m1 : reserve((size_t)16 * VOCAB * 4);
-  size_t o_pos      = reserve(16);
-  size_t o_pid      = reserve(16 * 4);
-  size_t o_pval     = reserve(16 * 4);
+  // Each submission uploads either linear group bases or one tree. The
+  // stream orders their uses, and both fit the same 256-byte arena slot.
+  size_t o_pos      = reserve(sizeof(VerifyPosition));
+  size_t o_pid      = reserve(32 * 4);
+  size_t o_pval     = reserve(32 * 4);
 
   if (!allocate) return off;
   arena_bytes_ = off;
@@ -448,11 +457,11 @@ size_t Engine::workspace_layout(int M, bool gguf, bool allocate) {
 
   for (int s = 0; s < 2; s++) {
     CK_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_eraw_[s]), (size_t)M * H * 4, hipHostMallocDefault));
-    CK_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_pos_[s]), sizeof(int), hipHostMallocDefault));
+    CK_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_pos_[s]), sizeof(VerifyPosition), hipHostMallocDefault));
     CK_HIP(hipEventCreateWithFlags(&ev_h2d_[s], hipEventDisableTiming));
     CK_HIP(hipEventRecord(ev_h2d_[s], stream_));
   }
-  CK_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_pick_ids_), 16 * sizeof(int), hipHostMallocDefault));
+  CK_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_pick_ids_), 32 * sizeof(int), hipHostMallocDefault));
   std::printf("[ARENA] unified GPU workspace = %.1f MiB (MAXT=%d)\n", arena_bytes_ / (1024.0 * 1024.0), M);
   return arena_bytes_;
 }
@@ -659,15 +668,18 @@ void Engine::embed_to_gpu(const int* ids, int T, float* d_dst) {
 
 void Engine::destroy_graphs() {
   if (graph_dec1_)   { (void)hipGraphExecDestroy(graph_dec1_);   graph_dec1_   = nullptr; }
+  if (graph_ver16_tree_) { (void)hipGraphExecDestroy(graph_ver16_tree_); graph_ver16_tree_ = nullptr; }
+  if (graph_ver32_)  { (void)hipGraphExecDestroy(graph_ver32_);  graph_ver32_  = nullptr; }
   if (graph_ver16_)  { (void)hipGraphExecDestroy(graph_ver16_);  graph_ver16_  = nullptr; }
   if (graph_pre256_) { (void)hipGraphExecDestroy(graph_pre256_); graph_pre256_ = nullptr; }
   graph_kv_gen_ = UINT64_MAX;
 }
 
-void Engine::ensure_graphs() {
+void Engine::ensure_graphs(bool need_ver32, bool need_tree) {
   if (!cfg_.use_graphs) return;
-  if (graph_dec1_ && graph_ver16_ && graph_pre256_ && graph_kv_gen_ == kv_.generation) return;
-  destroy_graphs();
+  const bool current = graph_dec1_ && graph_ver16_ && graph_pre256_ && graph_kv_gen_ == kv_.generation;
+  if (current && (!need_ver32 || graph_ver32_) && (!need_tree || graph_ver16_tree_)) return;
+  if (!current) destroy_graphs();
 
   hipStream_t saved = stream_;
   if (!graphs_warmed_) {
@@ -677,7 +689,7 @@ void Engine::ensure_graphs() {
     CK_HIP(hipMemcpyAsync(d_pos_, &dummy_pos, sizeof(int), hipMemcpyHostToDevice, saved));
     CK_HIP(hipStreamSynchronize(saved));
     run_forward_body(1, true); run_head_t1(1);
-    run_forward_body(16, true); run_head_t16();
+    run_forward_body(16, true); run_verify_head(16);
     run_forward_body(cfg_.max_t, false);
     CK_HIP(hipStreamSynchronize(saved));
     graphs_warmed_ = true;
@@ -706,8 +718,13 @@ void Engine::ensure_graphs() {
     return exec;
   };
 
+  if (need_tree && !graph_ver16_tree_)
+    graph_ver16_tree_ = capture([&]() { run_forward_body(16, true, true); run_verify_head(16); });
+  if (need_ver32 && !graph_ver32_ && can_verify32())
+    graph_ver32_ = capture([&]() { run_forward_body(32, true); run_verify_head(32); });
+  if (current) return;
   graph_dec1_   = capture([&]() { run_forward_body(1, true); run_head_t1(1); });
-  graph_ver16_  = capture([&]() { run_forward_body(16, true); run_head_t16(); });
+  graph_ver16_  = capture([&]() { run_forward_body(16, true); run_verify_head(16); });
   graph_pre256_ = capture([&]() { run_forward_body(cfg_.max_t, false); });
   graph_kv_gen_ = kv_.generation;
   std::printf("[GRAPHS] captured decode(1) + verify(16, FP16-WMMA) + prefill(%d)\n", cfg_.max_t);
@@ -973,18 +990,19 @@ void Engine::launch_gguf_splitk(const GgufWeight& w, float* xin, float* dst, int
     const bool full_tile = T == 16 && (w.type == GGML_TYPE_IQ4_XS
         ? rows % 16 == 0 && (nsk == 1 || nsk == 2 || nsk == 4)
         : rows % 128 == 0);
-    std::snprintf(kname, sizeof(kname), full_tile ? "ggml_gemm_v16_full_%s" : "ggml_gemm_v16_sk_%s", suf);
+    std::snprintf(kname, sizeof(kname), T == 32 ? "ggml_gemm_v32_full_%s" :
+                  full_tile ? "ggml_gemm_v16_full_%s" : "ggml_gemm_v16_sk_%s", suf);
     void* ag[] = {&d_zh_, const_cast<uint8_t**>(&w.data), &dst, &T, &rows, &K, &nsk};
     launch_timed(bucket, kname, gx, 1, nsk, 256, ag);
   }
 }
 
 void Engine::run_gguf_linear(const GgufWeight& w, float* xin, float* out, int T, bool x_already_f16,
-                             int bucket, const _Float16* packed256) {
+                             int bucket, const _Float16* packed256, bool verify32) {
   int K = w.K, rows = w.rows;
   if (T > 1 && !x_already_f16) packed256 = prepare_gguf_input(xin, T, K, {&w});
 
-  if (T <= 16) {
+  if (T <= 16 || verify32) {
     int nsk = gguf_splits(rows, K);
     launch_gguf_splitk(w, xin, nsk > 1 ? d_part_ : out, T, nsk, bucket);
     if (nsk > 1) {
@@ -1027,14 +1045,14 @@ void Engine::apply_weight_delta(int layer, int branch, int T, float* y, const fl
   launch_timed(12, "weight_delta", T, 1, 1, 256, args);
 }
 
-void Engine::run_forward_body(int T, bool with_head) {
+void Engine::run_forward_body(int T, bool with_head, bool tree) {
   // One choice outside the layer loop. The unpatched graph has no delta nodes.
-  if (delta_) run_forward_impl<true>(T, with_head);
-  else run_forward_impl<false>(T, with_head);
+  if (delta_) run_forward_impl<true>(T, with_head, tree);
+  else run_forward_impl<false>(T, with_head, tree);
 }
 
 template<bool Patched>
-void Engine::run_forward_impl(int T, bool with_head) {
+void Engine::run_forward_impl(int T, bool with_head, bool tree) {
   int hdim = H, mode2 = 2, mode0 = 0;
   float eps = RMS_EPS, peps = POST_NORM_EPS, qs = Q_SCALE;
   void* ae[] = {&d_eraw_, &weights_.final_norm, &d_x_, &hdim, &eps, &mode2};
@@ -1066,7 +1084,7 @@ void Engine::run_forward_impl(int T, bool with_head) {
       });
   // The grouped writers reduce gate partials to FP32 before the merge
   // applies sigmoid, so a gate residual can keep both producer fusions.
-  const bool grouped = with_head && weights_.is_gguf && (T == 1 || T == 16) &&
+  const bool grouped = with_head && weights_.is_gguf && (T == 1 || T == 16 || T == 32) &&
       std::all_of(weights_.layers.begin(), weights_.layers.end(), [](const LayerWeights& L) {
         auto shape = [](const GgufWeight& w, int rows) { return w.rows == rows && w.K == H; };
         return shape(L.g_q, Q_DIM) && shape(L.g_k, KV_DIM) && shape(L.g_v, KV_DIM) &&
@@ -1080,7 +1098,11 @@ void Engine::run_forward_impl(int T, bool with_head) {
         return L.g_o.rows == H && L.g_o.K == Q_DIM && L.g_mlp_down.rows == H && L.g_mlp_down.K == INTER;
       });
   const bool raw = chain && T == 1;
-  const bool verify = chain && T == 16;
+  const bool wide = with_head && T == 32;
+  if (wide && !chain) throw std::invalid_argument("verify32 requires standard GGUF decoder shapes");
+  const bool verify = chain && (T == 16 || wide);
+  if (tree && !(verify && T == 16))
+    throw std::invalid_argument("Tree verification requires grouped GGUF verify16");
   // The verify chain guarantees full H -> INTER tiles for both producers.
   // A gate/up delta needs the original split planes and normalized input.
   auto local_ffn = [&](int layer) {
@@ -1103,16 +1125,16 @@ void Engine::run_forward_impl(int T, bool with_head) {
         // Keep y in FP32 and the original gated input live through the delta.
         // Only then may the next RMS overwrite d_zh_ (residual layout 2).
         float* y = branch == DELTA_DOWN ? d_downbuf_ : d_obuf_;
-        run_gguf_linear(w, x, y, T, verify, 2);
+        run_gguf_linear(w, x, y, T, verify, 2, nullptr, wide);
         apply_weight_delta(layer, branch, T, y, x, nullptr);
         void* args[] = {&d_x_, &y, &post, &pre, &out};
-        launch_timed(0, verify ? "ver16_norm_delta" : "raw_norm_delta", T, 1, 1, 256, args);
+        launch_timed(0, wide ? "ver32_norm_delta" : verify ? "ver16_norm_delta" : "raw_norm_delta", T, 1, 1, 256, args);
         return;
       }
     }
     launch_gguf_splitk(w, x, d_part_, T, 4, 2);
     void* args[] = {&d_x_, &d_part_, &post, &pre, &out};
-    launch_timed(0, verify ? "ver16_norm_split4" : "raw_norm_split4", T, 1, 1, 256, args);
+    launch_timed(0, wide ? "ver32_norm_split4" : verify ? "ver16_norm_split4" : "raw_norm_split4", T, 1, 1, 256, args);
   };
   // Set false for the norm-only A/B. Only the original K/V need plain FP16.
   constexpr bool pair_q8_kv = true;
@@ -1148,7 +1170,7 @@ void Engine::run_forward_impl(int T, bool with_head) {
     // fused packed256 slots. Apply after reduction, before sigmoid or post-RMS.
     auto project = [&](int branch, const GgufWeight& w, float* x, float* y,
                        const _Float16* packed = nullptr) {
-      run_gguf_linear(w, x, y, T, T > 1, 2, packed);
+      run_gguf_linear(w, x, y, T, T > 1, 2, packed, wide);
       if constexpr (Patched) apply_weight_delta(li, branch, T, y, x, packed);
     };
     if (!packed_chain && (!chain || li == 0)) {
@@ -1186,7 +1208,7 @@ void Engine::run_forward_impl(int T, bool with_head) {
           auto* wk = L.g_k.data;
           auto* wv = L.g_v.data;
           void* args[] = {&d_zh_, &wk, &wv, &k, &v};
-          launch_timed(3, "ver16_kv_q8_0", KV_DIM / 64, 1, KV_SPLITS, 256, args);
+          launch_timed(3, wide ? "ver32_kv_q8_0" : "ver16_kv_q8_0", KV_DIM / 64, 1, KV_SPLITS, 256, args);
         } else {
           launch_gguf_splitk(L.g_k, d_h_, k, T, KV_SPLITS, 3);
           launch_gguf_splitk(L.g_v, d_h_, v, T, KV_SPLITS, 3);
@@ -1264,6 +1286,19 @@ void Engine::run_forward_impl(int T, bool with_head) {
     constexpr int input_groups = HEADS + KVH + Q_DIM / (4 * HD);
     bool full = is_full_layer(li);
     int S = (T == 1 && full) ? 128 : 32;
+    // Merge immediately, before the next group reuses the 16-query scratch.
+    auto verify_attention = [&](auto launch) {
+      int group = 16;
+      for (int t = 0; t < T; t += group) {
+        auto* q = d_qbuf_ + t * Q_DIM;
+        auto* pos = d_pos_ + t / group;
+        launch(q, pos);
+        auto* gate = d_gatebuf_ + t * Q_DIM;
+        auto* out = d_zh_ + t * Q_DIM;
+        void* am[] = {&d_attn_acc_, &d_attn_m_, &d_attn_l_, &out, &group, &S, &gate};
+        launch_timed(7, "ver16_merge_gate", group * HEADS, 1, 1, 128, am);
+      }
+    };
     if (full) {
       int fi = full_layer_idx(li);
       auto* kb = kv_.full_k[fi];
@@ -1276,7 +1311,7 @@ void Engine::run_forward_impl(int T, bool with_head) {
         launch_timed(4, "raw_input_full", input_groups, 1, 1, HD, aqr);
       } else if (verify) {
         void* aqr[] = {&d_part_, &d_qbuf_, &d_gatebuf_, &kb, &vb, &ks, &vs, &ptable, &d_pos_, &qs};
-        launch_timed(4, "ver16_qk_write_q8", T * 34, 1, 1, 128, aqr);
+        launch_timed(4, wide ? "ver32_qk_write_q8" : "ver16_qk_write_q8", T * 34, 1, 1, 128, aqr);
       } else if (paired_kv) {
         void* aqr[] = {&d_qbuf_, &d_h_, &kb, &vb, &ks, &vs, &ptable, &d_pos_, &qs};
         launch_timed(4, "r3_qk_write256_q8", T * 34, 1, 1, 128, aqr);
@@ -1285,7 +1320,12 @@ void Engine::run_forward_impl(int T, bool with_head) {
         launch_timed(4, "qk_norm_rope_kv_write_q8", T * 34, 1, 1, 128, aqr);
       }
       finish_grouped_gate();
-      if (T > 16) {
+      if (verify) {
+        verify_attention([&](float* q, int* pos) {
+          void* aa[] = {&q, &kb, &vb, &ks, &vs, &ptable, &d_attn_acc_, &d_attn_m_, &d_attn_l_, &pos};
+          launch_timed(6, tree ? "tree_attn_ver16_q8" : "lc_attn_ver16_q8", KVH * S, 1, 1, 512, aa);
+        });
+      } else if (T > 16) {
         // Split count depends only on T. Graph replays read the position
         // on device and use the same 512-row arena as decode and verify.
         S = prefill_wmma::splits(T);
@@ -1314,7 +1354,8 @@ void Engine::run_forward_impl(int T, bool with_head) {
         launch_timed(4, "raw_input_slide", input_groups, 1, 1, HD, aqr);
       } else if (verify) {
         void* aqr[] = {&d_part_, &d_qbuf_, &d_gatebuf_, &kb, &vb, &weights_.invf, &d_pos_, &wphys, &qs};
-        launch_timed(4, "ver16_qk_write", T * 34, 1, 1, 128, aqr);
+        launch_timed(4, wide ? "ver32_qk_write" : tree ? "tree_ver16_qk_write" : "ver16_qk_write",
+                     T * 34, 1, 1, 128, aqr);
       } else if (paired_kv) {
         void* aqr[] = {&d_qbuf_, &d_h_, &kb, &vb, &ptable, &weights_.invf, &d_pos_, &wphys, &qs};
         launch_timed(4, "r3_qk_write256", T * 34, 1, 1, 128, aqr);
@@ -1323,13 +1364,15 @@ void Engine::run_forward_impl(int T, bool with_head) {
         launch_timed(4, "qk_norm_rope_kv_write", T * 34, 1, 1, 128, aqr);
       }
       finish_grouped_gate();
-      if (T > 16) {
+      if (verify) {
+        verify_attention([&](float* q, int* pos) {
+          void* aa[] = {&q, &kb, &vb, &d_attn_acc_, &d_attn_m_, &d_attn_l_, &pos};
+          launch_timed(5, tree ? "tree_attn_ver16_slide" : "lc_attn_ver16_slide", KVH * S, 1, 1, 512, aa);
+        });
+      } else if (T > 16) {
         void* aa[] = {&d_qbuf_, &kb, &vb, &d_attnbuf_, &d_pos_, &T};
         launch_timed(5, "prefill_wmma_slide_f16", KVH * prefill_wmma::groups(T), 1, 1,
                      prefill_wmma::threads, aa);
-      } else if (verify) {
-        void* aa[] = {&d_qbuf_, &kb, &vb, &d_attn_acc_, &d_attn_m_, &d_attn_l_, &d_pos_};
-        launch_timed(5, "lc_attn_ver16_slide", KVH * S, 1, 1, 512, aa);
       } else if (raw) {
         static_assert(WIN == 2048 && WINP == 2304);
         void* aa[] = {&d_qbuf_, &kb, &vb, &d_attn_acc_, &d_attn_m_, &d_attn_l_, &d_pos_};
@@ -1339,11 +1382,10 @@ void Engine::run_forward_impl(int T, bool with_head) {
         launch_timed(5, "attention_vt_sk", (T * 2 * S + 7) / 8, 1, 1, 256, aa);
       }
     }
-    if (chain) {
-      void* out = verify ? static_cast<void*>(d_zh_) : static_cast<void*>(d_gatedbuf_);
-      void* am[] = {&d_attn_acc_, &d_attn_m_, &d_attn_l_, &out, &T, &S, &d_gatebuf_};
-      launch_timed(7, verify ? "ver16_merge_gate" : "raw_merge_gate", T * HEADS, 1, 1, 128, am);
-    } else if (T <= 16 || (full && S > 1)) {
+    if (raw) {
+      void* am[] = {&d_attn_acc_, &d_attn_m_, &d_attn_l_, &d_gatedbuf_, &T, &S, &d_gatebuf_};
+      launch_timed(7, "raw_merge_gate", T * HEADS, 1, 1, 128, am);
+    } else if (!verify && (T <= 16 || (full && S > 1))) {
       void* am[] = {&d_attn_acc_, &d_attn_m_, &d_attn_l_, &d_attnbuf_, &T, &S};
       launch_timed(7, "attention_merge_gqa", T * HEADS, 1, 1, 128, am);
     }
@@ -1382,10 +1424,10 @@ void Engine::run_forward_impl(int T, bool with_head) {
       if (local_ffn(li)) {
         // Both producers read d_m2_. Only the up epilogue writes d_zh_.
         char name[64];
-        std::snprintf(name, sizeof(name), "ver16_ffn_gate_%s", ggml_kernel_suffix(L.g_mlp_gate.type));
+        std::snprintf(name, sizeof(name), "ver%d_ffn_gate_%s", T, ggml_kernel_suffix(L.g_mlp_gate.type));
         void* gate[] = {&ffn_input, const_cast<uint8_t**>(&L.g_mlp_gate.data), &d_m1_};
         launch_timed(2, name, INTER / 128, 1, 1, 256, gate);
-        std::snprintf(name, sizeof(name), "ver16_ffn_up_%s", ggml_kernel_suffix(L.g_mlp_up.type));
+        std::snprintf(name, sizeof(name), "ver%d_ffn_up_%s", T, ggml_kernel_suffix(L.g_mlp_up.type));
         void* up[] = {&ffn_input, const_cast<uint8_t**>(&L.g_mlp_up.data), &d_m1_, &d_zh_};
         launch_timed(2, name, INTER / 128, 1, 1, 256, up);
       } else {
@@ -1396,7 +1438,7 @@ void Engine::run_forward_impl(int T, bool with_head) {
         // The two producers have finished reading d_zh_ before verify overwrites it.
         void* act = T == 1 ? static_cast<void*>(d_act_) : static_cast<void*>(d_zh_);
         void* args[] = {&d_part_, &act};
-        launch_timed(1, T == 1 ? "ggml_sum_silu_f32" : "ggml_sum_silu_f16",
+        launch_timed(1, T == 1 ? "ggml_sum_silu_f32" : wide ? "ver32_sum_silu_f16" : "ggml_sum_silu_f16",
                      T * INTER / 256, 1, 1, 256, args);
       }
       if (chain && li + 1 < LAYERS)
@@ -1510,12 +1552,16 @@ void Engine::run_head_t1(int T) {
   }
 }
 
-void Engine::run_head_t16() {
-  int hdim = H, mode1 = 1, vocab = VOCAB, T = 16;
+void Engine::run_verify_head(int T) {
+  int hdim = H, mode1 = 1, vocab = VOCAB;
   float eps = RMS_EPS;
-  void* an[] = {&d_x_, &weights_.final_norm, &d_xnorm_, &hdim, &eps, &mode1};
+  // The last FFN is done. d_h_ holds the wide norm and d_logits_batch_
+  // spans the contiguous d_m1_ + d_m2_ slots when can_verify32() is true.
+  auto* norm = T == 32 ? d_h_ : d_xnorm_;
+  void* an[] = {&d_x_, &weights_.final_norm, &norm, &hdim, &eps, &mode1};
   launch_timed(0, "rms_norm", T, 1, 1, 256, an);
-  run_lm_head_t16(d_xnorm_);
+  if (T == 32) run_gguf_linear(weights_.g_head, norm, d_logits_batch_, T, false, 9, nullptr, true);
+  else run_lm_head_t16(norm);
   if (weights_.is_gguf) {
     // Reuse the dead projection scratch. Sampled verification still owns
     // every FP32 logit, including the last partial 1024-column group.
@@ -1614,35 +1660,70 @@ int Engine::decode1(int tok, int pos0, float* h_logits_out) {
   return h_pick_ids_[0];
 }
 
-void Engine::submit_verify16(const int* ids16, int pos0) {
+void Engine::commit_tree(uint64_t path, int rows) {
+  static_assert(FULL_LAYERS == 13 && SLIDE_LAYERS == 39 && (5 * H) % KV_DIM == 0);
+  VerifyCache cache{};
+  cache.slide_k = kv_.slide_k_slab;
+  cache.slide_v = kv_.slide_v_slab;
+  cache.features = d_draft_feats_;
+  for (int f = 0; f < FULL_LAYERS; ++f) {
+    cache.k[f] = kv_.full_k[f];
+    cache.v[f] = kv_.full_v[f];
+    cache.ks[f] = kv_.full_ks[f];
+    cache.vs[f] = kv_.full_vs[f];
+    cache.pages[f] = kv_.d_ptable[f];
+  }
+  void* args[] = {&cache, &pos_, &path, &rows};
+  launch_kernel("tree_commit", 52 + (cache.features ? (5 * H) / KV_DIM : 0), 1, 1, KV_DIM, args);
+}
+
+void Engine::submit_verify(const int* ids, int pos0, int T, const VerifyPosition* layout) {
+  if (layout && (T != 16 || layout->pos != pos0))
+    throw std::invalid_argument("Tree layout must match the verify16 prefix");
   guard_prefix_write(pos0);
-  bool grew = kv_.ensure_tokens(pos0 + 16);
-  if (cfg_.use_graphs && (grew || !graph_dec1_ || !graph_ver16_ || !graph_pre256_)) ensure_graphs();
+  kv_.ensure_tokens(pos0 + T);
+  ensure_graphs(T == 32, layout != nullptr);
   int slot = h2d_slot_ & 1;
   h2d_slot_ ^= 1;
   wait_h2d(slot);
-  weights_.embed.embed_rows(ids16, 16, h_eraw_[slot]);
-  *h_pos_[slot] = pos0;
-  CK_HIP(hipMemcpyAsync(d_pos_, h_pos_[slot], sizeof(int), hipMemcpyHostToDevice, stream_));
-  CK_HIP(hipMemcpyAsync(d_eraw_, h_eraw_[slot], (size_t)16 * H * 4, hipMemcpyHostToDevice, stream_));
+  weights_.embed.embed_rows(ids, T, h_eraw_[slot]);
+  if (layout) {
+    std::memcpy(h_pos_[slot], layout, sizeof(*layout));
+    CK_HIP(hipMemcpyAsync(d_pos_, h_pos_[slot], sizeof(*layout), hipMemcpyHostToDevice, stream_));
+  } else {
+    *h_pos_[slot] = pos0;
+    if (T == 32) h_pos_[slot][1] = pos0 + 16;
+    CK_HIP(hipMemcpyAsync(d_pos_, h_pos_[slot], (T / 16) * sizeof(int), hipMemcpyHostToDevice, stream_));
+  }
+  CK_HIP(hipMemcpyAsync(d_eraw_, h_eraw_[slot], (size_t)T * H * 4, hipMemcpyHostToDevice, stream_));
   record_h2d(slot);
 
-  if (cfg_.use_graphs && graph_ver16_) {
-    CK_HIP(hipGraphLaunch(graph_ver16_, stream_));
+  auto graph = layout ? graph_ver16_tree_ : T == 32 ? graph_ver32_ : graph_ver16_;
+  if (cfg_.use_graphs && graph) {
+    CK_HIP(hipGraphLaunch(graph, stream_));
   } else {
-    run_forward_body(16, true);
-    run_head_t16();
+    run_forward_body(T, true, layout != nullptr);
+    run_verify_head(T);
   }
 }
 
-void Engine::verify16(const int* ids16, int pos0, int* h_picks, float* h_logits_out) {
-  submit_verify16(ids16, pos0);
-  if (h_logits_out) {
-    CK_HIP(hipMemcpyAsync(h_logits_out, d_logits_batch_, (size_t)16 * VOCAB * 4, hipMemcpyDeviceToHost, stream_));
-  }
-  CK_HIP(hipMemcpyAsync(h_pick_ids_, d_pick_ids_, 16 * sizeof(int), hipMemcpyDeviceToHost, stream_));
+void Engine::read_verify(int T, int* picks, float* logits) {
+  if (logits)
+    CK_HIP(hipMemcpyAsync(logits, d_logits_batch_, (size_t)T * VOCAB * 4, hipMemcpyDeviceToHost, stream_));
+  CK_HIP(hipMemcpyAsync(h_pick_ids_, d_pick_ids_, T * sizeof(int), hipMemcpyDeviceToHost, stream_));
   CK_HIP(hipStreamSynchronize(stream_));
-  std::memcpy(h_picks, h_pick_ids_, 16 * sizeof(int));
+  std::memcpy(picks, h_pick_ids_, T * sizeof(int));
+}
+
+void Engine::verify16(const int* ids, int pos0, int* picks, float* logits) {
+  submit_verify(ids, pos0, 16);
+  read_verify(16, picks, logits);
+}
+
+void Engine::verify32(const int* ids, int pos0, int* picks, float* logits) {
+  if (!can_verify32()) throw std::invalid_argument("verify32 requires a GGUF arena with 32 logits rows");
+  submit_verify(ids, pos0, 32);
+  read_verify(32, picks, logits);
 }
 
 const topk::Batch* Engine::read_top128() {
@@ -1706,7 +1787,7 @@ void Engine::profile_at(int pos0) {
     run_forward_body(T, with_head);
     if (with_head) {
       if (T == 1) run_head_t1(1);
-      else if (T == 16) run_head_t16();
+      else if (T == 16) run_verify_head(16);
     }
     double sum = 0.0;
     std::printf("\n=== PROFILE %s @ pos=%d ===\n", tag, pos0);
@@ -2066,7 +2147,7 @@ GenResult Engine::generate(const GenRequest& req) {
   bool need_ckpt = (req.external || track_growth) && C > 0 &&
                    (C != ckpt_.aligned_pos || !checkpoint_matches(ckpt_, prompt, req.image_spans));
   auto capture_checkpoint = [&](int boundary, bool cold) {
-    // A verify16 batch can straddle the boundary. Test physical writes,
+    // A verification batch can straddle the boundary. Test physical writes,
     // including rejected rows, independently for the two ring capacities.
     if (boundary <= 0 || boundary > pos_ || !target_writes_.retains(boundary, WIN, WINP)) return;
     CK_HIP(hipStreamSynchronize(stream_));
@@ -2194,7 +2275,9 @@ GenResult Engine::generate(const GenRequest& req) {
   SuffixDraft suffix;
   SpeculationGate gate(P);
   const bool use_spec = cfg_.use_spec && max_new >= 3 && P + 16 < cfg_.max_ctx;
-  const bool sampled_spec = use_spec && cfg_.spec_sample;
+  const bool sampled_spec = use_spec && cfg_.spec_sample != SpecSample::Off;
+  const bool reject = sampled_spec && cfg_.spec_sample == SpecSample::Reject && req.sampler.temp > 0;
+  const bool tree_mode = reject && weights_.is_gguf && !cfg_.draft_path.empty() && !req.sampler.has_penalties();
   // Tool requests first generate a constrained recipient header. Include it
   // in SAM history, but align edits and identifiers to the answer body.
   size_t route_tokens = 0, indexed = 0;
@@ -2232,7 +2315,7 @@ GenResult Engine::generate(const GenRequest& req) {
   std::unique_ptr<Sampler> escape_sampler;
   constexpr int kMaxEscapes = 8;
   int slow_steps = 0;
-  int picks[16];
+  int picks[32];
 
   auto check_wddm_thrash = [&](double step_ms, double limit_ms) {
     if (cfg_.strict_memory || !draft_on || !draft_) return;
@@ -2263,7 +2346,8 @@ GenResult Engine::generate(const GenRequest& req) {
   auto commit_rows = [&](int rows) {
     target_writes_.record(pos_ + rows);
     if (draft_on && !draft_disabled) {
-      draft_->inject(*this, pos_, rows);
+      draft_->inject(*this, pos_, std::min(rows, 16));
+      if (rows > 16) draft_->inject(*this, pos_ + 16, rows - 16, 16);
       draft_writes_.record(pos_ + rows);
     }
   };
@@ -2315,7 +2399,7 @@ GenResult Engine::generate(const GenRequest& req) {
       if (!live_cache && !sampled_spec && !draft_writes_.retains(pos_, WIN, draft_ring)) draft_disabled = true;
       if (req.on_rewind) req.on_rewind(keep);
 
-      // verify16 may have written another 15 rows beyond the committed prefix.
+      // Verification may have written another 31 rows beyond the committed prefix.
       // If the sliding ring wrapped, resizing the token history cannot restore it.
       if (!target_writes_.retains(new_pos, WIN, WINP)) {
         int from = 0;
@@ -2376,8 +2460,17 @@ GenResult Engine::generate(const GenRequest& req) {
     if (can_spec) {
       DraftProposal candidate = propose_local();
       spec.local_16 += candidate.has_more;
+      const bool allow_wide = !sampling && rem > 16 && can_verify32() && pos_ + 32 <= cfg_.max_ctx;
+      if (!allow_wide) candidate.size = std::min(candidate.size, 15);
       const bool draft_ready = draft_on && !draft_disabled && draft_writes_.retains(pos_, WIN, draft_ring);
       auto route = gate.choose(candidate, draft_ready, rem);
+      // One miss halves the linear gate's estimate. A tree covers several
+      // siblings, so don't use that single-chain cooldown for neural rounds.
+      const bool branch = tree_mode && !escaping && draft_ready && !allowed;
+      if (branch && (route == DraftRoute::None || (candidate.route == DraftRoute::Suffix && candidate.match < 6)))
+        route = DraftRoute::DFlash;
+      SampleTree tree;
+      const bool use_tree = branch && route == DraftRoute::DFlash;
       double proposal_ms = 0;
       if (route == DraftRoute::DFlash) {
         candidate = {};
@@ -2385,32 +2478,55 @@ GenResult Engine::generate(const GenRequest& req) {
         candidate.size = 15;
         const double start = now_ms();
         draft_->propose(*this, anchor, pos_, candidate.ids.data());
+        if (use_tree) tree.build(*read_top128(), anchor, pos_, req.sampler.temp);
+        else if (allow_wide && indexed) {
+          suffix.extend_dflash(candidate);
+          // A suffix from a multimodal prompt may reach an image placeholder.
+          auto end = std::find_if(candidate.ids.begin() + 15, candidate.ids.begin() + candidate.size,
+                                  [](int id) { return id < 0 || id >= VOCAB; });
+          candidate.size = int(end - candidate.ids.begin());
+        }
         proposal_ms = now_ms() - start;
         // propose() writes the draft ring even if the gate declines verification.
         draft_writes_.record(pos_ + 16);
-        // A predicted stop caps the expected payoff. Draft time is sunk.
-        const auto stop = std::find_if(candidate.ids.begin(), candidate.ids.end(), is_stop_token);
-        const int horizon = std::min(rem, 1 + static_cast<int>(stop - candidate.ids.begin()));
-        if (gate.expected_tps(candidate, horizon, true) <= gate.expected_tps({}, horizon))
-          route = DraftRoute::None;
       }
+      // Price only reachable rows. A neural proposal is a sunk cost here.
+      const auto stop = std::find_if(candidate.ids.begin(), candidate.ids.begin() + candidate.size, is_stop_token);
+      const int horizon = std::min(rem, 1 + static_cast<int>(stop - candidate.ids.begin()));
+      const int width = allow_wide ? gate.width(candidate, horizon) : 16;
+      if (!use_tree && route == DraftRoute::DFlash &&
+          gate.expected_tps(candidate, horizon, true, width) <= gate.expected_tps({}, horizon))
+        route = DraftRoute::None;
       if (route != DraftRoute::None) {
-        int ids16[16];
-        ids16[0] = anchor;
-        std::copy(candidate.ids.begin(), candidate.ids.end(), ids16 + 1);
+        candidate.size = std::min(candidate.size, width - 1);
+        int ids[32] = {anchor};
+        if (use_tree) std::copy_n(tree.token, 16, ids);
+        else std::copy_n(candidate.ids.begin(), candidate.size, ids + 1);
+        guard_decode_growth(width);
+        // Exclude first-use graph capture from the gate and watchdog timings.
+        if (width == 32 || use_tree) ensure_graphs(width == 32, use_tree);
         const double t_st = now_ms();
-        guard_decode_growth(16);
         Sampler& live = escaping ? *escape_sampler : sampler;
         const topk::Batch* compact = nullptr;
         float* full = nullptr;
+        // Reuse the decode buffer for one reached row. Reading row zero
+        // immediately keeps verification inside the WDDM watchdog interval.
+        auto read_single = [&](int r) {
+          CK_HIP(hipMemcpyAsync(logits_buf.data(), d_logits_batch_ + size_t(r) * VOCAB,
+                                size_t(VOCAB) * sizeof(float), hipMemcpyDeviceToHost, stream_));
+          CK_HIP(hipStreamSynchronize(stream_));
+          return logits_buf.data();
+        };
         if (sampling) {
-          submit_verify16(ids16, pos_);
+          submit_verify(ids, pos_, 16, use_tree ? &tree.layout : nullptr);
           if (live.params().can_use_top128(allowed)) compact = read_top128();
-          else full = read_logit_rows(0, 16);
+          else full = reject ? read_single(0) : read_logit_rows(0, 16);
+        } else if (width == 32) {
+          verify32(ids, pos_, picks);
         } else {
-          verify16(ids16, pos_, picks);
+          verify16(ids, pos_, picks);
         }
-        target_writes_.record(pos_ + 16);
+        target_writes_.record(pos_ + width);
         const double verify_ms = now_ms() - t_st;
         check_wddm_thrash(verify_ms, 68.0);
         double sample_ms = 0;
@@ -2419,42 +2535,53 @@ GenResult Engine::generate(const GenRequest& req) {
           if (row && req.allowed_fn) allowed = req.allowed_fn(res.out_ids);
           // A reached row's INPUT is committed: the pending anchor or a
           // matched draft. The output stays pending until the next row.
-          resident_ids_.push_back(ids16[row]);
-          if (mixed) append_history(ids16[row]);
+          resident_ids_.push_back(ids[row]);
+          if (mixed) append_history(ids[row]);
           const double start = now_ms();
           const int next = live.sample_row(compact, row, history, allowed, [&](int r) {
+            if (reject) return full && !r ? full : read_single(r);
             return full ? full + r * VOCAB : read_logit_rows(r, 1);
           });
           sample_ms += now_ms() - start;
           if (escaping) --escape_steps;
           return next;
         };
-        const int committed = commit_target_first(candidate, pick_row, [&](int em) {
+        auto emit = [&](int em) {
           tok = em;
           cont = emit_one(em, allowed != nullptr);
           // Never cross a rewind, a sampler change or a greedy mask boundary.
           return cont && !(escaping && !escape_steps) &&
                  !detect_cycle(res.out_ids) && !detect_ngram_loop(res.out_ids) &&
                  (sampling || !(req.allowed_fn && req.allowed_fn(res.out_ids)));
-        });
+        };
+        int committed = 0;
+        bool final_match = false;
+        if (use_tree) {
+          const auto result = tree.walk(pick_row, emit);
+          committed = result.rows;
+          final_match = result.final_match;
+          if (result.last != committed-1) commit_tree(tree.layout.path[result.last], committed);
+        } else {
+          committed = commit_target_first(candidate, pick_row, emit);
+          final_match = sampling && committed <= candidate.size && tok == candidate.ids[committed-1];
+        }
         const double inject = now_ms();
         commit_rows(committed);
         gate.observe_verify(candidate, committed, verify_ms + sample_ms + (now_ms() - inject), proposal_ms);
         if (!sampling) {
-          resident_ids_.insert(resident_ids_.end(), ids16, ids16 + committed);
+          resident_ids_.insert(resident_ids_.end(), ids, ids + committed);
           if (mixed) {
-            for (int j = 0; j < committed; ++j) append_history(ids16[j]);
+            for (int j = 0; j < committed; ++j) append_history(ids[j]);
           }
         }
         advance_decode(committed);
         // A stop, callback or sampler boundary can end on a match, before
         // the bonus row. Preserve the existing greedy accounting.
-        const bool final_match = sampling && committed <= candidate.size && tok == candidate.ids[committed-1];
         const int accepted = committed - 1 + int(final_match);
         res.spec_accepted += accepted;
         ++spec.rounds;
-        spec.accepted_15 += accepted == 15;
-        spec.local_16_hits += candidate.has_more && accepted == 15;
+        spec.accepted_15 += accepted >= 15;
+        spec.local_16_hits += candidate.has_more && accepted >= 15;
         continue;
       }
     }

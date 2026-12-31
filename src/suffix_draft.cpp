@@ -7,7 +7,7 @@
 
 namespace rdna4 {
 
-int& SuffixDraft::slot(int from, int token) {
+size_t SuffixDraft::slot(int from, int token) const {
   // Multiplicative range reduction lets us use exactly four slots per
   // position (<= 75% load). Compare both keys, never just a fingerprint.
   uint32_t key = uint32_t(from) * 0x9e3779b1u ^ uint32_t(token) * 0x85ebca77u;
@@ -18,15 +18,15 @@ int& SuffixDraft::slot(int from, int token) {
     if (edge.from == from && edge.token == token) break;
     if (++i == slots_.size()) i = 0;
   }
-  return slots_[i];
+  return i;
 }
 
 // Most states have one edge. Hash only the branching states where a
 // linear scan would otherwise cost more than the extra cache miss.
 static constexpr int hash_degree = 5;
 
-int SuffixDraft::find_edge(int from, int token) {
-  if (states_[from].degree >= hash_degree) return slot(from, token);
+int SuffixDraft::find_edge(int from, int token) const {
+  if (states_[from].degree >= hash_degree) return slots_[slot(from, token)];
   for (int i = states_[from].head; i >= 0; i = edges_[i].next)
     if (edges_[i].token == token) return i;
   return -1;
@@ -38,9 +38,9 @@ void SuffixDraft::add_edge(int from, int token, int to) {
   edges_.push_back({from, token, to, s.head});
   s.head = index;
   if (++s.degree == hash_degree) {
-    for (int i = index; i >= 0; i = edges_[i].next) slot(from, edges_[i].token) = i;
+    for (int i = index; i >= 0; i = edges_[i].next) slots_[slot(from, edges_[i].token)] = i;
   } else if (s.degree > hash_degree) {
-    slot(from, token) = index;
+    slots_[slot(from, token)] = index;
   }
 }
 
@@ -137,9 +137,10 @@ void SuffixDraft::reset(std::span<const int> prompt, int max_new, const Tokenize
   peak_bytes_ = std::max(peak_bytes_, reserved_bytes());
 }
 
-void SuffixDraft::advance_edit(int token) {
-  if (!edit_gap_ && edit_[edit_pos_] == token) {
-    ++edit_pos_;
+void SuffixDraft::advance_edit(Cursor& cursor, int token) const {
+  if (cursor.pos >= int(edit_.size())) return;
+  if (!cursor.gap && edit_[cursor.pos] == token) {
+    ++cursor.pos;
     return;
   }
 
@@ -148,12 +149,12 @@ void SuffixDraft::advance_edit(int token) {
   // and search from the cursor itself (the insertion case).
   constexpr int window = 64;
   constexpr int width = 3;
-  const int end = std::min(edit_pos_ + window, static_cast<int>(edit_.size()));
-  edit_anchor_ = {edit_anchor_[1], edit_anchor_[2], token};
-  if (++edit_gap_ >= width) {
+  const int end = std::min(cursor.pos + window, static_cast<int>(edit_.size()));
+  cursor.anchor = {cursor.anchor[1], cursor.anchor[2], token};
+  if (++cursor.gap >= width) {
     int resume = -1;
-    for (int i = edit_pos_ + width; i <= end; ++i) {
-      if (edit_[i-1] != token || edit_[i-2] != edit_anchor_[1] || edit_[i-3] != edit_anchor_[0])
+    for (int i = cursor.pos + width; i <= end; ++i) {
+      if (edit_[i-1] != token || edit_[i-2] != cursor.anchor[1] || edit_[i-3] != cursor.anchor[0])
         continue;
       if (resume >= 0) { // repeated context: wait for a distinguishing token
         resume = -1;
@@ -162,12 +163,12 @@ void SuffixDraft::advance_edit(int token) {
       resume = i;
     }
     if (resume >= 0) {
-      edit_pos_ = resume;
-      edit_gap_ = 0;
+      cursor.pos = resume;
+      cursor.gap = 0;
       return;
     }
   }
-  if (edit_gap_ == window || end - edit_pos_ < width) edit_.clear();
+  if (cursor.gap == window || end - cursor.pos < width) cursor.pos = int(edit_.size());
 }
 
 void SuffixDraft::append(int token) {
@@ -176,7 +177,7 @@ void SuffixDraft::append(int token) {
     return;
   }
   extend(token, true);
-  if (edit_pos_ < static_cast<int>(edit_.size())) advance_edit(token);
+  advance_edit(edit_cursor_, token);
   if (!identifiers_.empty() && generated_ < int(prefix_ids_.size())) {
     prefix_ids_[generated_] = token;
     auto piece = tokenizer_->decode_token(token);
@@ -195,12 +196,12 @@ int SuffixDraft::longest_match() const {
 DraftProposal SuffixDraft::propose() const {
   if (!limit_ || !generated_) return {};
   DraftProposal out;
-  if (!edit_gap_ && edit_pos_ < static_cast<int>(edit_.size())) {
+  if (!edit_cursor_.gap && edit_cursor_.pos < static_cast<int>(edit_.size())) {
     out.route = DraftRoute::Edit;
-    const int available = static_cast<int>(edit_.size()) - edit_pos_;
+    const int available = static_cast<int>(edit_.size()) - edit_cursor_.pos;
     out.has_more = available > 15;
-    out.size = std::min(15, available);
-    std::copy_n(edit_.begin() + edit_pos_, out.size, out.ids.begin());
+    out.size = std::min(kMaxDraft, available);
+    std::copy_n(edit_.begin() + edit_cursor_.pos, out.size, out.ids.begin());
     return out;
   }
   if (!identifiers_.empty() && generated_ <= int(prefix_ids_.size())) {
@@ -213,9 +214,13 @@ DraftProposal SuffixDraft::propose() const {
   // link(last) represents the longest *previously* occurring suffix. Every
   // path from it spells one contiguous observed continuation. A terminal
   // state ends the proposal; never restart a short path or wrap around.
+  return continuation(states_[last_].link, match, kMaxDraft);
+}
+
+DraftProposal SuffixDraft::continuation(int v, int match, int limit) const {
+  DraftProposal out;
   out.match = match;
-  int v = states_[last_].link;
-  while (out.size < 15) {
+  while (out.size < limit) {
     int best = states_[v].head;
     if (best < 0) break;
     if (!out.size) out.total = states_[edges_[best].to].count;
@@ -231,8 +236,49 @@ DraftProposal SuffixDraft::propose() const {
     out.ids[out.size++] = edges_[best].token;
   }
   if (out.size) out.route = DraftRoute::Suffix;
-  out.has_more = out.size == 15 && states_[v].head >= 0;
+  out.has_more = out.size > 15;
   return out;
+}
+
+void SuffixDraft::extend_dflash(DraftProposal& draft) const {
+  if (!limit_ || !generated_ || draft.route != DraftRoute::DFlash || draft.size != 15) return;
+  constexpr int extra = kMaxDraft - 15;
+  Cursor cursor = edit_cursor_;
+  for (int i = 0; i < 15; ++i) advance_edit(cursor, draft.ids[i]);
+  int aligned = 0;
+  if (!cursor.gap && cursor.pos < int(edit_.size())) {
+    while (aligned < std::min(15, cursor.pos) &&
+           draft.ids[14 - aligned] == edit_[cursor.pos - 1 - aligned]) ++aligned;
+  }
+  if (aligned >= 8) {
+    const int n = std::min(extra, int(edit_.size()) - cursor.pos);
+    std::copy_n(edit_.begin() + cursor.pos, n, draft.ids.begin() + 15);
+    draft.size += n;
+    draft.match = aligned;
+    return;
+  }
+
+  // Match the longest suffix of the hypothetical 15 tokens in the live
+  // SAM. Keep the actual match length, which can be shorter than state.len.
+  int v = 0, match = 0;
+  for (int i = 0; i < 15; ++i) {
+    int e = find_edge(v, draft.ids[i]);
+    while (e < 0 && v) {
+      v = states_[v].link;
+      match = states_[v].length;
+      e = find_edge(v, draft.ids[i]);
+    }
+    if (e >= 0) {
+      v = edges_[e].to;
+      ++match;
+    }
+  }
+  if (match < 8) return;
+  const auto tail = continuation(v, match, extra);
+  if (!tail.size || tail.support != tail.total) return;
+  std::copy_n(tail.ids.begin(), tail.size, draft.ids.begin() + 15);
+  draft.size += tail.size;
+  draft.match = match;
 }
 
 namespace {
@@ -470,7 +516,7 @@ DraftProposal SuffixDraft::aligned() const {
   DraftProposal out;
   out.route = DraftRoute::Bytes;
   out.has_more = int(ids.size()) - offset > 15;
-  out.size = std::min(15, static_cast<int>(ids.size()) - offset);
+  out.size = std::min(kMaxDraft, static_cast<int>(ids.size()) - offset);
   std::copy_n(ids.begin() + offset, out.size, out.ids.begin());
   return out;
 }
@@ -483,7 +529,8 @@ SpeculationGate::SpeculationGate(int context) {
                    : middle + (end - middle) * ((k - 80) / 62);
   };
   decode_ms_ = prior(21.16, 22.54, 23.25);
-  verify_ms_ = prior(22.95, 26.26, 28.23);
+  verify16_ms_ = prior(22.95, 26.26, 28.23);
+  verify32_ms_ = prior(28.5, 32.5, 35.0);
   draft_ms_ = prior(4.48, 5.19, 5.21);
 }
 
@@ -491,21 +538,31 @@ SpeculationGate::Band SpeculationGate::band(const DraftProposal& draft) {
   switch (draft.route) {
     case DraftRoute::Edit:   return Edit;
     case DraftRoute::Bytes:  return Rare;
-    case DraftRoute::DFlash: return Neural;
-    default: return draft.match >= 6 ? Long : Short;
+    case DraftRoute::DFlash: return draft.match ? Extended : Neural;
+    default:
+      if (draft.match >= 12 && draft.support == draft.total) return Copy;
+      return draft.match >= 6 ? Long : Short;
   }
 }
 
-double SpeculationGate::expected_tps(const DraftProposal& draft, int remaining, bool paid) const {
+int SpeculationGate::width(const DraftProposal& draft, int remaining) const {
+  // DFlash is already paid for. Compare identical prefixes and include the
+  // bonus pick only if the request can actually reach it.
+  return draft.size > 15 && remaining > 16 &&
+         expected_tps(draft, remaining, true, 32) > expected_tps(draft, remaining, true, 16)
+             ? 32 : 16;
+}
+
+double SpeculationGate::expected_tps(const DraftProposal& draft, int remaining, bool paid, int width) const {
   if (draft.route == DraftRoute::None) return 1000.0 / decode_ms_;
-  const double cost = verify_ms_ + (!paid && draft.route == DraftRoute::DFlash ? draft_ms_ : 0);
+  const double cost = (width == 32 ? verify32_ms_ : verify16_ms_) + (!paid && draft.route == DraftRoute::DFlash ? draft_ms_ : 0);
   double p = acceptance_[band(draft)];
   double reach = 1, commits = 1;
   // First-branch ambiguity is relevant only once. Later rows are reached
-  // conditionally. A short proposal cannot buy a full sixteen commits.
+  // conditionally. Never price padding or rows beyond the selected width.
   if (draft.route == DraftRoute::Suffix && draft.total)
     reach = double(draft.support) / draft.total;
-  for (int i = 0; i < draft.size && i + 1 < remaining; ++i) {
+  for (int i = 0; i < draft.size && i + 1 < width && i + 1 < remaining; ++i) {
     reach *= p;
     commits += reach;
   }
@@ -515,7 +572,7 @@ double SpeculationGate::expected_tps(const DraftProposal& draft, int remaining, 
 DraftRoute SpeculationGate::choose(const DraftProposal& cpu, bool dflash, int remaining) const {
   if (remaining < 2) return DraftRoute::None;
   const double raw = expected_tps({}, remaining);
-  const double local = expected_tps(cpu, remaining);
+  const double local = expected_tps(cpu, remaining, false, width(cpu, remaining));
   if (local > raw && band(cpu) != Short) return cpu.route;
   if (dflash) {
     DraftProposal neural;
@@ -536,7 +593,9 @@ void SpeculationGate::observe_decode(double ms) {
 
 void SpeculationGate::observe_verify(const DraftProposal& draft, int committed,
                                      double verify_ms, double proposal_ms) {
-  if (verify_ms > 0) verify_ms_ += 0.15 * (verify_ms - verify_ms_);
+  // The caller truncates narrow candidates before submission.
+  double& latency = draft.size > 15 ? verify32_ms_ : verify16_ms_;
+  if (verify_ms > 0) latency += 0.15 * (verify_ms - latency);
   if (draft.route == DraftRoute::DFlash && proposal_ms > 0)
     draft_ms_ += 0.20 * (proposal_ms - draft_ms_);
   if (draft.size && committed > 0) {

@@ -1,5 +1,6 @@
 param(
   [switch]$ChatSwitch,
+  [switch]$SampleTree,
   [string]$SourceRoot = (Split-Path -Parent $PSScriptRoot),
   [string]$OutDir = 'build',
   [string]$Rocm = (Join-Path $env:LOCALAPPDATA 'Programs\Python\Python315\Lib\site-packages\_rocm_sdk_core'),
@@ -17,7 +18,7 @@ $flags = @(
   '-I', (Join-Path $root 'src'), '-I', (Join-Path $Rocm 'include')
 )
 $library = Join-Path $Rocm 'lib\amdhip64.lib'
-if (!$ChatSwitch -or $AuditIsa) {
+if ((!$ChatSwitch -and !$SampleTree) -or $AuditIsa) {
   # Standalone host tool. No HIP imports and no device initialization.
   $audit = Join-Path $dest 'audit_hsaco.exe'
   $timer = [Diagnostics.Stopwatch]::StartNew()
@@ -46,7 +47,7 @@ if (!$ChatSwitch -or $AuditIsa) {
     if ($LASTEXITCODE) { throw 'HSACO audit failed' }
   }
 }
-if (!$ChatSwitch) {
+if (!$ChatSwitch -and !$SampleTree) {
   & $compiler @flags (Join-Path $PSScriptRoot 'check_ggml.cpp') (Join-Path $root 'src\gguf_reader.cpp') $library -o (Join-Path $dest 'check_ggml.exe')
   if ($LASTEXITCODE) { throw 'GGML checker build failed' }
 }
@@ -65,7 +66,8 @@ if (Test-Path -LiteralPath (Join-Path $root 'src\vision_session.cpp')) {
   $sources += @('weights', 'draft')
 }
 $files = $sources | ForEach-Object { Join-Path $root "src\$_.cpp" }
-$check = if ($ChatSwitch) { 'check_chat_switch' } else { 'check_decode' }
+if ($SampleTree) { $flags += '-fno-access-control' }
+$check = if ($SampleTree) { 'check_sample_tree' } elseif ($ChatSwitch) { 'check_chat_switch' } else { 'check_decode' }
 & $compiler @flags (Join-Path $PSScriptRoot "$check.cpp") @files $library -ldxgi -ld3d11 -lpsapi -lws2_32 -o (Join-Path $dest "$check.exe")
 if ($LASTEXITCODE) { throw "$check build failed" }
 Write-Output "Built $check in $dest"

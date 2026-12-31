@@ -17,6 +17,8 @@ inline bool is_stop_token(int tok) {
   return tok == STOP_EOS || tok == STOP_EOM || tok == STOP_EOT;
 }
 
+enum class SpecSample { Off, Wmma, Reject };
+
 struct SamplerParams {
   double temp = 0.0;
   double top_p = 1.0;
@@ -32,9 +34,9 @@ struct SamplerParams {
     return frequency != 0.0 || presence != 0.0 || penalty != 1.0;
   }
   bool active() const { return temp != 0.0 || has_penalties(); }
-  bool can_use_top128(const std::vector<int>* allowed_ids) const {
+  bool can_use_top128(const std::vector<int>* allowed_ids, int avoid = -1) const {
     // Only nullptr is unconstrained. A non-null empty list must fail in pick().
-    return temp > 0.0 && top_k > 0 && top_k <= topk::width && !has_penalties() && !allowed_ids;
+    return temp > 0.0 && top_k > 0 && top_k <= topk::width && !has_penalties() && !allowed_ids && avoid < 0;
   }
 
   static SamplerParams from_json(const json::Value& req) { return from_json(req, SamplerParams{}); }
@@ -59,14 +61,14 @@ public:
   // them. A new mask, or an ambiguous FP32 cutoff, can force a late read.
   template<class FullRow>
   int sample_row(const topk::Batch* compact, int row, const std::vector<int>& history,
-                 const std::vector<int>* allowed_ids, FullRow&& full_row) {
-    if (compact && params_.can_use_top128(allowed_ids)) {
+                 const std::vector<int>* allowed_ids, FullRow&& full_row, int avoid = -1) {
+    if (compact && params_.can_use_top128(allowed_ids, avoid)) {
       const int tok = try_top128(*compact, row);
       if (tok >= 0) return tok;
     }
     float* scores = full_row(row);
     softcap_logits(scores, VOCAB);
-    return pick(scores, VOCAB, history, allowed_ids);
+    return pick(scores, VOCAB, history, allowed_ids, avoid);
   }
 
 private:

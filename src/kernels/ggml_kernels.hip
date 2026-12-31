@@ -1962,6 +1962,96 @@ __device__ __forceinline__ void gemm_v16_ffn(const _Float16* __restrict__ xh,
   }
 }
 
+// Verify32 uses one K256 bank with the same padded row pitch as verify16.
+// Each wave owns 16 output columns. Both token tiles consume the very same
+// decoded A fragment, retaining independent, ordered FP32 WMMA chains.
+enum class V32Op { Linear, KV, Gate, Up };
+template<int QT, V32Op Op>
+__device__ __forceinline__ void gemm_v32(const _Float16* __restrict__ xh,
+    const uint8_t* __restrict__ w, float* __restrict__ y, int rows, int K, int nsk,
+    const uint8_t* wv = nullptr, float* yv = nullptr, _Float16* act = nullptr) {
+  constexpr bool kv = Op == V32Op::KV;
+  constexpr bool ffn = Op == V32Op::Gate || Op == V32Op::Up;
+  constexpr bool per_lane = QT == 16 || QT == 17 || QT == 18 || QT == 21 || QT == 22;
+  constexpr int words = QT == 23 ? 256 : IqGridLds<QT>::WORDS;
+  constexpr int N16 = sb256_bytes<QT>() >> 1;
+  __shared__ alignas(16) _Float16 Xsh[32 * 264];
+  __shared__ alignas(16) uint32_t grid[words];
+  int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  int c = lane & 15, h = lane >> 4;
+  if constexpr (QT == 23)
+    reinterpret_cast<v16::H2*>(grid)[tid] = v16::iq4_pair(tid, kvalues_iq4nl);
+  else if constexpr (words > 1)
+    IqGridLds<QT>::load(grid, tid);
+  const uint2 masks = per_lane ? nibble_mask(c) : uint2{};
+  const uint32_t scale = make_lane_scale_ab<QT, per_lane>(c);
+  const bool value = kv && warp >= 4;
+  const int rb = kv ? blockIdx.x * 4 + (warp & 3) : blockIdx.x * 8 + warp;
+  const int row = rb * 16 + c, nsb = K >> 8;
+  const int sk = ffn ? 0 : blockIdx.z;
+  // The verifier dispatches 1, 2 or 4 partitions, except K/V where
+  // there is exactly one K256 per split. Avoid two runtime divisions.
+  auto boundary = [&](int s) {
+    if constexpr (kv) return s;
+    return nsk == nsb ? s : (s * nsb) >> __builtin_ctz(nsk);
+  };
+  const int first = boundary(sk), stop = boundary(sk + 1);
+  // The vocabulary ends in four whole waves. All waves stage X and
+  // rendezvous, even if the last workgroup has fewer than 128 outputs.
+  const bool valid = ffn || kv || row < rows;
+  const auto* wrb = reinterpret_cast<const uint16_t*>(value ? wv : w) +
+                    (int64_t)(valid ? rb : 0) * nsb * N16 * 16;
+  struct Pair { float8 lo, hi; };
+  auto partition = [&](int begin, int end) {
+    Pair acc{};
+    #pragma unroll 1
+    for (int sb = begin; sb < end; ++sb) {
+      const auto* x = xh + warp * K + sb * 256 + lane * 8;
+      // Retire the previous readers before reusing the single bank,
+      // including at the local FFN partition boundary.
+      if (sb != first) pre64_lds_barrier();
+      #pragma unroll
+      for (int j = 0; j < 4; ++j)
+        *(uint4*)&Xsh[(warp + 8*j) * 264 + lane * 8] = *(const uint4*)(x + 8*j * K);
+      pre64_lds_barrier();
+      for_each_u_r16<QT, packed_wmma_r16<QT>, false, false, QT == 23, per_lane, per_lane>(
+          wrb + sb * N16 * 16, 0, 16, h, c, grid, [&](int u, auto wfrag) {
+        half8 a = wmma_half8_r16(true, wfrag);
+        const auto* b = Xsh + c * 264 + u * 16 + h * 8;
+        acc.lo = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(*(const half8*)b, a, acc.lo);
+        acc.hi = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(*(const half8*)(b + 16 * 264), a, acc.hi);
+        if constexpr (lane_r16<QT> || QT == 13) {
+          if (QT == 13 || (u & 1)) asm volatile("" : "+v"(acc.lo), "+v"(acc.hi));
+        }
+        if constexpr (QT == 16 || QT == 17 || QT == 19 || QT == 29) {
+          if (u & 1) __builtin_amdgcn_sched_barrier(0);
+        }
+      }, true, masks, scale);
+    }
+    return acc;
+  };
+  Pair a = partition(first, stop);
+  Pair b{};
+  if constexpr (ffn) b = partition(stop, nsb);
+  if (!valid) return;
+  #pragma unroll
+  for (int tile = 0; tile < 2; ++tile) {
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      int idx = (sk * 32 + tile * 16 + h * 8 + i) * rows + row;
+      float sum = tile ? a.hi[i] : a.lo[i];
+      if constexpr (ffn) sum += tile ? b.hi[i] : b.lo[i];
+      if constexpr (Op == V32Op::Up) {
+        float g = y[idx];
+        act[idx] = (_Float16)((g / (1.0f + expf(-g))) * sum);
+        if (i == 7) __builtin_amdgcn_sched_barrier(0);
+      } else {
+        (value ? yv : y)[idx] = sum;
+      }
+    }
+  }
+}
+
 // =========================================================================
 // 3. Cooperative 64x256 Prefill WMMA (T > 16) on W_r16!
 //    1x weight reads & 1x dequant across ALL 256 tokens (4x less than 128x64)!
@@ -2924,6 +3014,11 @@ ver16_kv_q8_0(const _Float16* x, const uint8_t* wk, const uint8_t* wv, float* k,
   ggml_hip::gemm_v16_paired<8>(x, wk, k, KV_DIM, H_DIM, 26, wv, v);
 }
 
+extern "C" __global__ void __launch_bounds__(256, 4)
+ver32_kv_q8_0(const _Float16* x, const uint8_t* wk, const uint8_t* wv, float* k, float* v) {
+  ggml_hip::gemm_v32<8, ggml_hip::V32Op::KV>(x, wk, k, KV_DIM, H_DIM, 26, wv, v);
+}
+
 // Instantiate all 15 GGML quant types cleanly via X-macro
 #define INST_GGML_KERNELS(NAME, QT) \
   extern "C" __global__ void __launch_bounds__(256, 4) ggml_gemv_sk_##NAME( \
@@ -2952,6 +3047,18 @@ ver16_kv_q8_0(const _Float16* x, const uint8_t* wk, const uint8_t* wv, float* k,
   extern "C" __global__ void __launch_bounds__(256, 4) ver16_ffn_up_##NAME( \
       const _Float16* xh, const uint8_t* w, float* gate, _Float16* act) { \
     ggml_hip::gemm_v16_ffn<QT, true>(xh, w, gate, act); \
+  } \
+  extern "C" __global__ void __launch_bounds__(256, 4) ggml_gemm_v32_full_##NAME( \
+      const _Float16* x, const uint8_t* w, float* y, int, int rows, int K, int nsk) { \
+    ggml_hip::gemm_v32<QT, ggml_hip::V32Op::Linear>(x, w, y, rows, K, nsk); \
+  } \
+  extern "C" __global__ void __launch_bounds__(256, 4) ver32_ffn_gate_##NAME( \
+      const _Float16* x, const uint8_t* w, float* gate) { \
+    ggml_hip::gemm_v32<QT, ggml_hip::V32Op::Gate>(x, w, gate, 19968, H_DIM, 2); \
+  } \
+  extern "C" __global__ void __launch_bounds__(256, 4) ver32_ffn_up_##NAME( \
+      const _Float16* x, const uint8_t* w, float* gate, _Float16* act) { \
+    ggml_hip::gemm_v32<QT, ggml_hip::V32Op::Up>(x, w, gate, 19968, H_DIM, 2, nullptr, nullptr, act); \
   } \
   extern "C" __global__ void __launch_bounds__(256, 4) ggml_dequant_f16_##NAME( \
       const uint8_t* __restrict__ w, _Float16* __restrict__ wslab, \

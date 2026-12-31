@@ -1,7 +1,7 @@
 // Grid ownership and arithmetic tests for the non-GEMM verify16 changes.
-void test_picks() {
+template<int rows> void test_picks() {
   using raw_pick::Pick;
-  constexpr int n = 202048, rows = 16, groups = (n+1023)/1024;
+  constexpr int n = 202048, groups = (n+1023)/1024;
   unsigned seed = 0x6c6d;
   std::vector<float> x(rows*n);
   for (float& f : x) f = -1.f - (attention_cpu::random_word(seed) % 100000) / 1024.f;
@@ -46,11 +46,11 @@ void test_picks() {
   require(!std::memcmp(original.data(), x.data(), x.size()*sizeof(float)), "logits changed");
 }
 
-void test_dispatch() {
+template<int width> void test_dispatch() {
   constexpr int threads = 256, waves = threads / 32;
-  int writes[16][33]{};
+  int writes[width][33]{};
   for (int tid = 0; tid < threads; ++tid)
-    for (int tok : {tid / 32, tid / 32 + waves}) ++writes[tok][tid % 32];
+    for (int tok = tid / 32; tok < width; tok += waves) ++writes[tok][tid % 32];
   for (auto& row : writes) {
     for (int i = 0; i < 32; ++i) require(row[i] == 1, "X tile ownership");
     require(!row[32], "X padding write");
@@ -74,7 +74,7 @@ void test_dispatch() {
     const bool kv = rows == 256;
     const int per = kv ? 64 : 16*waves;
     const int nsk = kv ? 26 : rows == 202048 ? 1 : rows == 19968 ? 2 : 4;
-    std::vector<uint8_t> seen((kv ? 2 : 1)*nsk*16*rows);
+    std::vector<uint8_t> seen((kv ? 2 : 1)*nsk*width*rows);
     for (int z = 0; z < nsk; ++z) for (int g = 0; g*per < rows; ++g)
       for (int w = 0; w < waves; ++w) for (int l = 0; l < 32; ++l) {
         int rb = kv ? g*4+(w&3) : g*waves+w, row = rb*16+(l&15);
@@ -82,9 +82,9 @@ void test_dispatch() {
           require(rows == 202048 && w >= 4 && rb*16 >= rows, "unexpected head tail");
           continue;
         }
-        for (int i = 0; i < 8; ++i) {
-          int token = (l>>4)*8+i, plane = z + (kv && w >= 4 ? nsk : 0);
-          require(!seen.at((plane*16+token)*rows+row)++, "duplicate split output");
+        for (int t = 0; t < width; t += 16) for (int i = 0; i < 8; ++i) {
+          int token = t+(l>>4)*8+i, plane = z + (kv && w >= 4 ? nsk : 0);
+          require(!seen.at((plane*width+token)*rows+row)++, "duplicate split output");
         }
       }
     for (auto v : seen) require(v == 1, "unwritten split output");
@@ -135,11 +135,13 @@ void test_exp_guard() {
 }
 
 void test_stages() {
-  test_picks();
-  test_dispatch();
+  test_picks<16>();
+  test_picks<32>();
+  test_dispatch<16>();
+  test_dispatch<32>();
   test_reductions();
   test_exp_guard();
-  std::puts("PASS 16 x 202048 picks, logit bits, K/V and head tails, K splits, X, RMS/QK and exp2 guard");
+  std::puts("PASS 16/32 x 202048 picks, logit bits, K/V and head tails, K splits, X, RMS/QK and exp2 guard");
 }
 
 // Q5_K and Q6_K are compiled here but absent from this GGUF. Use finite

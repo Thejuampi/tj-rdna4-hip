@@ -56,7 +56,10 @@ std::array<uint16_t,rdna4::WINP> target_rows;
 hipError_t replay_upload(void*, const void* src, size_t n, hipMemcpyKind kind) {
   static int pos;
   if (kind == hipMemcpyHostToDevice) {
-    if (n == sizeof(int)) pos = *static_cast<const int*>(src);
+    if (n == sizeof(int) || n == 2 * sizeof(int)) {
+      pos = *static_cast<const int*>(src);
+      if (n == 2 * sizeof(int)) CHECK(static_cast<const int*>(src)[1] == pos + 16);
+    }
     else if (n % (rdna4::H * sizeof(float)) == 0) {
       const int count = int(n / (rdna4::H * sizeof(float)));
       for (int i=pos; i<pos+count; ++i) target_rows[i % rdna4::WINP] = uint16_t(i+1);
@@ -110,6 +113,8 @@ hipError_t replay_copy(void* dst, const void* src, size_t n) {
 // independently of the engine's high-water accounting.
 std::vector<int> draft_rows(2064, -1);
 int draft_proposals = 0;
+std::vector<std::array<int,3>> injections;
+bool sequential_proposal = false;
 namespace rdna4 {
 DFlashDraft::~DFlashDraft() = default;
 bool DFlashDraft::load(Engine&,const std::string& path,std::string*) {
@@ -118,14 +123,16 @@ bool DFlashDraft::load(Engine&,const std::string& path,std::string*) {
   ready_ = true;
   return true;
 }
-void DFlashDraft::inject(Engine&,int p,int n) {
+void DFlashDraft::inject(Engine&,int p,int n,int feature_row) {
+  CHECK(feature_row == 0 || (feature_row == 16 && n <= 16));
+  injections.push_back({p,n,feature_row});
   for (int i=p; i<p+n; ++i) draft_rows[i % 2064] = i;
 }
 void DFlashDraft::propose(Engine&,int,int p,int ids[15]) {
   for (int i=std::max(0,p-WIN); i<p; ++i) CHECK(draft_rows[i % 2064] == i);
   ++draft_proposals;
   for (int i=p; i<p+16; ++i) draft_rows[i % 2064] = -2;
-  std::fill_n(ids,15,2);
+  for (int i=0;i<15;++i) ids[i] = sequential_proposal ? i+2 : 2;
 }
 void DFlashDraft::save_kv_to_host(std::vector<std::vector<uint16_t>>& k,
                                     std::vector<std::vector<uint16_t>>& v) const {
@@ -150,7 +157,7 @@ struct Fixture {
   std::vector<uint16_t> embedding = std::vector<uint16_t>(8*H);
   std::vector<float> rows = std::vector<float>(256*H);
   std::vector<_Float16> half_scratch = std::vector<_Float16>(2*H);
-  int pos[2]{}, picks[16]{};
+  int pos[4]{}, picks[32]{};
   std::vector<uint8_t> full, slide;
   Engine e;
   Fixture(bool draft = false) {
@@ -158,12 +165,14 @@ struct Fixture {
     replay_clock = {};
     simulated_memory = {};
     draft_proposals = 0;
+    injections.clear();
+    sequential_proposal = false;
     e.cfg_.use_graphs = e.cfg_.use_spec = false;
     e.cfg_.context_cache_mib = 0;
     e.kv_.max_pages = e.cfg_.max_ctx / PAGE_TOKENS;
     e.kv_.cap_pages = 64;
     e.h_pick_ids_ = picks;
-    std::fill_n(picks,16,1);
+    std::fill_n(picks,32,1);
     e.weights_.embed.is_bf16 = true;
     e.weights_.embed.bf16 = embedding.data();
     e.d_x_ = rows.data();
@@ -171,7 +180,7 @@ struct Fixture {
     e.d_z_ = rows.data();
     e.d_zh_ = half_scratch.data();
     for (int i=0; i<2; ++i) {
-      e.h_pos_[i] = pos+i;
+      e.h_pos_[i] = pos+2*i;
       e.h_eraw_[i] = rows.data();
     }
     if (draft) {
@@ -179,6 +188,26 @@ struct Fixture {
       e.draft_ = std::make_unique<DFlashDraft>();
       e.draft_->ready_ = true;
     }
+  }
+
+  void wide() {
+    e.cfg_.use_spec = true;
+    e.weights_.is_gguf = true;
+    embedding.resize(64 * H);
+    e.weights_.embed.bf16 = embedding.data();
+    e.weights_.g_head = {nullptr, GGML_TYPE_IQ4_XS, VOCAB, H};
+    for (auto& l : e.weights_.layers) {
+      l.g_q = l.g_gate = {nullptr, GGML_TYPE_IQ3_XXS, Q_DIM, H};
+      l.g_k = l.g_v = {nullptr, GGML_TYPE_Q8_0, KV_DIM, H};
+      l.g_o = {nullptr, GGML_TYPE_IQ3_S, H, Q_DIM};
+      l.g_mlp_gate = l.g_mlp_up = {nullptr, GGML_TYPE_IQ2_S, INTER, H};
+      l.g_mlp_down = {nullptr, GGML_TYPE_IQ3_XXS, H, INTER};
+    }
+    half_scratch.resize(256 * INTER);
+    e.d_zh_ = half_scratch.data();
+    e.d_part_ = e.d_qbuf_ = e.d_gatebuf_ = rows.data();
+    e.d_pos_ = pos;
+    CHECK(e.can_verify32());
   }
 
   // Give transfer_full_prefix and the sliding-ring helpers real CPU buffers.
@@ -245,6 +274,58 @@ int run_cases() {
     try { body(); ++passed; }
     catch (const std::exception& e) { ++failed; std::fprintf(stderr,"FAIL %s: %s\n",name,e.what()); }
   };
+  test("verify32 commits, DFlash tail, checkpoint and rewind", [] {
+    for (int c = 1; c <= 32; ++c) {
+      Fixture f(true);
+      f.wide();
+      const bool snapshot = c == 24 || c == 25 || c == 32;
+      const int p = snapshot ? 4088 : 2056; // page crossing or draft ring wrap
+      if (snapshot) f.e.cfg_.context_cache_mib = 384;
+      IDs prompt(p, 60);
+      // The last 11 prompt IDs + anchor match a unique earlier 12-token suffix.
+      for (int i=0; i<11; ++i) prompt[100+i] = prompt[p-11+i] = 40+i;
+      for (int i=1; i<=32; ++i) prompt[110+i] = i;
+      int emitted = 0;
+      auto gen = f.run(prompt, snapshot, 33, {}, [&](int id) {
+        CHECK(id == ++emitted);
+        if (emitted == 1) {
+          injections.clear();
+          for (int i=0;i<32;++i) f.picks[i] = i+2;
+        }
+        return emitted < c+1;
+      });
+      CHECK(gen.out_ids.size() == size_t(c+1) && gen.spec_accepted == c-1);
+      CHECK(f.e.pos_ == p+c && f.e.target_writes_.end == p+32 && f.e.draft_writes_.end == p+c);
+      CHECK(!draft_proposals && injections.size() == size_t(1 + (c>16)));
+      CHECK((injections[0] == std::array<int,3>{p,std::min(16,c),0}));
+      if (c>16) CHECK((injections[1] == std::array<int,3>{p+16,c-16,16}));
+      for (int j=p;j<p+32;++j) CHECK(target_rows[j % WINP] == j+1);
+      if (snapshot) {
+        CHECK(f.e.ckpt_.aligned_pos == 4096 && f.e.ckpt_.prefix_ids.size() == 4096);
+        CHECK(f.e.ckpt_.draft_k.empty() == (p+c > 4096+16));
+      }
+      CHECK(f.e.target_writes_.retains(p,WIN,WINP));
+      CHECK(f.e.draft_writes_.retains(p,WIN,2064) == (c<=16));
+      prompt.push_back(59);
+      const auto rewind = f.run(prompt);
+      CHECK(rewind.cached_tokens == (c<=16 || snapshot ? p : 0));
+    }
+  });
+  test("DFlash plus SAM commits 32 once", [] {
+    Fixture f(true);
+    f.wide();
+    sequential_proposal = true;
+    IDs prompt(257,60);
+    for (int i=2;i<=32;++i) prompt[100+i] = i;
+    int emitted = 0;
+    auto gen = f.run(prompt,false,33,{},[&](int id) {
+      CHECK(id == ++emitted);
+      if (emitted == 1) for (int i=0;i<32;++i) f.picks[i] = i+2;
+      return true;
+    });
+    CHECK(draft_proposals == 1 && gen.spec_accepted == 31 && f.e.pos_ == 289);
+    CHECK(f.e.target_writes_.end == 289 && f.e.draft_writes_.end == 289);
+  });
   test("speculation rounds and verify32 opportunities", [] {
     Fixture f;
     f.e.set_use_spec(true);

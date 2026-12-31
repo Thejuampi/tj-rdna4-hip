@@ -992,12 +992,31 @@ int CommandLine::run() {
 
   auto& registry = app.registry;
   if (!image_paths.empty()) images = read_images(image_paths, registry.default_model());
-  rdna4::ModelManager manager(std::move(registry), [&](const rdna4::ModelEntryConfig& model,
-                                                      std::string& error) -> std::unique_ptr<rdna4::ModelSession> {
-    auto session = std::make_unique<EngineSession>();
-    if (!session->init(cfg, model, need_tokenizer, error)) return nullptr;
-    return session;
-  });
+  rdna4::ModelManager manager(
+      std::move(registry),
+      [&](const rdna4::ModelEntryConfig& model, std::string& error) -> std::unique_ptr<rdna4::ModelSession> {
+        auto session = std::make_unique<EngineSession>();
+        if (!session->init(cfg, model, need_tokenizer, error)) return nullptr;
+        return session;
+      },
+      [&](rdna4::ModelSession& session, const rdna4::ModelEntryConfig& from,
+          const rdna4::ModelEntryConfig& to, std::string& error) -> rdna4::ModelManager::HotSwapStatus {
+        auto& eng_session = static_cast<EngineSession&>(session);
+        if (from.model_path != to.model_path || from.tokenizer_path != to.tokenizer_path ||
+            from.draft_path != to.draft_path || from.hsaco_path != to.hsaco_path ||
+            from.context_length != to.context_length || from.use_graphs != to.use_graphs ||
+            from.projector || to.projector || eng_session.has_projector() ||
+            !eng_session.engine.weights().is_gguf) {
+          return rdna4::ModelManager::HotSwapStatus::Incompatible;
+        }
+        if (!eng_session.engine.swap_weight_delta(to.weight_delta_path, to.use_spec, &error)) {
+          return rdna4::ModelManager::HotSwapStatus::Failed;
+        }
+        std::printf("[MODEL] hot-swapped %s -> %s (ctx=%d, spec=%s)\n",
+                    from.id.c_str(), to.id.c_str(), to.context_length, to.use_spec ? "on" : "off");
+        std::fflush(stdout);
+        return rdna4::ModelManager::HotSwapStatus::Swapped;
+      });
 
   std::string err;
   auto with_default = [&](const auto& action) {

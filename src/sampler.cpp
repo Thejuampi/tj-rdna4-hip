@@ -85,12 +85,79 @@ int Sampler::try_top128(const topk::Batch& batch, int row) {
     if (!std::isfinite(scores[i])) return -1;
   }
   const float bound = softcap_logit(batch.row[row].excluded);
-  if (std::count_if(scores.begin(), scores.end(), [bound](float x) { return x > bound; }) < params_.top_k)
-    return -1;
+  if (std::isnan(bound)) return -1;
 
-  // Compact indices now have the original ID order. Reuse the exact same
-  // double arithmetic, truncation, tie ordering and live generator as pick().
-  return entries[pick(scores.data(), topk::width, {})].id;
+  if (params_.top_k > 0 && params_.top_k <= topk::width) {
+    if (std::count_if(scores.begin(), scores.end(), [bound](float x) { return x > bound; }) < params_.top_k)
+      return -1;
+    // Compact indices now have the original ID order. Reuse the exact same
+    // double arithmetic, truncation, tie ordering and live generator as pick().
+    return entries[pick(scores.data(), topk::width, {})].id;
+  }
+
+  if (params_.min_p <= 0.0 && params_.top_p >= 1.0) return -1;
+
+  std::array<int, topk::width> ord;
+  std::iota(ord.begin(), ord.end(), 0);
+  std::sort(ord.begin(), ord.end(), [&](int a, int b) {
+    if (scores[a] != scores[b]) return scores[a] > scores[b];
+    return a < b;
+  });
+  const double max_x = static_cast<double>(scores[ord[0]]);
+  if (!std::isfinite(max_x)) return -1;
+  const double tail_one = std::exp((static_cast<double>(bound) - max_x) / params_.temp);
+  if (!std::isfinite(tail_one)) return -1;
+
+  // Exact min_p exclusion: every omitted logit is <= bound, so its weight is < min_p -> 0.
+  if (params_.min_p > 0.0 && tail_one < params_.min_p) {
+    if (scores[ord[0]] <= bound) return -1;
+    return entries[pick(scores.data(), topk::width, {})].id;
+  }
+
+  // Exact top_p nucleus invariance using the rank-129 upper bound on total omitted mass.
+  if (params_.top_p >= 1.0) return -1;
+  std::array<double, topk::width> w;
+  double sum_w = 0.0;
+  for (size_t i = 0; i < topk::width; ++i) {
+    double prob = std::exp((static_cast<double>(scores[ord[i]]) - max_x) / params_.temp);
+    if (prob < params_.min_p) prob = 0.0;
+    w[i] = prob;
+    sum_w += prob;
+  }
+  if (sum_w <= 0.0 || !std::isfinite(sum_w)) return -1;
+  const int limit = params_.top_k > 0 ? std::min(params_.top_k, VOCAB) : VOCAB;
+  const int omitted = std::max(0, limit - topk::width);
+  const double tail_max = (tail_one < params_.min_p) ? 0.0 : static_cast<double>(omitted) * tail_one;
+  if (!std::isfinite(tail_max)) return -1;
+
+  constexpr double kGuard = 1e-12;
+  double raw_cum = 0.0;
+  size_t cut = 0;
+  for (size_t i = 0; i < topk::width; ++i) {
+    const double prev_cum = raw_cum;
+    raw_cum += w[i];
+    if (raw_cum / sum_w >= params_.top_p) {
+      if (scores[ord[i]] <= bound) return -1;
+      if (i > 0 && prev_cum / sum_w >= params_.top_p - kGuard) return -1;
+      if (raw_cum / (sum_w + tail_max) < params_.top_p + kGuard) return -1;
+      cut = i + 1;
+      break;
+    }
+  }
+  if (!cut) return -1;
+
+  double cut_sum = 0.0;
+  for (size_t i = 0; i < cut; ++i) cut_sum += w[i];
+  if (cut_sum <= 0.0 || !std::isfinite(cut_sum)) return -1;
+
+  std::uniform_real_distribution<double> u01(0.0, 1.0);
+  const double r = u01(rng_);
+  double acc = 0.0;
+  for (size_t i = 0; i + 1 < cut; ++i) {
+    acc += w[i] / cut_sum;
+    if (r < acc) return entries[ord[i]].id;
+  }
+  return entries[ord[cut - 1]].id;
 }
 
 int Sampler::pick(const float* scores,
@@ -117,37 +184,8 @@ int Sampler::pick(const float* scores,
     return best_id;
   }
 
-  work_.resize(static_cast<size_t>(vocab));
-  for (int i = 0; i < vocab; ++i) {
-    // Keep the sampled comparator a strict weak ordering on invalid rows.
-    work_[i] = params_.temp > 0.0 && std::isnan(scores[i])
-                   ? -std::numeric_limits<double>::infinity() : static_cast<double>(scores[i]);
-  }
-
-  if (has_penalties && !history.empty()) {
-    const size_t start = history.size() > 2048 ? history.size() - 2048 : 0;
-    std::unordered_map<int, int> counts;
-    counts.reserve(std::min<size_t>(history.size() - start, 1024));
-    for (size_t i = start; i < history.size(); ++i) {
-      int tok = history[i];
-      if (tok >= 0 && tok < vocab) {
-        ++counts[tok];
-      }
-    }
-    for (const auto& [tok, n] : counts) {
-      double v = work_[tok];
-      v = (v > 0.0 ? v / params_.penalty : v * params_.penalty) -
-          static_cast<double>(n) * params_.frequency - params_.presence;
-      work_[tok] = v;
-    }
-  }
-
-  if (avoid >= 0 && avoid < vocab) {
-    work_[avoid] = -std::numeric_limits<double>::infinity();
-  }
-
-  // Build candidate index list.
-  std::vector<int> cands;
+  auto& cands = cands_;
+  cands.clear();
   if (allowed_ids) {
     cands.reserve(allowed_ids->size());
     for (int id : *allowed_ids) {
@@ -163,6 +201,43 @@ int Sampler::pick(const float* scores,
     if (cands.empty()) throw std::invalid_argument("No valid allowed token");
   }
 
+  auto score_at = [&](int id) -> double {
+    const float s = scores[id];
+    return params_.temp > 0.0 && std::isnan(s)
+               ? -std::numeric_limits<double>::infinity() : static_cast<double>(s);
+  };
+
+  // O(A) masked path without penalties: avoid copying the full 202K vocabulary.
+  const bool compact_masked = allowed_ids && !has_penalties;
+  if (!compact_masked) {
+    work_.resize(static_cast<size_t>(vocab));
+    for (int i = 0; i < vocab; ++i) work_[i] = score_at(i);
+
+    if (has_penalties && !history.empty()) {
+      const size_t start = history.size() > 2048 ? history.size() - 2048 : 0;
+      std::unordered_map<int, int> counts;
+      counts.reserve(std::min<size_t>(history.size() - start, 1024));
+      for (size_t i = start; i < history.size(); ++i) {
+        int tok = history[i];
+        if (tok >= 0 && tok < vocab) {
+          ++counts[tok];
+        }
+      }
+      for (const auto& [tok, n] : counts) {
+        double v = work_[tok];
+        v = (v > 0.0 ? v / params_.penalty : v * params_.penalty) -
+            static_cast<double>(n) * params_.frequency - params_.presence;
+        work_[tok] = v;
+      }
+    }
+
+    if (avoid >= 0 && avoid < vocab) {
+      work_[avoid] = -std::numeric_limits<double>::infinity();
+    }
+  }
+
+  auto val = [&](int id) -> double { return compact_masked ? score_at(id) : work_[id]; };
+
   if (params_.temp == 0.0) {
     if (!allowed_ids) {
       int best_id = 0;
@@ -176,11 +251,12 @@ int Sampler::pick(const float* scores,
       return best_id;
     }
     int best_id = cands[0];
-    double best_val = work_[best_id];
+    double best_val = val(best_id);
     for (size_t i = 1; i < cands.size(); ++i) {
       int id = cands[i];
-      if (work_[id] > best_val) {
-        best_val = work_[id];
+      double v = val(id);
+      if (v > best_val) {
+        best_val = v;
         best_id = id;
       }
     }
@@ -193,7 +269,8 @@ int Sampler::pick(const float* scores,
   }
 
   auto cmp_desc = [&](int a, int b) {
-    if (work_[a] != work_[b]) return work_[a] > work_[b];
+    const double va = val(a), vb = val(b);
+    if (va != vb) return va > vb;
     return a < b;
   };
 
@@ -201,18 +278,88 @@ int Sampler::pick(const float* scores,
     const size_t k = static_cast<size_t>(params_.top_k);
     std::nth_element(cands.begin(), cands.begin() + static_cast<ptrdiff_t>(k), cands.end(), cmp_desc);
     cands.resize(k);
-  }
-  std::sort(cands.begin(), cands.end(), cmp_desc);
+    std::sort(cands.begin(), cands.end(), cmp_desc);
+  } else if (cands.size() > 256) {
+    int best_id = cands[0];
+    for (size_t i = 1; i < cands.size(); ++i) {
+      if (cmp_desc(cands[i], best_id)) best_id = cands[i];
+    }
+    const double max_x = val(best_id);
+    if (!std::isfinite(max_x)) return best_id;
 
-  const double max_x = work_[cands[0]];
+    // Exact logit-space min_p prefilter avoids 202K exp() calls.
+    if (params_.min_p > 0.0) {
+      const double min_logit = max_x + params_.temp * std::log(params_.min_p) - 1e-9;
+      size_t kept = 0;
+      for (size_t i = 0; i < cands.size(); ++i) {
+        const int id = cands[i];
+        const double v = val(id);
+        if (v >= min_logit && std::exp((v - max_x) / params_.temp) >= params_.min_p) {
+          cands[kept++] = id;
+        }
+      }
+      if (!kept) return best_id;
+      cands.resize(kept);
+    }
+
+    if (params_.top_p < 1.0 && cands.size() > 256) {
+      const double underflow_cut = max_x - 710.0 * params_.temp;
+      double total_w = 0.0;
+      for (int id : cands) {
+        const double v = val(id);
+        if (v < underflow_cut) continue;
+        const double prob = std::exp((v - max_x) / params_.temp);
+        if (prob >= params_.min_p) total_w += prob;
+      }
+      if (total_w <= 0.0 || !std::isfinite(total_w)) return best_id;
+      constexpr size_t kFast = 256;
+      std::nth_element(cands.begin(), cands.begin() + static_cast<ptrdiff_t>(kFast), cands.end(), cmp_desc);
+      std::sort(cands.begin(), cands.begin() + static_cast<ptrdiff_t>(kFast), cmp_desc);
+      auto& w = weights_;
+      w.resize(kFast);
+      double cum = 0.0;
+      size_t cut = 0;
+      for (size_t i = 0; i < kFast; ++i) {
+        double prob = std::exp((val(cands[i]) - max_x) / params_.temp);
+        if (prob < params_.min_p) prob = 0.0;
+        w[i] = prob;
+        cum += prob / total_w;
+        if (cum >= params_.top_p) {
+          cut = i + 1;
+          break;
+        }
+      }
+      if (cut > 0) {
+        double cut_sum = 0.0;
+        for (size_t i = 0; i < cut; ++i) cut_sum += w[i];
+        if (cut_sum <= 0.0 || !std::isfinite(cut_sum)) return cands[0];
+        std::uniform_real_distribution<double> u01(0.0, 1.0);
+        const double r = u01(rng_);
+        double acc = 0.0;
+        for (size_t i = 0; i + 1 < cut; ++i) {
+          acc += w[i] / cut_sum;
+          if (r < acc) return cands[i];
+        }
+        return cands[cut - 1];
+      }
+      std::sort(cands.begin() + static_cast<ptrdiff_t>(kFast), cands.end(), cmp_desc);
+    } else {
+      std::sort(cands.begin(), cands.end(), cmp_desc);
+    }
+  } else {
+    std::sort(cands.begin(), cands.end(), cmp_desc);
+  }
+
+  const double max_x = val(cands[0]);
   if (!std::isfinite(max_x)) {
     return cands[0];
   }
 
-  std::vector<double> w(cands.size());
+  auto& w = weights_;
+  w.resize(cands.size());
   double sum_w = 0.0;
   for (size_t i = 0; i < cands.size(); ++i) {
-    double prob = std::exp((work_[cands[i]] - max_x) / params_.temp);
+    double prob = std::exp((val(cands[i]) - max_x) / params_.temp);
     if (prob < params_.min_p) prob = 0.0;
     w[i] = prob;
     sum_w += prob;
@@ -220,13 +367,12 @@ int Sampler::pick(const float* scores,
   if (sum_w <= 0.0 || !std::isfinite(sum_w)) {
     return cands[0];
   }
-  for (double& p : w) p /= sum_w;
 
   // top_p cutoff: first index where cumsum >= top_p, inclusive (matching np.searchsorted(cumsum, top_p) + 1).
   double cum = 0.0;
   size_t cut = w.size();
   for (size_t i = 0; i < w.size(); ++i) {
-    cum += w[i];
+    cum += w[i] / sum_w;
     if (cum >= params_.top_p) {
       cut = i + 1;
       break;
@@ -239,13 +385,12 @@ int Sampler::pick(const float* scores,
   if (cut_sum <= 0.0 || !std::isfinite(cut_sum)) {
     return cands[0];
   }
-  for (double& p : w) p /= cut_sum;
 
   std::uniform_real_distribution<double> u01(0.0, 1.0);
   double r = u01(rng_);
   double acc = 0.0;
   for (size_t i = 0; i + 1 < cut; ++i) {
-    acc += w[i];
+    acc += w[i] / cut_sum;
     if (r < acc) return cands[i];
   }
   return cands[cut - 1];

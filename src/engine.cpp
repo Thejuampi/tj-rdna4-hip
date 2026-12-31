@@ -272,13 +272,77 @@ bool Engine::load_weight_delta(std::string* err) {
     check(hipMalloc(reinterpret_cast<void**>(&dev->data), host.payload.size()), "allocating factors");
     check(hipMemcpy(dev->data, host.payload.data(), host.payload.size(), hipMemcpyHostToDevice),
           "uploading factors");
-    fn_cache_.emplace("weight_delta", fn);
+    fn_cache_.insert_or_assign("weight_delta", fn);
     delta_ = std::move(dev);
     std::printf("[WEIGHT-DELTA] %s (%s, %zu bytes)\n", cfg_.weight_delta_path.c_str(),
                 delta_->residual ? "residual" : "projection", host.payload.size());
     return true;
   } catch (const std::exception& e) {
     if (err) *err = "weight delta " + cfg_.weight_delta_path + ": " + e.what();
+    return false;
+  }
+}
+
+bool Engine::swap_weight_delta(const std::string& new_delta_path, bool new_use_spec, std::string* err) {
+  try {
+    const double t0 = now_ms();
+    if (!weights_.is_gguf) throw std::runtime_error("weight deltas require the Base GGUF");
+    std::optional<WeightDeltaFile> host;
+    if (!new_delta_path.empty()) host = read_weight_delta(new_delta_path, cfg_.model_dir);
+
+    if (batch_) {
+      batch_->drain();
+      batch_.reset();
+    }
+    if (disk_cache_) {
+      disk_cache_->drain_io();
+      for (auto it = inactive_.rbegin(); it != inactive_.rend(); ++it) disk_cache_->save(*it);
+      inactive_.clear();
+      archive_prefix(true);
+      disk_cache_.reset();
+    }
+    if (stream_) CK_HIP(hipStreamSynchronize(stream_));
+    destroy_graphs();
+    graphs_warmed_ = false;
+    graph_kv_gen_ = UINT64_MAX;
+    reset();
+    clear_prefix_ckpt();
+    fn_cache_.erase("weight_delta");
+    delta_.reset();
+    cfg_.weight_delta_path = new_delta_path;
+    cfg_.use_spec = new_use_spec;
+    ++kv_.generation;
+
+    if (host) {
+      auto dev = std::make_unique<DeviceDelta>();
+      dev->slots = host->slots;
+      dev->residual = host->residual;
+      auto check = [](hipError_t e, const char* op) {
+        if (e != hipSuccess) throw std::runtime_error(std::string(op) + ": " + hipGetErrorString(e));
+      };
+      const auto module = std::filesystem::path(cfg_.hsaco_path).parent_path() / "weight_delta.hsaco";
+      check(hipModuleLoad(&dev->module, module.string().c_str()), "loading weight_delta.hsaco");
+      hipFunction_t fn = nullptr;
+      check(hipModuleGetFunction(&fn, dev->module, "weight_delta"), "resolving weight_delta");
+      check(hipMalloc(reinterpret_cast<void**>(&dev->data), host->payload.size()), "allocating factors");
+      check(hipMemcpy(dev->data, host->payload.data(), host->payload.size(), hipMemcpyHostToDevice),
+            "uploading factors");
+      fn_cache_.insert_or_assign("weight_delta", fn);
+      delta_ = std::move(dev);
+    }
+
+    if (!cfg_.kv_cache_dir.empty() && cfg_.kv_cache_mib > 0 && !cfg_.strict_memory &&
+        cfg_.max_t == PAGE_TOKENS) {
+      disk_cache_ = DiskKVCache::open(cfg_.kv_cache_dir, cfg_.kv_cache_mib,
+                                      {cfg_.model_dir, cfg_.weight_delta_path, cfg_.draft_path});
+    }
+    if (cfg_.max_slots == 2) init_batch();
+    std::printf("[WEIGHT-DELTA] hot-swapped -> %s in %.1f ms (0 base reload)\n",
+                new_delta_path.empty() ? "base (no delta)" : new_delta_path.c_str(), now_ms() - t0);
+    std::fflush(stdout);
+    return true;
+  } catch (const std::exception& e) {
+    if (err) *err = "weight delta hot-swap " + new_delta_path + ": " + e.what();
     return false;
   }
 }
@@ -2688,7 +2752,7 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
           else draft_->propose(*this, anchor, pos_, candidate.ids.data());
         } else draft_->propose(*this, anchor, pos_, candidate.ids.data());
         if (use_tree) {
-          const auto& batch = *read_top128();
+          const auto& batch = (Batch && seq->proposed) ? seq->top : *read_top128();
           if (trace_path) trace.emplace_back(pos_, rem, int(route_tokens), 0, start, batch);
           if (conditional)
             TreePolicy::build(tree, batch, anchor, pos_, {req.sampler, indexed ? &suffix : nullptr, rem});

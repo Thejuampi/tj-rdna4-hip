@@ -111,10 +111,15 @@ ModelRegistryConfig load_models_config(const std::string& path,
 /// Owns one session. A batch of same-model requests shares one registry pin.
 class ModelManager {
 public:
+  enum class HotSwapStatus { Incompatible, Swapped, Failed };
   using Loader = std::function<std::unique_ptr<ModelSession>(const ModelEntryConfig&,
                                                               std::string& error)>;
+  using Swapper = std::function<HotSwapStatus(ModelSession&,
+                                              const ModelEntryConfig& from,
+                                              const ModelEntryConfig& to,
+                                              std::string& error)>;
 
-  ModelManager(ModelRegistryConfig registry, Loader load);
+  ModelManager(ModelRegistryConfig registry, Loader load, Swapper swap = {});
 
   const std::string& default_model_id() const { return registry_.default_model().id; }
   bool preload(std::string& error);
@@ -131,6 +136,7 @@ private:
 
   const ModelRegistryConfig registry_;
   Loader load_;
+  Swapper swap_;
   std::mutex session_mutex_;
   std::unique_ptr<ModelSession> session_;
   uint64_t epoch_ = 0;

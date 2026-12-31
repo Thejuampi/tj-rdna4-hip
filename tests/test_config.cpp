@@ -294,6 +294,59 @@ void invalid_flags() {
   rejects("--spec-sample", [] { flags({"--spec-sample=auto"}); });
   rejects("--spec-sample", [] { flags({"--spec-sample","WMMA"}); });
 }
+
+void model_manager_hot_swap() {
+  struct DummySession final : ModelSession {
+    std::string tag;
+    explicit DummySession(std::string t) : tag(std::move(t)) {}
+    std::vector<int> encode(const std::string&, bool) const override { return {1}; }
+    std::string decode(const std::vector<int>&, bool) const override { return tag; }
+    GenResult generate(GenRequest) override { return {}; }
+  };
+  ModelEntryConfig base;
+  base.id = "base"; base.model_path = "base.gguf";
+  ModelEntryConfig patched = base;
+  patched.id = "patched"; patched.weight_delta_path = "v1.patch";
+  ModelEntryConfig other = base;
+  other.id = "other"; other.model_path = "other.gguf";
+  ModelEntryConfig broken = base;
+  broken.id = "broken"; broken.weight_delta_path = "bad.patch";
+
+  int loads = 0, swaps = 0;
+  ModelManager mgr(
+      ModelRegistryConfig({base, patched, other, broken}),
+      [&](const ModelEntryConfig& m, std::string&) -> std::unique_ptr<ModelSession> {
+        ++loads;
+        return std::make_unique<DummySession>(m.id);
+      },
+      [&](ModelSession& s, const ModelEntryConfig& from, const ModelEntryConfig& to,
+          std::string& err) -> ModelManager::HotSwapStatus {
+        if (from.model_path != to.model_path) return ModelManager::HotSwapStatus::Incompatible;
+        if (to.weight_delta_path == "bad.patch") {
+          err = "corrupt patch";
+          return ModelManager::HotSwapStatus::Failed;
+        }
+        ++swaps;
+        static_cast<DummySession&>(s).tag = to.id;
+        return ModelManager::HotSwapStatus::Swapped;
+      });
+  std::string err;
+  CHECK(mgr.preload(err) && loads == 1 && swaps == 0);
+  auto l1 = mgr.lease_model("base", err);
+  const auto ep1 = l1.epoch();
+  l1 = {};
+  auto l2 = mgr.lease_model("patched", err);
+  CHECK(l2 && loads == 1 && swaps == 1 && l2.epoch() == ep1 + 1 && l2.session().decode({}, false) == "patched");
+  l2 = {};
+  auto l3 = mgr.lease_model("other", err);
+  CHECK(l3 && loads == 2 && swaps == 1 && l3.session().decode({}, false) == "other");
+  l3 = {};
+  auto l4 = mgr.lease_model("base", err);
+  CHECK(l4 && loads == 3 && swaps == 1);
+  l4 = {};
+  auto l5 = mgr.lease_model("broken", err);
+  CHECK(!l5 && err.find("corrupt patch") != std::string::npos && mgr.server_callbacks().active_model().empty());
+}
 } // namespace
 
 int main() {
@@ -304,7 +357,8 @@ int main() {
     cache_and_paths(f);
     invalid_json(f);
     invalid_flags();
-    std::puts("PASS CPU config: discovery, legacy files, paths, precedence and validation");
+    model_manager_hot_swap();
+    std::puts("PASS CPU config: discovery, legacy files, paths, precedence, hot-swap and validation");
     return 0;
   } catch (const std::exception& e) {
     std::fprintf(stderr, "FAIL config: %s\n", e.what());

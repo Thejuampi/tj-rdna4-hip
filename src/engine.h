@@ -99,6 +99,7 @@ public:
   GenResult generate(const GenRequest& req);
   BatchBackend* batch_backend() noexcept { return batch_.get(); }
   void set_use_spec(bool on) { cfg_.use_spec = on; }
+  bool swap_weight_delta(const std::string& new_delta_path, bool new_use_spec, std::string* err = nullptr);
   void clear_prefix_ckpt();
   DFlashDraft* draft() const { return draft_.get(); }
   bool has_draft() const { return draft_ != nullptr; }

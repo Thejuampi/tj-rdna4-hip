@@ -4,7 +4,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <stdexcept>
 
 #pragma comment(lib, "bcrypt.lib")
@@ -19,6 +21,29 @@ void check(bool ok, const char* error) {
 }
 
 Digest file_digest(const std::string& path) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const auto canonical = fs::weakly_canonical(fs::path(path), ec);
+  const auto size = fs::file_size(canonical, ec);
+  const auto mtime = fs::last_write_time(canonical, ec);
+  const bool cacheable = !ec;
+
+  struct CachedDigest {
+    fs::path path;
+    uintmax_t size = 0;
+    fs::file_time_type mtime{};
+    Digest digest{};
+    bool valid = false;
+  };
+  static std::mutex cache_mu;
+  static CachedDigest cached;
+  if (cacheable) {
+    std::lock_guard lock(cache_mu);
+    if (cached.valid && cached.path == canonical && cached.size == size && cached.mtime == mtime) {
+      return cached.digest;
+    }
+  }
+
   std::ifstream f(path, std::ios::binary);
   check(f.good(), "cannot open Base for SHA-256");
   struct Hash {
@@ -37,6 +62,10 @@ Digest file_digest(const std::string& path) {
   Digest result;
   check(f.eof() && !f.bad() && BCryptFinishHash(hash.handle, result.data(), result.size(), 0) >= 0,
         "Base read or SHA-256 failed");
+  if (cacheable) {
+    std::lock_guard lock(cache_mu);
+    cached = {canonical, size, mtime, result, true};
+  }
   return result;
 }
 

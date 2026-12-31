@@ -36,7 +36,8 @@ struct SamplerParams {
   bool active() const { return temp != 0.0 || has_penalties(); }
   bool can_use_top128(const std::vector<int>* allowed_ids, int avoid = -1) const {
     // Only nullptr is unconstrained. A non-null empty list must fail in pick().
-    return temp > 0.0 && top_k > 0 && top_k <= topk::width && !has_penalties() && !allowed_ids && avoid < 0;
+    const bool bounded = (top_k > 0 && top_k <= topk::width) || min_p > 0.0 || top_p < 1.0;
+    return temp > 0.0 && bounded && !has_penalties() && !allowed_ids && avoid < 0;
   }
 
   static SamplerParams from_json(const json::Value& req) { return from_json(req, SamplerParams{}); }
@@ -76,6 +77,8 @@ private:
   SamplerParams params_;
   std::mt19937_64 rng_;
   std::vector<double> work_;
+  std::vector<int> cands_;
+  std::vector<double> weights_;
 };
 
 inline constexpr int kMaxCyclePeriod = 1024;

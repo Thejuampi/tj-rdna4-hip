@@ -200,11 +200,13 @@ void check_draft(Fixture& f) {
   if (!e.has_draft()) return;
   auto initial = f.snapshot(true);
   int ref[2][15], got[2][15];
+  topk::Batch ref_top[2]{}, got_top{};
   std::vector<float> logits(30*VOCAB), row(VOCAB);
   for (int s : {0,1}) {
     Reference one(e,in.slots[s]);
     e.draft()->propose(e,in.ids[s*16],in.positions[s].pos,ref[s]);
     copy_out(logits.data()+s*15*VOCAB,e.d_logits_batch()+VOCAB,15*VOCAB);
+    ref_top[s] = *e.read_top128();
   }
   auto expected = f.snapshot(true);
   initial.restore();
@@ -219,12 +221,27 @@ void check_draft(Fixture& f) {
   expected.check("sequential rings");
   initial.restore();
   if (e.draft()->fast_head(e)) {
+    auto ordered = [](const topk::Row& r) {
+      std::array<topk::Entry,topk::width> entries;
+      for (int i = 0; i < topk::width; ++i) entries[i] = r.load(i);
+      std::sort(entries.begin(),entries.end(),[](auto a, auto b) {
+        return topk::key(a.raw,a.id) > topk::key(b.raw,b.id);
+      });
+      return entries;
+    };
     f.paired(got);
     for (int s : {0,1}) {
       equal_bits("paired draft picks",ref[s],got[s],15);
       for (int i = 1; i < 16; ++i) {
         f.gpu.read_logits(16*s+i,row.data());
         equal_bits("paired draft",logits.data()+(15*s+i-1)*VOCAB,row.data(),VOCAB);
+      }
+      f.gpu.read_top128(16*s,got_top);
+      for (int i = 1; i < 16; ++i) {
+        equal_bits("paired draft top128",ordered(ref_top[s].row[i]).data(),
+                   ordered(got_top.row[i]).data(),topk::width);
+        equal_bits("paired draft rank129",&ref_top[s].row[i].excluded,
+                   &got_top.row[i].excluded,1);
       }
     }
     expected.check("paired rings");

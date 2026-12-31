@@ -265,8 +265,31 @@ void boundaries() {
   check(p, &mask, true); // a constraint appeared after compact readback
   for (int k : {0, 1, 63, 64, 127, 128, 129, VOCAB}) {
     p.top_k = k;
-    CHECK(p.can_use_top128(nullptr) == (k >= 1 && k <= 128));
-    check(p, nullptr, !p.can_use_top128(nullptr));
+    CHECK(p.can_use_top128(nullptr));
+    check(p, nullptr, false); // top_p=0.95 / min_p=0.05 proves top-128 exact even for top_k=0 or >128
+  }
+  {
+    auto u = params(1.0, 101, 0);
+    u.top_p = 1.0;
+    u.min_p = 0.0;
+    CHECK(!u.can_use_top128(nullptr));
+    check(u, nullptr, true);
+
+    // OpenAI-style top_p only (top_k=0, min_p=0): exact fast path when rank-129
+    // tail bound proves the nucleus cannot change, exact fallback otherwise.
+    u.top_p = 0.95;
+    CHECK(u.can_use_top128(nullptr));
+    check(u, nullptr, true); // saturated tanh tail here has >4% upper bound -> must fall back
+
+    Floats saved = raw;
+    std::fill(raw.begin(), raw.end(), -30.f);
+    for (int i = 0; i < 200; ++i) raw[VOCAB - 1 - i] = 20.f - i * 0.4f;
+    u.temp = 0.6;
+    check(u, nullptr, false); // sharp realistic distribution -> exact top-128 fast path (0 full reads)
+
+    for (int i = 0; i < 300; ++i) raw[i] = 20.f;
+    check(u, nullptr, true); // flat distribution (>128 tied tokens) -> exact fallback
+    raw = std::move(saved);
   }
   p = params(0.35, 17);
   for (auto field : {&SamplerParams::penalty, &SamplerParams::frequency, &SamplerParams::presence}) {

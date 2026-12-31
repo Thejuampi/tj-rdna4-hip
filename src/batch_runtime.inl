@@ -154,6 +154,18 @@ class EngineBatchBackend final : public BatchBackend {
     e.destroy_graphs();
     s.exchange();
   }
+  void drop_secondary() {
+    if (!kv.shared || !kv.shared->secondary.slide_k) return;
+    destroy_slot_graphs(slots[1]);
+    if (gpu) gpu->invalidate(kv.generation);
+    kv.free_secondary();
+    refresh();
+    trim_default_pool();
+  }
+  bool secondary_warm() const {
+    return kv.shared && kv.shared->secondary.slide_k &&
+           (!e.has_draft() || kv.shared->secondary.draft_k[0]);
+  }
   void invalidate() {
     CK_HIP(hipStreamSynchronize(e.stream_));
     for (auto& s : slots) destroy_slot_graphs(s);
@@ -268,12 +280,17 @@ public:
     auto& s = slots[i];
     auto& peer = slots[1-i];
     const bool pair = live(1-i);
+    const bool sec_warm = secondary_warm();
     BatchBudget b{e.cfg_.max_ctx, kv.cap_pages, pair ? kv.shared->pages[1-i].reserved : 0,
-                  uint64_t(peer.horizon), peer.exclusive, i == 1, e.has_draft()};
+                  uint64_t(peer.horizon), peer.exclusive, i == 1 && !sec_warm, e.has_draft()};
     auto plan = plan_turn(query_mem_stats(), b, d);
     if (!plan.pages) return {AdmitStatus::Rejected, {}, "invalid turn demand"};
     if (pair && plan.status == AdmitStatus::RequiresSolo) return {plan.status, {}, {}};
     if (plan.status != AdmitStatus::Granted) {
+      if (!pair && kv.shared && kv.shared->secondary.slide_k) {
+        CK_HIP(hipStreamSynchronize(e.stream_));
+        drop_secondary();
+      }
       plan = plan_turn(trim_and_query_vram(e.stream_), b, d);
       if (!pair && plan.status != AdmitStatus::Granted && e.draft_ && !e.cfg_.strict_memory) {
         shed();
@@ -297,7 +314,10 @@ public:
       }
       if (plan.target > kv.cap_pages) invalidate();
       kv.grow_physical(plan.target);
-      if (i) kv.allocate_secondary(e.has_draft());
+      if (i && !secondary_warm()) {
+        if (kv.shared->secondary.slide_k) drop_secondary();
+        kv.allocate_secondary(e.has_draft());
+      }
       if (!pages.reserve(i, plan.pages)) throw std::logic_error("KV reservation unavailable");
       pages.map(i, plan.pages);
       kv.upload_map(i);
@@ -310,7 +330,7 @@ public:
       s.checkpoint = {}; s.replay_anchor = {};
       s.pos = s.last_prompt = 0;
       pages.retire(i);
-      if (i) kv.free_secondary();
+      if (i) drop_secondary();
       refresh();
       trim_default_pool();
       return {pair ? AdmitStatus::Wait : AdmitStatus::Rejected, {}, ex.what()};
@@ -356,6 +376,10 @@ public:
     try {
       const bool pair = live(0) && live(1);
       if (!batch_resident(query_mem_stats(), pair)) {
+        if (!pair && kv.shared && kv.shared->secondary.slide_k) {
+          CK_HIP(hipStreamSynchronize(e.stream_));
+          drop_secondary();
+        }
         if (!batch_resident(trim_and_query_vram(e.stream_), pair) && e.draft_ && !e.cfg_.strict_memory) shed();
         if (!batch_resident(query_mem_stats(), pair)) throw std::runtime_error("WDDM pressure stops launch");
       }
@@ -383,10 +407,11 @@ public:
         for (auto& s : slots) if ((together || i == s.lane) && s.phase == Phase::Decode)
           resume(s, owner);
         if (together && slots[0].phase == Phase::Proposal && slots[1].phase == Phase::Proposal &&
-            !slots[0].tree && !slots[1].tree && e.draft_) {
+            e.draft_) {
           int ids[2][15];
           if (gpu->propose_pair(input(), ids)) for (auto& s : slots) {
             std::copy_n(ids[s.lane], 15, s.proposal);
+            if (s.tree) gpu->read_top128(s.lane * 16, s.top);
             s.proposed = true;
           }
         }
@@ -444,23 +469,16 @@ public:
     auto& s = slots[t.slot];
     if (s.fiber) { OwnerFiber owner; abort(s, owner); }
     CK_HIP(hipStreamSynchronize(e.stream_));
-    // A lone primary may remain hot. Any peer can reclaim its pages on
-    // turnover, and secondary allocations never survive their final lease.
+    // A lone primary may remain hot. Secondary KV pages always retire on
+    // release, while secondary rings & paired graphs stay warm across clean
+    // turns and are reclaimed immediately on drain, fault, cancel or VRAM pressure.
     if (t.slot || live(1) || draining || s.cancelled || s.failure) {
       if (s.failure || s.cancelled) {
         s.checkpoint = {}; s.replay_anchor = {};
       }
       archive(s);
       kv.shared->pages.retire(t.slot);
-      if (t.slot) {
-        // Only this lane and the paired adapter can reference the freed
-        // rings/tables. The primary's graph bindings survive peer turnover.
-        destroy_slot_graphs(s);
-        if (gpu) gpu->invalidate(kv.generation);
-        kv.free_secondary();
-        refresh();
-        trim_default_pool();
-      }
+      if (t.slot && (draining || s.cancelled || s.failure)) drop_secondary();
     }
     s.ticket = {};
     s.horizon = 0;
@@ -481,6 +499,7 @@ public:
       archive(slots[0]);
       kv.shared->pages.retire(0);
     }
+    drop_secondary();
     invalidate();
     if (e.disk_cache_) e.disk_cache_->drain_io();
     draining = false;

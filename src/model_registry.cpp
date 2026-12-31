@@ -442,11 +442,28 @@ ModelRegistryConfig load_models_config(const std::string& path, const ModelEntry
   return load_app_config(path, defaults).registry;
 }
 
-ModelManager::ModelManager(ModelRegistryConfig registry, Loader load)
-    : registry_(std::move(registry)), load_(std::move(load)) {}
+ModelManager::ModelManager(ModelRegistryConfig registry, Loader load, Swapper swap)
+    : registry_(std::move(registry)), load_(std::move(load)), swap_(std::move(swap)) {}
 
 bool ModelManager::activate(const ModelEntryConfig& entry, std::string& error) {
   if (active_.load() == &entry) return true;
+
+  const auto* prev = active_.load();
+  if (prev && session_ && swap_) {
+    std::string swap_error;
+    const auto status = swap_(*session_, *prev, entry, swap_error);
+    if (status == HotSwapStatus::Swapped) {
+      ++epoch_;
+      active_.store(&entry);
+      return true;
+    }
+    if (status == HotSwapStatus::Failed) {
+      active_.store(nullptr);
+      session_.reset();
+      error = "Could not load model '" + entry.id + "'" + (swap_error.empty() ? "" : ": " + swap_error);
+      return false;
+    }
+  }
 
   active_.store(nullptr);
   session_.reset();

@@ -133,9 +133,9 @@ void hot_turns(bool pair) {
     const auto invalidations = oracle.invalidations;
     const auto destroys = graph_destroys;
     f.b->release(f.t[1]);
-    CHECK(!f.e.kv_.shared->secondary.slide_k && !pages[1].reserved);
-    CHECK(oracle.invalidations > invalidations && graph_destroys == destroys + 3);
-    CHECK(!f.b->slots[1].graphs.dec && !f.b->slots[1].graphs.pre && !f.b->slots[1].graphs.ver);
+    CHECK(f.e.kv_.shared->secondary.slide_k && !pages[1].reserved);
+    CHECK(oracle.invalidations == invalidations && graph_destroys == destroys);
+    CHECK(f.b->slots[1].graphs.dec && f.b->slots[1].graphs.pre && f.b->slots[1].graphs.ver);
   } else {
     f.b->start_round(f.t[0], first);
   }
@@ -173,7 +173,8 @@ void hot_turns(bool pair) {
   // Positive control: the old idle fence really does force a RAM restore
   // and a fresh decode/verify/prefill capture on the same continuation.
   f.b->drain();
-  CHECK(!pages.reserved() && primary.resident.empty() && graph_destroys == destroys + 3);
+  CHECK(!pages.reserved() && primary.resident.empty() && !f.e.kv_.shared->secondary.slide_k &&
+        graph_destroys == destroys + (pair ? 6 : 3));
   f.t[0] = f.grant(4);
   f.b->start_round(f.t[0], next);
   CHECK(finish_primary() == 256);
@@ -257,14 +258,33 @@ void mixed_rng() {
       CHECK(f.b->slots[sampled].decode->sampler.rng_state() == reference.rng_state());
       return true;
     };
+    const int proposals_before = oracle.proposals;
     f.prefill(sampled,req);
     f.prefill(1-sampled,f.req(249,17));
     auto result = f.step();
     CHECK(result.kind == StepKind::PairedVerify && oracle.input.tree_mask == (1<<sampled));
+    CHECK(oracle.proposals == proposals_before + 1);
     CHECK(draws >= 2);
     auto state = f.b->slots[sampled].decode->sampler.rng_state();
     f.b->release(f.t[1-sampled]);
     CHECK(state == f.b->slots[sampled].decode->sampler.rng_state());
+  }
+  {
+    Owner f;
+    for (int r=0;r<16;++r) {
+      for (int j=0;j<128;++j)
+        oracle.scores.row[r].store(j,{j<2 ? 11.f-0.02f*j : -float(j+30), j<2 ? 3-j : j+2});
+      oracle.scores.row[r].excluded = -200.f;
+    }
+    const int proposals_before = oracle.proposals;
+    for (int i : {0,1}) {
+      auto req = f.req(249 + 6*i, 30);
+      req.sampler = {.temp=0.7,.top_k=2,.seed=uint64_t(123+i),.has_seed=true};
+      f.prefill(i, req);
+    }
+    auto result = f.step();
+    CHECK(result.kind == StepKind::PairedVerify && oracle.input.tree_mask == 3);
+    CHECK(oracle.proposals == proposals_before + 1);
   }
   CHECK(oracle.gathers > 0);
 }
@@ -332,7 +352,7 @@ void lifecycle() {
   CHECK(!f.b->slots[0].cancelled);
   CHECK(f.step(2).advanced_mask == 2 && f.b->slots[1].pos == 1025);
   f.b->release(f.t[1]);
-  CHECK(!f.e.kv_.shared->secondary.slide_k);
+  CHECK(!f.e.kv_.shared->secondary.slide_k && !f.e.kv_.shared->pages[1].reserved);
   bool rejected = false;
   try { f.b->start_round(next,f.req(2300,200)); } catch (const std::length_error&) { rejected = true; }
   CHECK(rejected);
@@ -343,7 +363,7 @@ void lifecycle() {
   f.b->start_round(next,f.req(32,1));
   CHECK(f.step().completed.at(0).result.cached_tokens == 31);
   f.b->drain();
-  CHECK(!f.e.kv_.shared->pages.reserved());
+  CHECK(!f.e.kv_.shared->pages.reserved() && !f.e.kv_.shared->secondary.slide_k);
   auto after = f.b->admit(5,{10,1});
   CHECK(after.status == AdmitStatus::Granted);
   f.b->release(after.ticket);

@@ -211,6 +211,7 @@ struct Case {
   bool penalty = false, greedy = false, cancel = false, stop = false, mixed = false, loop = false;
   int published = 0;
   bool wrapped = false;
+  bool unbounded = false;
 };
 
 void compare(Case test) {
@@ -239,7 +240,8 @@ void compare(Case test) {
   }
   req.external = false;
   req.max_new = test.loop ? 90 + test.published : 48;
-  req.sampler = {.temp=test.greedy ? 0.0 : 0.7, .top_p=0.95, .min_p=0.05, .top_k=test.k,
+  req.sampler = {.temp=test.greedy ? 0.0 : 0.7, .top_p=test.unbounded ? 1.0 : 0.95,
+                 .min_p=test.unbounded ? 0.0 : 0.05, .top_k=test.unbounded ? 0 : test.k,
                  .penalty=test.penalty ? 1.21 : 1.0, .frequency=test.penalty ? 0.17 : 0.0,
                  .presence=test.penalty ? 0.29 : 0.0, .seed=101, .has_seed=true};
   const IDs allowed = test.stop ? IDs{STOP_EOT} : IDs{253, 254};
@@ -298,7 +300,7 @@ void compare(Case test) {
   CHECK(replay.rows == replay.tiles && replay.rows == replay.compact);
   if (test.loop) CHECK(replay.recovery_rounds > 0 && replay.compact > 0);
   else if (test.greedy && !test.penalty) CHECK(!replay.compact && !replay.full && !replay.single);
-  else if (test.penalty || test.k > 128 || !test.k) CHECK(replay.full == replay.verifies && !replay.compact);
+  else if (test.penalty || test.unbounded) CHECK(replay.full == replay.verifies && !replay.compact);
   else CHECK(replay.compact == replay.verifies && !replay.full);
   if (test.cancel || test.stop) {
     CHECK(on.out_ids[3] >= 253 && replay.single == 2 && on.spec_accepted == 3);
@@ -310,9 +312,9 @@ void compare(Case test) {
     const auto branched = run(true, true, baseline.out_ids, true);
     CHECK(branched.out_ids == baseline.out_ids);
     CHECK(replay.gathers > 0);
-    CHECK(replay.compact == replay.proposals + (test.k && test.k <= 128 ? replay.verifies : 0));
+    CHECK(replay.compact == replay.proposals + (!test.unbounded ? replay.verifies : 0));
     CHECK(replay.full == 0 && replay.single >= 1);
-    if (test.k == 0 || test.k > 128) CHECK(replay.single == emitted);
+    if (test.unbounded) CHECK(replay.single == emitted);
     if (test.cancel || test.stop) CHECK(replay.single == 2 && e.pos() == replay.prompt+3);
   }
   if ((test.cancel || test.stop) && test.wrapped) {
@@ -335,6 +337,7 @@ int main() {
   try {
     std::puts("CPU graph replay with synthetic logits and host-only arena storage");
     for (int k : {0, 64, 128, 129}) compare({.k=k});
+    compare({.unbounded=true});
     compare({.penalty=true});
     compare({.penalty=true, .greedy=true});
     compare({.penalty=true, .mixed=true});

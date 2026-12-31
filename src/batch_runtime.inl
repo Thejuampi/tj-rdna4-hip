@@ -162,7 +162,7 @@ class EngineBatchBackend final : public BatchBackend {
   void shed() {
     invalidate();
     kv.free_secondary(true);
-    e.shed_draft();
+    e.shed_draft("batch_memory_pressure");
     for (auto& s : slots) {
       s.draft_on = false;
       s.draft = {s.pos + WIN + 16};

@@ -36,6 +36,8 @@ struct ModelEntryConfig {
   int max_output_tokens = 32768;
   bool use_spec = true;
   bool use_graphs = true;
+  int initial_kv_tokens = 16384;
+  bool fp32_scales = false;
   SamplerParams sampling_defaults;
   std::optional<ProjectorConfig> projector;
 };
@@ -55,6 +57,7 @@ private:
 };
 
 struct ServerConfig {
+  bool enabled = false;
   std::string host = "127.0.0.1";
   int port = 8090;
   bool lazy_load = false;
@@ -84,6 +87,8 @@ struct AppCliOverrides {
   std::optional<std::string> host;
   std::optional<int> port;
   std::optional<bool> lazy_load;
+  std::optional<int> initial_kv_tokens;
+  std::optional<bool> fp32_scales;
   std::optional<int> max_slots;
   std::optional<std::string> kv_cache_dir;
   std::optional<int> kv_cache_mib;
@@ -128,6 +133,8 @@ public:
 private:
   // Requires session_mutex_. Publish the new entry only after a successful load.
   bool activate(const ModelEntryConfig& entry, std::string& error);
+  // Requires session_mutex_. Publishes a lock-free diagnostic snapshot for /status.
+  void publish_dflash_state() noexcept;
 
   const ModelRegistryConfig registry_;
   Loader load_;
@@ -135,6 +142,10 @@ private:
   std::unique_ptr<ModelSession> session_;
   uint64_t epoch_ = 0;
   std::atomic<const ModelEntryConfig*> active_{nullptr};
+  enum class DFlashStatus : int { Idle, Active, Off, Unavailable, Unknown };
+  std::atomic<DFlashStatus> dflash_state_{DFlashStatus::Idle};
+  std::mutex dflash_metrics_mutex_;
+  json::Value dflash_metrics_ = json::Value::object();
 };
 
 } // namespace rdna4

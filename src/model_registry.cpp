@@ -217,7 +217,7 @@ void validate_projector(const ProjectorConfig& p, const std::string& label) {
 
 ModelEntryConfig read_model(const json::Value& model, const std::filesystem::path& directory,
                             const ModelEntryConfig& defaults) {
-  if (!model.is_object()) throw std::invalid_argument("must be an object");
+  check_keys(model, "model", {"id", "model", "tokenizer", "draft", "hsaco", "weight_delta", "max_ctx", "max_output_tokens", "use_spec", "use_graphs", "initial_kv_tokens", "fp32_scales", "projector", "sampling_defaults"});
 
   auto read_path = [&](const char* name, const std::string& fallback = {}) {
     if (!model.contains(name)) return fallback;
@@ -235,6 +235,8 @@ ModelEntryConfig read_model(const json::Value& model, const std::filesystem::pat
   entry.max_output_tokens = integer_field(model, "max_output_tokens", defaults.max_output_tokens);
   entry.use_spec = bool_field(model, "use_spec", defaults.use_spec);
   entry.use_graphs = bool_field(model, "use_graphs", defaults.use_graphs);
+  entry.initial_kv_tokens = integer_field(model, "initial_kv_tokens", defaults.initial_kv_tokens, 1, entry.context_length);
+  entry.fp32_scales = bool_field(model, "fp32_scales", defaults.fp32_scales);
   // A projector belongs to one registry entry. Never inherit a CLI projector.
   entry.projector.reset();
   if (const auto* p = model.get("projector"); p && !p->is_null()) {
@@ -242,8 +244,9 @@ ModelEntryConfig read_model(const json::Value& model, const std::filesystem::pat
   }
   if (const auto* sampling = model.get("sampling_defaults")) {
     if (!sampling->is_object()) throw std::invalid_argument("sampling_defaults must be an object");
+    check_keys(*sampling, "sampling_defaults", {"temperature", "top_p", "min_p", "top_k", "repetition_penalty", "frequency_penalty", "presence_penalty", "seed"});
     try {
-      entry.sampling_defaults = read_sampler(*sampling, defaults.sampling_defaults, false);
+      entry.sampling_defaults = read_sampler(*sampling, defaults.sampling_defaults, true);
     } catch (const std::invalid_argument& e) {
       throw std::invalid_argument(std::string("sampling_defaults.") + e.what());
     }
@@ -269,6 +272,9 @@ ModelRegistryConfig::ModelRegistryConfig(std::vector<ModelEntryConfig> models,
     if (!ids.insert(entry.id).second) throw std::invalid_argument("duplicate model id '" + entry.id + "'");
     if (entry.context_length <= 0 || entry.context_length > std::numeric_limits<int>::max() - PAGE_TOKENS) {
       throw std::invalid_argument(label + ".max_ctx is out of range");
+    }
+    if (entry.initial_kv_tokens <= 0 || entry.initial_kv_tokens > entry.context_length) {
+      throw std::invalid_argument(label + ".initial_kv_tokens must be in [1, max_ctx]");
     }
     if (entry.max_output_tokens <= 0) throw std::invalid_argument(label + ".max_output_tokens must be positive");
     if (entry.projector) validate_projector(*entry.projector, label + ".projector");
@@ -300,6 +306,15 @@ bool AppCliOverrides::parse_option(std::string_view flag, const std::function<st
     max_slots = value == "2" ? 2 : 1;
   } else if (flag == "--lazy-load") {
     lazy_load = true;
+  } else if (flag == "--no-lazy-load") {
+    lazy_load = false;
+  } else if (flag == "--init-kv") {
+    initial_kv_tokens = cli_number<int>(flag, next());
+    if (*initial_kv_tokens <= 0) throw std::invalid_argument("--init-kv requires a positive integer");
+  } else if (flag == "--fp32-scales") {
+    fp32_scales = true;
+  } else if (flag == "--no-fp32-scales") {
+    fp32_scales = false;
   } else if (flag == "--kv-cache-dir") {
     kv_cache_dir = next();
   } else if (flag == "--kv-cache-mib" || flag == "--context-cache-mib") {
@@ -353,7 +368,8 @@ AppConfig resolve_app_config(ModelEntryConfig defaults, const AppCliOverrides& c
       throw std::invalid_argument(std::string(name) + "." + e.what());
     }
   };
-  section("server", {"host", "port", "lazy_load", "max_slots"}, [&](const json::Value& obj) {
+  section("server", {"enabled", "host", "port", "lazy_load", "max_slots"}, [&](const json::Value& obj) {
+    server.enabled = bool_field(obj, "enabled", server.enabled);
     if (obj.contains("host")) {
       server.host = string_field(obj, "host");
       validate_host(server.host, "host");
@@ -389,6 +405,8 @@ AppConfig resolve_app_config(ModelEntryConfig defaults, const AppCliOverrides& c
   if (cli.port) server.port = *cli.port;
   if (cli.max_slots) server.max_slots = *cli.max_slots;
   if (cli.lazy_load) server.lazy_load = *cli.lazy_load;
+  if (cli.initial_kv_tokens) defaults.initial_kv_tokens = *cli.initial_kv_tokens;
+  if (cli.fp32_scales) defaults.fp32_scales = *cli.fp32_scales;
   if (cli.kv_cache_dir) cache.directory = *cli.kv_cache_dir;
   if (cli.kv_cache_mib) cache.max_mib = *cli.kv_cache_mib;
   if (cli.context_cache_mib) cache.context_cache_mib = *cli.context_cache_mib;
@@ -408,7 +426,12 @@ AppConfig resolve_app_config(ModelEntryConfig defaults, const AppCliOverrides& c
   entries.reserve(models->as_array().size());
   for (const auto& model : models->as_array()) {
     try {
-      entries.push_back(read_model(model, directory, defaults));
+      auto entry = read_model(model, directory, defaults);
+      // Explicit CLI overrides have the highest priority, including over per-model JSON.
+      if (cli.initial_kv_tokens) entry.initial_kv_tokens = *cli.initial_kv_tokens;
+      if (cli.fp32_scales) entry.fp32_scales = *cli.fp32_scales;
+      if (!cli.sampling.empty()) entry.sampling_defaults = SamplerParams::from_json(cli.sampling, entry.sampling_defaults);
+      entries.push_back(std::move(entry));
     } catch (const std::invalid_argument& e) {
       throw std::invalid_argument("models[" + std::to_string(entries.size()) + "]: " + e.what());
     }
@@ -442,13 +465,34 @@ ModelRegistryConfig load_models_config(const std::string& path, const ModelEntry
   return load_app_config(path, defaults).registry;
 }
 
+void ModelManager::publish_dflash_state() noexcept {
+  DFlashStatus state = DFlashStatus::Idle;
+  if (session_) {
+    try {
+      const auto value = session_->dflash_state();
+      if (value == "active") state = DFlashStatus::Active;
+      else if (value == "off") state = DFlashStatus::Off;
+      else if (value == "unavailable") state = DFlashStatus::Unavailable;
+      else if (value != "idle") state = DFlashStatus::Unknown;
+    } catch (...) {
+      state = DFlashStatus::Unknown;
+    }
+  }
+  try {
+    std::lock_guard lock(dflash_metrics_mutex_);
+    dflash_metrics_ = session_ ? session_->dflash_metrics() : json::Value::object();
+  } catch (...) {}
+  dflash_state_.store(state, std::memory_order_release);
+}
+
 ModelManager::ModelManager(ModelRegistryConfig registry, Loader load)
     : registry_(std::move(registry)), load_(std::move(load)) {}
 
 bool ModelManager::activate(const ModelEntryConfig& entry, std::string& error) {
   if (active_.load() == &entry) return true;
 
-  active_.store(nullptr);
+  active_.store(nullptr, std::memory_order_release);
+  dflash_state_.store(DFlashStatus::Idle, std::memory_order_release);
   session_.reset();
   std::string load_error;
   session_ = load_(entry, load_error);
@@ -457,7 +501,8 @@ bool ModelManager::activate(const ModelEntryConfig& entry, std::string& error) {
     return false;
   }
   ++epoch_;
-  active_.store(&entry);
+  publish_dflash_state();
+  active_.store(&entry, std::memory_order_release);
   return true;
 }
 
@@ -495,7 +540,13 @@ bool ModelManager::with_model(std::string_view id, const std::function<void(Mode
 
   std::lock_guard lock(session_mutex_);
   if (!activate(*entry, error)) return false;
-  use(*session_);
+  try {
+    use(*session_);
+  } catch (...) {
+    publish_dflash_state();
+    throw;
+  }
+  publish_dflash_state();
   return true;
 }
 
@@ -522,6 +573,26 @@ ServerCallbacks ModelManager::server_callbacks() {
   callbacks.active_model = [this] {
     const auto* entry = active_.load();
     return entry ? entry->id : std::string{};
+  };
+  callbacks.dflash_status = [this] {
+    json::Value result;
+    { std::lock_guard lock(dflash_metrics_mutex_); result = dflash_metrics_; }
+    const auto* entry = active_.load(std::memory_order_acquire);
+    result.set("model", entry ? json::Value(entry->id) : json::Value());
+    const auto state = dflash_state_.load(std::memory_order_acquire);
+    if (!entry) result = json::Value::object();
+    result.set("model", entry ? json::Value(entry->id) : json::Value());
+    result.set("enabled", entry && entry->use_spec && !entry->draft_path.empty());
+    result.set("loaded", state == DFlashStatus::Active);
+    result.set("snapshot", "last_completed_request_or_load");
+    switch (state) {
+      case DFlashStatus::Active: result.set("state", "active"); break;
+      case DFlashStatus::Off: result.set("state", "off"); break;
+      case DFlashStatus::Unavailable: result.set("state", "unavailable"); break;
+      case DFlashStatus::Unknown: result.set("state", "unknown"); break;
+      case DFlashStatus::Idle: default: result.set("state", "idle"); break;
+    }
+    return result;
   };
   return callbacks;
 }

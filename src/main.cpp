@@ -159,6 +159,8 @@ public:
     config.max_ctx = model.context_length;
     config.use_graphs = model.use_graphs;
     config.use_spec = model.use_spec;
+    config.initial_kv_tokens = model.initial_kv_tokens;
+    config.fp32_q4_scales = model.fp32_scales;
     // All registry activations, including lazy HTTP switches, use this session's vocabulary.
     config.tokenizer = load_tokenizer ? &tokenizer : nullptr;
     std::optional<rdna4::AdmissionRequest> projector_plan;
@@ -200,6 +202,21 @@ public:
     install_batch_wakeup(engine, std::move(wake));
   }
 
+  std::string dflash_state() const override { return engine.dflash_state(); }
+  rdna4::json::Value dflash_metrics() const override {
+    auto v = rdna4::json::Value::object();
+    v.set("drop_count", static_cast<int>(engine.dflash_drop_count()));
+    v.set("reload_count", static_cast<int>(engine.dflash_reload_count()));
+    v.set("verify_count", static_cast<int>(engine.dflash_verify_count()));
+    const auto proposed = engine.dflash_proposed_tokens();
+    const auto accepted = engine.dflash_accepted_tokens();
+    v.set("proposed_tokens", static_cast<int64_t>(proposed));
+    v.set("accepted_tokens", static_cast<int64_t>(accepted));
+    v.set("acceptance_rate", proposed ? rdna4::json::Value(static_cast<double>(accepted) / static_cast<double>(proposed)) : rdna4::json::Value());
+    const auto* reason = engine.dflash_reason();
+    v.set("reason", reason ? rdna4::json::Value(reason) : rdna4::json::Value());
+    return v;
+  }
   bool has_projector() const override { return vision_ && vision_->is_active(); }
 
   std::string media_marker() const override {
@@ -575,6 +592,7 @@ struct CommandLine {
   bool profile_mode = false;
   bool verify_spec_exact = false;
   bool serve_mode = false;
+  bool validate_config = false;
   rdna4::SamplerParams cli_sampler;
   std::vector<int> bench_positions = {0};
   bool quality_gate = false;
@@ -683,6 +701,7 @@ std::optional<int> CommandLine::parse(int argc, char** argv) {
     else if (a == "--no-basic") gate_no_basic = true;
     else if (a == "--no-tools") gate_no_tools = true;
     else if (a == "--serve") serve_mode = true;
+    else if (a == "--validate-config") validate_config = true;
     else if (a == "--help" || a == "-h") {
       std::printf("tj-rdna4-hip: native C++20 + HIP/gfx1201 inference server\n"
                   "Options:\n"
@@ -698,6 +717,7 @@ std::optional<int> CommandLine::parse(int argc, char** argv) {
                   "  --image-max-tokens N  (maximum projected rows per image)\n"
                   "  --image PATH          (repeatable, images in order before --prompt TEXT)\n"
                   "  --serve               (start OpenAI-compatible HTTP server)\n"
+                  "  --validate-config     (validate configuration and exit without initializing GPU)\n"
                   "  --host HOST --port N  (default 127.0.0.1, port 8090, range 1-65535)\n"
                   "  HTTP defaults: --default-temp T --default-top-p P --default-min-p P\n"
                   "                 --default-top-k K --default-rep-penalty R\n"
@@ -705,14 +725,16 @@ std::optional<int> CommandLine::parse(int argc, char** argv) {
                   "  --default-reasoning-effort low|medium|high|xhigh (default high)\n"
                   "  --max-slots 1|2       (concurrent generation slots, default 1)\n"
                   "  --lazy-load           (with --serve, load on first request)\n"
+                  "  --no-lazy-load        (override JSON and load the default model at startup)\n"
+                  "  --init-kv N           (initial KV allocation; overrides per-model JSON)\n"
+                  "  --fp32-scales         (enable FP32 scales; overrides per-model JSON)\n"
+                  "  --no-fp32-scales      (disable FP32 scales; overrides per-model JSON)\n"
                   "  --hsaco PATH          (default rdna4_kernels.hsaco next to exe)\n"
                   "  --weight-delta FILE   (optional Glimmer GGUF projection or residual sidecar)\n"
                   "  --max-ctx N           (default %d)\n"
-                  "  --init-kv N           (default 16384)\n"
                   "  --context-cache-mib N (inactive chat cache in host RAM, default 2304, 0 disables)\n"
                   "  --kv-cache-dir PATH   (persistent GGUF text prefixes, \"\" disables)\n"
                   "  --kv-cache-mib N      (shared disk budget, default 8192, 0 disables)\n"
-                  "  --fp32-scales         (store ternary/q4 scales in FP32 instead of FP16)\n"
                   "  --ids id0,id1,...     (token IDs for forward/generate)\n"
                   "  --prompt TEXT         (plain chat user prompt using native C++ tokenizer/template)\n"
                   "  --dump-logits FILE    (write raw fp32 logits [202048] after prompt)\n"
@@ -765,15 +787,14 @@ std::optional<int> CommandLine::parse(int argc, char** argv) {
 
 int CommandLine::run() {
   std::vector<rdna4::MultimodalImageInput> images;
-  const bool need_tokenizer = serve_mode || quality_gate || !prompt_str.empty() || verify_spec_exact;
-  const bool has_diagnostics = quality_gate || !prompt_str.empty() || !ids_str.empty() ||
-                               profile_mode || bench_draft_mode || verify_spec_exact;
   int rc = 0;
   rdna4::ModelEntryConfig defaults;
   defaults.tokenizer_path = std::move(tokenizer_path);
   defaults.draft_path = cfg.draft_path;
   defaults.weight_delta_path = cfg.weight_delta_path;
   defaults.context_length = cfg.max_ctx;
+  defaults.initial_kv_tokens = cfg.initial_kv_tokens;
+  defaults.fp32_scales = cfg.fp32_q4_scales;
   defaults.use_spec = cfg.use_spec;
   defaults.use_graphs = cfg.use_graphs;
   defaults.projector = projector;
@@ -783,6 +804,22 @@ int CommandLine::run() {
   }
   auto app = models_config_path ? rdna4::load_app_config(*models_config_path, defaults, overrides)
                                 : rdna4::resolve_app_config(defaults, overrides);
+  if (validate_config) {
+    std::printf("[CONFIG] valid\n");
+    std::printf("[CONFIG] server.enabled=%s host=%s port=%d lazy_load=%s max_slots=%d\n",
+                app.server.enabled ? "true" : "false", app.server.host.c_str(), app.server.port,
+                app.server.lazy_load ? "true" : "false", app.server.max_slots);
+    for (const auto& model : app.registry.models()) {
+      std::printf("[CONFIG] model=%s max_ctx=%d initial_kv_tokens=%d fp32_scales=%s\n",
+                  model.id.c_str(), model.context_length, model.initial_kv_tokens,
+                  model.fp32_scales ? "true" : "false");
+    }
+    return 0;
+  }
+  serve_mode = serve_mode || app.server.enabled;
+  const bool need_tokenizer = serve_mode || quality_gate || !prompt_str.empty() || verify_spec_exact;
+  const bool has_diagnostics = quality_gate || !prompt_str.empty() || !ids_str.empty() ||
+                               profile_mode || bench_draft_mode || verify_spec_exact;
   // If this build has no batch runtime at all, even --max-slots 2 takes
   // the original path without starting an owner thread or allocating channels.
   const int slots = has_batch_adapter<rdna4::Engine> ? app.server.max_slots : 1;

@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <ctime>
 #include <mutex>
 #include <stdexcept>
@@ -631,6 +632,68 @@ struct HttpServer::Impl {
     last_model = std::move(model);
     last_usage = std::move(usage);
   }
+  void begin_current(std::string model) {
+    std::lock_guard lock(status_mu);
+    current_active = true;
+    current_model = std::move(model);
+    current_phase = "starting";
+    current_prompt_tokens = current_prompt_processed = current_cached_tokens = current_computed_tokens = 0;
+    current_completion_tokens = 0;
+    current_prompt_tps = current_response_tps = 0.0;
+    current_started = std::chrono::steady_clock::now();
+    current_decode_started = {};
+    current_token_times.clear();
+  }
+  void update_current_prefill(int loaded, int total, int cached, int computed, double elapsed_ms) {
+    std::lock_guard lock(status_mu);
+    if (!current_active) return;
+    current_phase = "prefill";
+    current_prompt_tokens = total;
+    current_prompt_processed = loaded;
+    current_cached_tokens = cached;
+    current_computed_tokens = computed;
+    current_prompt_tps = computed > 0 && elapsed_ms > 0.0 ? computed * 1000.0 / elapsed_ms : 0.0;
+  }
+  void update_current_token() {
+    std::lock_guard lock(status_mu);
+    if (!current_active) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (current_phase != "decode") {
+      current_phase = "decode";
+      current_decode_started = now;
+      current_token_times.clear();
+    }
+    ++current_completion_tokens;
+    current_token_times.push_back(now);
+    while (!current_token_times.empty() && now - current_token_times.front() > std::chrono::seconds(2))
+      current_token_times.pop_front();
+    if (current_token_times.size() >= 2) {
+      const double elapsed = std::chrono::duration<double>(now - current_decode_started).count();
+      const double window = std::max(0.5, std::min(2.0, elapsed));
+      current_response_tps = (current_token_times.size() - 1) / window;
+    } else {
+      current_response_tps = 0.0;
+    }
+  }
+  void rewind_current_tokens(size_t removed) {
+    std::lock_guard lock(status_mu);
+    if (!current_active) return;
+    current_completion_tokens -= static_cast<int>(std::min<size_t>(removed, static_cast<size_t>(current_completion_tokens)));
+    current_token_times.clear();
+    current_response_tps = 0.0;
+  }
+  void finish_current() {
+    std::lock_guard lock(status_mu);
+    current_active = false;
+    current_phase = "idle";
+    current_response_tps = 0.0;
+    current_token_times.clear();
+  }
+  struct CurrentGuard {
+    Impl* self;
+    ~CurrentGuard() { if (self) self->finish_current(); }
+  };
+
   ServerCallbacks cb;
   std::unique_ptr<BatchScheduler> scheduler;
   std::atomic<bool> batch_stopped{false};
@@ -654,6 +717,13 @@ struct HttpServer::Impl {
   std::mutex status_mu;
   std::string last_model;
   json::Value last_usage;
+  bool current_active = false;
+  std::string current_model, current_phase = "idle";
+  int current_prompt_tokens = 0, current_prompt_processed = 0, current_cached_tokens = 0;
+  int current_computed_tokens = 0, current_completion_tokens = 0;
+  double current_prompt_tps = 0.0, current_response_tps = 0.0;
+  std::chrono::steady_clock::time_point current_started{}, current_decode_started{};
+  std::deque<std::chrono::steady_clock::time_point> current_token_times;
 };
 
 HttpServer::HttpServer(ServerCallbacks cb) : impl_(std::make_unique<Impl>(std::move(cb))) {}
@@ -868,12 +938,30 @@ void HttpServer::Impl::handle_connection(SOCKET client) {
       return;
     }
     if (req.path == "/status" || req.path == "/muse/status") {
+      auto dflash = cb.dflash_status ? cb.dflash_status() : json::Value();
       json::Value root = json::Value::object();
       root.set("status", "ok");
       {
         std::lock_guard<std::mutex> lk(status_mu);
         root.set("model", last_model.empty() ? json::Value() : json::Value(last_model));
         root.set("last", last_usage);
+        json::Value current = json::Value::object();
+        current.set("active", current_active);
+        current.set("model", current_model.empty() ? json::Value() : json::Value(current_model));
+        current.set("phase", current_phase);
+        current.set("prompt_tokens", current_prompt_tokens);
+        current.set("prompt_tokens_processed", current_prompt_processed);
+        current.set("cached_prompt_tokens", current_cached_tokens);
+        current.set("computed_prompt_tokens", current_computed_tokens);
+        current.set("completion_tokens", current_completion_tokens);
+        current.set("prompt_token/s", current_prompt_tps);
+        current.set("response_token/s", current_response_tps);
+        const double decode_elapsed = current_active && current_phase == "decode" ? std::chrono::duration<double>(std::chrono::steady_clock::now() - current_decode_started).count() : 0.0;
+        current.set("decode_elapsed_seconds", decode_elapsed);
+        const double elapsed = current_active ? std::chrono::duration<double>(std::chrono::steady_clock::now() - current_started).count() : 0.0;
+        current.set("elapsed_seconds", elapsed);
+        root.set("current", std::move(current));
+        root.set("dflash", std::move(dflash));
       }
       send_json_response(write, 200, root);
       return;
@@ -1051,8 +1139,17 @@ void HttpServer::Impl::handle_chat_completions(std::string_view body, const Http
       events.on_prefill = make_prefill_reporter(client, base, inkling_prefill);
     }
 
+    events.on_token = [this] { update_current_token(); };
+    events.on_rewind = [this](size_t removed) { rewind_current_tokens(removed); };
+    auto prefill_reporter = std::move(events.on_prefill);
+    events.on_prefill = [this, prefill_reporter = std::move(prefill_reporter)](int loaded, int total, int cached, int computed, double ms) {
+      update_current_prefill(loaded, total, cached, computed, ms);
+      return !prefill_reporter || prefill_reporter(loaded, total, cached, computed, ms);
+    };
     ChatResult result;
     if (scheduler && (socket != INVALID_SOCKET || !batch_stopped)) {
+      begin_current(model->id);
+      CurrentGuard current_guard{this};
       result = run_batch(socket, {*model, std::move(req), std::move(images), limit, sampler}, events,
                          [&] { return open_stream() && client(": queued\n\n"); });
       if (broken || result.usage.is_null()) return;
@@ -1121,6 +1218,8 @@ void HttpServer::Impl::handle_chat_completions(std::string_view body, const Http
       // with_model switches models for it.
       if (events.disconnected && events.disconnected()) return;
 
+      begin_current(model->id);
+      CurrentGuard current_guard{this};
       std::string error;
       const bool ran = cb.with_model(model->id, [&](ModelSession& session) {
         if (events.disconnected && events.disconnected()) return;

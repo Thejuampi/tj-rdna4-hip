@@ -82,3 +82,4 @@ Pass `--models-config <path>` or place `models.config.json` next to `tj-rdna4-hi
 - **Custom RDNA4 HIP kernels (`gfx1201`):** Vectorized load-time GGUF repacking, WMMA FlashAttention-2 prefill, fused speculative verification, and `build\audit_hsaco.exe` to verify zero register spills.
 - **Lossless & sampled speculation:** DFlash-2 + 31-token SAM/edit drafting with adaptive `verify16`/`verify32`, plus exact target-distribution sampled verification (`--spec-sample=wmma` linear and `--spec-sample=reject` tree).
 - **OpenAI-compatible server:** 2-slot continuous batching (`--max-slots 2`) with shared weights and bit-exact streams, native Muse-Glimmer-1.5 reasoning and tool calling, SSE keepalive and disconnect cancellation, lazy model switching, and optional vision projector / `GLMDLT01` weight-delta sidecars.
+See [native application configuration](docs/configuration.md) for the JSON schema, validation command and CLI precedence.

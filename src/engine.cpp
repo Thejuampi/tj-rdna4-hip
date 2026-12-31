@@ -2012,7 +2012,15 @@ MemStats trim_and_query_vram(hipStream_t stream) {
 }
 } // namespace
 
-void Engine::shed_draft() {
+std::string Engine::dflash_state() const {
+  if (cfg_.draft_path.empty() || !cfg_.use_spec) return "off";
+  if (draft_) return "active";
+  return "unavailable";
+}
+
+void Engine::shed_draft(const char* reason) {
+  dflash_reason_.store(reason);
+  dflash_drop_count_.fetch_add(1);
   // The caller drained the stream. Invalidate graphs before freeing their feature buffer.
   set_draft_feats(nullptr);
   draft_.reset();
@@ -2031,7 +2039,7 @@ void Engine::check_vram_pressure(int needed_tokens) {
   if (!ms.dxgi_ok || (!draft_pressure(ms, extra_bytes) && ms.vram_nonlocal_usage < 0.10 * kGiB)) return;
   ms = trim_and_query_vram(stream_);
   if (!draft_pressure(ms, extra_bytes)) return;
-  shed_draft();
+  shed_draft("vram_pressure");
   std::printf("[VRAM-GUARD] shed DFlashDraft to avoid WDDM PCIe spill (ctx=%d, headroom=%.2f GiB, nonlocal=%.2f GiB, need=%.2f GiB); prompt-lookup stays active\n",
               needed_tokens, local_headroom(ms) / kGiB, ms.vram_nonlocal_usage / kGiB, extra_bytes / kGiB);
   print_mem_stats("after-shed-draft");
@@ -2043,12 +2051,15 @@ void Engine::maybe_reload_draft() {
   draft_ = std::make_unique<DFlashDraft>();
   std::string err;
   if (!draft_->load(*this, cfg_.draft_path, &err)) {
+    dflash_reason_.store("reload_failed");
     std::fprintf(stderr, "[VRAM-GUARD] draft reload failed: %s\n", err.c_str());
     set_draft_feats(nullptr);
     draft_.reset();
     draft_reload_after_ms_ = now_ms() + kDraftCooldownMs;
     return;
   }
+  dflash_reload_count_.fetch_add(1);
+  dflash_reason_.store(nullptr);
   std::printf("[VRAM-GUARD] reloaded DFlashDraft\n");
   std::fflush(stdout);
 }
@@ -2509,7 +2520,7 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
       if (++slow_steps >= 2) {
         // Two slow steps override even a healthy or unavailable DXGI reading.
         const auto ms = trim_and_query_vram(stream_);
-        shed_draft();
+        shed_draft("wddm_paging");
         draft_on = false;
         slow_steps = 0;
         std::printf("[VRAM-GUARD] WDDM paging detected (step=%.1f ms > %.0f ms @ pos=%d, nonlocal=%.2f GiB); shed DFlashDraft to recover decode speed\n",
@@ -2713,7 +2724,10 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
           gate.expected_tps(candidate, horizon, true, width) <= gate.expected_tps({}, horizon))
         route = DraftRoute::None;
       if (route != DraftRoute::None) {
+        if (route == DraftRoute::DFlash) dflash_verify_count_.fetch_add(1);
         candidate.size = std::min(candidate.size, width - 1);
+        const int dflash_proposed = route == DraftRoute::DFlash ? (use_tree ? 15 : candidate.size) : 0;
+        if (dflash_proposed > 0) dflash_proposed_tokens_.fetch_add(static_cast<uint64_t>(dflash_proposed));
         int ids[32] = {anchor};
         if (use_tree) std::copy_n(tree.token, 16, ids);
         else std::copy_n(candidate.ids.begin(), candidate.size, ids + 1);
@@ -2819,6 +2833,7 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
         // A stop, callback or sampler boundary can end on a match, before
         // the bonus row. Preserve the existing greedy accounting.
         const int accepted = committed - 1 + int(final_match);
+        if (dflash_proposed > 0) dflash_accepted_tokens_.fetch_add(static_cast<uint64_t>(std::clamp(accepted, 0, dflash_proposed)));
         res.spec_accepted += accepted;
         ++spec.rounds;
         spec.accepted_15 += accepted >= 15;

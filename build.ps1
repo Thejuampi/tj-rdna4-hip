@@ -6,9 +6,11 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
-$rocm = "C:\Users\Juan\AppData\Local\Programs\Python\Python315\Lib\site-packages\_rocm_sdk_core"
+$rocm = if ($env:ROCM_PATH) { $env:ROCM_PATH } elseif ($env:HIP_PATH) { $env:HIP_PATH } else { "C:\Program Files\AMD\ROCm" }
 $hipcc = Join-Path $rocm "bin\hipcc.exe"
 $clangxx = Join-Path $rocm "lib\llvm\bin\clang++.exe"
+if (-not (Test-Path -LiteralPath $hipcc)) { throw "ROCm HIP compiler not found: $hipcc. Set ROCM_PATH or HIP_PATH." }
+if (-not (Test-Path -LiteralPath $clangxx)) { throw "ROCm Clang not found: $clangxx. Set ROCM_PATH or HIP_PATH." }
 $buildDir = Join-Path $root $OutDir
 New-Item -ItemType Directory -Force $buildDir | Out-Null
 
@@ -17,14 +19,14 @@ if (-not $HostOnly) {
   $hipSrc = Join-Path $root "src\kernels\rdna4_kernels.hip"
   $hsaco = Join-Path $buildDir "rdna4_kernels.hsaco"
   $t0 = [Diagnostics.Stopwatch]::StartNew()
-  & $hipcc --genco --offload-arch=gfx1201 -O3 -std=c++20 $hipSrc -o $hsaco
+  & $hipcc "--rocm-device-lib-path=$(Join-Path $rocm 'lib\llvm\amdgcn\bitcode')" --genco --offload-arch=gfx1201 -O3 -std=c++20 $hipSrc -o $hsaco
   if ($LASTEXITCODE -ne 0 -or -not (Test-Path $hsaco)) { throw "Kernel build failed: $hipSrc" }
   Write-Host ("built {0} ({1} bytes) in {2:N1}s" -f $hsaco, (Get-Item $hsaco).Length, $t0.Elapsed.TotalSeconds)
 
   # Keep the weight-delta kernel in its own module.
   $deltaSrc = Join-Path $root "src\kernels\weight_delta.hip"
   $deltaModule = Join-Path $buildDir "weight_delta.hsaco"
-  & $hipcc --genco --offload-arch=gfx1201 -O3 -std=c++20 $deltaSrc -o $deltaModule
+  & $hipcc "--rocm-device-lib-path=$(Join-Path $rocm 'lib\llvm\amdgcn\bitcode')" --genco --offload-arch=gfx1201 -O3 -std=c++20 $deltaSrc -o $deltaModule
   if ($LASTEXITCODE -ne 0 -or -not (Test-Path $deltaModule)) { throw "Kernel build failed: $deltaSrc" }
   Write-Host ("built {0} ({1} bytes)" -f $deltaModule, (Get-Item $deltaModule).Length)
 }

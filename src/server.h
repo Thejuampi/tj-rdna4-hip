@@ -99,6 +99,8 @@ public:
   virtual BatchBackend* batch_backend() noexcept { return nullptr; }
   // Async backends signal cache/budget readiness after Wait or StepKind::Waiting.
   virtual void set_batch_wakeup(std::function<void()>) {}
+  virtual std::string dflash_state() const { return "unknown"; }
+  virtual json::Value dflash_metrics() const { return json::Value::object(); }
   virtual bool has_projector() const { return false; }
   virtual std::string media_marker() const { return "<__media__>"; }
   virtual bool prepare_multimodal(const RenderedPrompt&, const std::vector<MultimodalImageInput>&,
@@ -150,10 +152,14 @@ struct ServerCallbacks {
   std::function<ModelLease(std::string_view, std::string&)> lease_model;
   std::function<void()> unload_model;
   std::string preload_model;
+  std::function<json::Value()> dflash_status;
 };
 
 struct ChatStream {
   std::function<bool(const json::Value& delta)> on_delta;
+  // Live inference telemetry. Called on every committed model token and speculative rewind.
+  std::function<void()> on_token;
+  std::function<void(size_t removed)> on_rewind;
   decltype(GenRequest::on_prefill) on_prefill;
   std::function<bool()> disconnected;
   double queue_wait_ms = 0.0;

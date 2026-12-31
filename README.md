@@ -4,7 +4,7 @@ Native C++20 + HIP (`gfx1201`) inference engine for **Meta Muse-Glimmer-1.5-30B*
 
 [![Watch the 15s launch trailer](docs/promo_thumb.jpg)](https://github.com/Thejuampi/tj-rdna4-hip/releases/download/v1.1.0/tj_rdna4_hip_v1_1_promo.mp4)
 
-[Watch the 15s trailer (1080p 60fps MP4)](https://github.com/Thejuampi/tj-rdna4-hip/releases/download/v1.1.0/tj_rdna4_hip_v1_1_promo.mp4) · [Release v1.2.0](https://github.com/Thejuampi/tj-rdna4-hip/releases/tag/v1.2.0)
+[Watch the 15s trailer (1080p 60fps MP4)](https://github.com/Thejuampi/tj-rdna4-hip/releases/download/v1.1.0/tj_rdna4_hip_v1_1_promo.mp4) · [Release v2.0.0](https://github.com/Thejuampi/tj-rdna4-hip/releases/tag/v2.0.0)
 
 ## Performance
 

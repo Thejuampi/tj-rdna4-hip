@@ -2,6 +2,7 @@
 
 #include "server.h"
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -59,9 +60,21 @@ public:
   // Prefer draft KV on equal-length hits. A longer target-only prefix always wins.
   PrefixSnapshot load(const std::vector<int>& prompt, int longer_than, bool prefer_draft,
                       uint64_t* bytes_read = nullptr, bool cold_only = false) noexcept;
+  // Optional FIFO for the batch owner. Jobs only own host buffers. Drain
+  // before switching back to the synchronous API or unloading the model.
+  struct Lookup {
+    std::atomic<bool> ready{false};
+    PrefixSnapshot snapshot;
+    uint64_t bytes = 0;
+  };
+  std::shared_ptr<Lookup> lookup_async(std::vector<int> prompt, int floor, bool draft, bool cold);
+  void save_async(PrefixSnapshot snapshot);
+  void drain_io();
 private:
   DiskKVCache();
   std::unique_ptr<disk_kv::Store> impl_;
+  struct Worker;
+  std::unique_ptr<Worker> worker_;
 };
 
 } // namespace rdna4

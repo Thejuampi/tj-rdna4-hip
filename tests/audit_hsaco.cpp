@@ -348,6 +348,11 @@ Bytes disassembly(const Kernel& k, Bytes text) {
   return body;
 }
 
+constexpr Bytes paired_kernels[] = {
+  "batch2_qk_write_slide", "batch2_qk_write_q8", "draft_bf16_conv_pair",
+  "draft_qkv32_pair", "draft_out32_pair", "draft_pick_final_pair", "draft_gate_up32_pair", "draft_head_iq4_xs_pair"
+};
+
 void audit_isa(const Kernels& ks, const char* path, bool delta) {
   auto data = read_file(path);
   Bytes text(data.data(), data.size());
@@ -390,6 +395,7 @@ void audit_isa(const Kernels& ks, const char* path, bool delta) {
     bool full = n.starts_with("ggml_gemm_v16_full_"), drafter = n.starts_with("draft_");
     bool listed = false;
     for (auto name : required) listed |= name == n;
+    for (auto name : paired_kernels) listed |= name == n;
     const bool packed = n.starts_with("ggml_gemm_pre64_direct_");
     if (!listed && !pair && !single && !full && !drafter && !packed) continue;
     auto body = disassembly(k, text);
@@ -445,8 +451,8 @@ void audit_isa(const Kernels& ks, const char* path, bool delta) {
       mix += mixed;
     }
   }
-  require(found == std::size(required) && gemv == 15 && pairs == 15 &&
-          mix == 14 && tiles == 15 && draft == 28 && compact == std::size(original) &&
+  require(found == std::size(required) + std::size(paired_kernels) && gemv == 15 && pairs == 15 &&
+          mix == 14 && tiles == 15 && draft == 34 && compact == std::size(original) &&
           direct == 45 && four == 9 && fused == 6, "incomplete ISA coverage");
   std::printf("ISA: 0 global_inv in %u stages (decode, verify, prefill, sampling and fallbacks), "
               "%u GEMV, %u pairs, %u V16 full, %u direct (%u four-wave, %u fused) and %u draft kernels. "
@@ -460,11 +466,15 @@ unsigned audit(const char* path, const char* isa = nullptr, bool delta = false) 
   auto ks = Elf(image(file)).audit();
   if (isa) audit_isa(ks, isa, delta);
   U vg = 0, sg = 0;
-  unsigned drafts = 0, inject = 0;
+  unsigned drafts = 0, inject = 0, paired = 0;
   for (auto& k : ks) {
     drafts += k.name.starts_with("draft_");
-    if (k.name == "draft_inject_kv16" || k.name == "draft_inject_finish") {
-      ++inject;
+    bool batch = false;
+    for (auto name : paired_kernels) batch |= k.name == name;
+    paired += batch;
+    bool grouped = k.name == "draft_inject_kv16" || k.name == "draft_inject_finish";
+    inject += grouped;
+    if (batch || grouped) {
       std::printf("%.*s: VGPR %llu, SGPR %llu, LDS %llu B, spills 0/0, private 0 B\n",
                   int(k.name.size()), k.name.data(), k.vgpr, k.sgpr, k.group);
     }
@@ -472,7 +482,8 @@ unsigned audit(const char* path, const char* isa = nullptr, bool delta = false) 
     if (k.sgpr > sg) sg = k.sgpr;
   }
   if (ks.size() != 1 || ks[0].name != "weight_delta") {
-    require(ks.size() == 347 && drafts == 28, "unexpected main or draft kernel count");
+    require(ks.size() == 347 + std::size(paired_kernels) && drafts == 34, "unexpected main or draft kernel count");
+    require(paired == std::size(paired_kernels), "missing mandatory paired kernel");
     require(inject == 2, "missing mandatory draft injection kernel");
   }
   U hash = 14695981039346656037ull;

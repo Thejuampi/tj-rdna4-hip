@@ -4,7 +4,7 @@ Native C++20 + HIP (`gfx1201`) inference engine for **Meta Muse-Glimmer-1.5-30B*
 
 [![Watch the 15s launch trailer](docs/promo_thumb_v2_1.jpg)](https://github.com/Thejuampi/tj-rdna4-hip/releases/download/v2.1.0/tj_rdna4_hip_v2_1_promo.mp4)
 
-[Watch the 15s trailer (1080p 60fps MP4)](https://github.com/Thejuampi/tj-rdna4-hip/releases/download/v2.1.0/tj_rdna4_hip_v2_1_promo.mp4) · [Release v2.1.0](https://github.com/Thejuampi/tj-rdna4-hip/releases/tag/v2.1.0)
+[Watch the 15s trailer (1080p 60fps MP4)](https://github.com/Thejuampi/tj-rdna4-hip/releases/download/v2.1.0/tj_rdna4_hip_v2_1_promo.mp4) · [Release v3.0.0](https://github.com/Thejuampi/tj-rdna4-hip/releases/tag/v3.0.0)
 
 ## Performance
 
@@ -15,6 +15,7 @@ Measured on an RX 9070 XT (16 GB, Windows) running `Muse-Glimmer-1.5-30B-GSQ-RCO
 | **Code / edit (DFlash-2 + `verify32`)** | **436–924 tok/s** | Adaptive 16/32-token lossless speculative decoding |
 | **Tool calling (DFlash-2)** | **230–404 tok/s** | Multi-turn reasoning and tool calls |
 | **Sampled decode (`T=0.6–1.0`, K=64, P=0.95)** | **78–170 tok/s** | Exact target distribution (`--spec-sample=reject` tree verification, avg `~108–115 tok/s`) |
+| **Concurrent (`--max-slots 2`)** | **1.26×–1.33× agg · 6× TTFT** | 2 simultaneous streams sharing weights (`217 tok/s` code ×2, `154 tok/s` sampled ×2, bit-exact) |
 | **Raw decode (no draft)** | **47.7 tok/s** | `44.5 tok/s` @ 80K, `43.1 tok/s` @ 142K |
 | **Prefill** | **2,389 tok/s** | `2,006 tok/s` @ 16K, `1,684 tok/s` @ 80K, `1,382 tok/s` @ 142K |
 | **NVMe KV restore** | **38×–126× TTFT** | `0.23s` @ 16K, `0.53s` @ 80K, `0.77s` @ 142K (bitwise exact) |
@@ -50,7 +51,7 @@ Pass `--models-config <path>` or place `models.config.json` next to `tj-rdna4-hi
 
 ```json
 {
-  "server": { "host": "127.0.0.1", "port": 8090, "lazy_load": true },
+  "server": { "host": "127.0.0.1", "port": 8090, "lazy_load": true, "max_slots": 2 },
   "kv_cache": { "enabled": true, "directory": "cache/kv", "max_mib": 8192, "context_cache_mib": 2304 },
   "sampling": {
     "temperature": 0.7, "top_p": 0.95, "min_p": 0.05, "top_k": 40,
@@ -69,6 +70,7 @@ Pass `--models-config <path>` or place `models.config.json` next to `tj-rdna4-hi
 - Precedence: built-in defaults `<` JSON config `<` explicit CLI flags (field by field). For HTTP sampling, per-model `sampling_defaults` override global defaults, and per-request fields win last.
 - Persistent KV cache is enabled when `kv_cache.directory` is non-empty unless `enabled` is `false`. Use `--kv-cache-dir PATH` to override or `--kv-cache-dir ""` to disable.
 - Valid values: `reasoning_effort` in `low | medium | high | xhigh`; `spec_sample` in `wmma | reject | off`.
+- Set `server.max_slots` to `2` (or `--max-slots 2`) to run two requests concurrently on one GPU; defaults to `1` with zero single-stream overhead.
 
 ## Caching
 
@@ -79,4 +81,4 @@ Pass `--models-config <path>` or place `models.config.json` next to `tj-rdna4-hi
 
 - **Custom RDNA4 HIP kernels (`gfx1201`):** Vectorized load-time GGUF repacking, WMMA FlashAttention-2 prefill, fused speculative verification, and `build\audit_hsaco.exe` to verify zero register spills.
 - **Lossless & sampled speculation:** DFlash-2 + 31-token SAM/edit drafting with adaptive `verify16`/`verify32`, plus exact target-distribution sampled verification (`--spec-sample=wmma` linear and `--spec-sample=reject` tree).
-- **OpenAI-compatible server:** Native Muse-Glimmer-1.5 reasoning and tool calling, HTTP request queueing with SSE keepalive and disconnect cancellation, lazy model switching, and optional vision projector / `GLMDLT01` weight-delta sidecars.
+- **OpenAI-compatible server:** 2-slot continuous batching (`--max-slots 2`) with shared weights and bit-exact streams, native Muse-Glimmer-1.5 reasoning and tool calling, SSE keepalive and disconnect cancellation, lazy model switching, and optional vision projector / `GLMDLT01` weight-delta sidecars.

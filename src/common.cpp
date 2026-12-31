@@ -62,7 +62,7 @@ void query_vram(MemStats& st) {
   static AdapterCache cached;
   std::lock_guard lock(mutex);
   if (cached.adapter) {
-    if (cached.factory->IsCurrent() && read_budgets(cached, st)) return;
+    if (cached.factory->IsCurrent() && read_budgets(cached, st)) { st.hip_luid_matched = true; return; }
     cached = {};
   }
 
@@ -84,6 +84,7 @@ void query_vram(MemStats& st) {
     gpu.node_mask = have_hip_luid ? props.luidDeviceNodeMask : 0;
     if (!read_budgets(gpu, st)) continue;
     // A pre-HIP fallback must be matched again once device 0 has an identity.
+    st.hip_luid_matched = have_hip_luid;
     if (have_hip_luid) cached = std::move(gpu);
     return;
   }

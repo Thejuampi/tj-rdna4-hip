@@ -1,5 +1,7 @@
 #include "engine.h"
 #include "draft.h"
+#include "batch_gpu.h"
+#include "memory_admission.h"
 #include "npz_reader.h"
 #include "sampler.h"
 #include "tree_policy.h"
@@ -13,8 +15,10 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <stdexcept>
 #include <unordered_set>
+#include <utility>
 
 // The host and raw check builds enumerate translation units explicitly, as
 // with the loaders below. The disk module also builds alone without HIP.
@@ -61,7 +65,7 @@ struct StrictLoad {
 // Keep the normal hot path a single HIP status check. Only the failure branch
 // consults the loading transaction, which is local to the activating thread.
 [[noreturn]] void hip_failure(hipError_t result, const char* file, int line, const char* expression) {
-  if (StrictLoad::current)
+  if (StrictLoad::current || recover_hip)
     throw std::runtime_error(std::string(expression) + ": " + hipGetErrorString(result));
   std::fprintf(stderr, "[HIP ERROR] %d (%s) at %s:%d: %s\n",
                (int)result, hipGetErrorString(result), file, line, expression);
@@ -283,6 +287,15 @@ Engine::Engine() = default;
 Engine::~Engine() { shutdown(); }
 
 bool Engine::init(const EngineConfig& cfg, std::string* err) {
+  if (cfg.max_slots == 2 && (cfg.max_ctx <= 0 || cfg.max_ctx > INT_MAX - WINP ||
+                              cfg.max_t < 16 || cfg.max_t > PAGE_TOKENS)) {
+    if (err) *err = "invalid batch context or workspace dimensions";
+    return false;
+  }
+  if (cfg.max_slots != 1 && cfg.max_slots != 2) {
+    if (err) *err = "max_slots must be 1 or 2";
+    return false;
+  }
   cfg_ = cfg;
   if (!cfg_.strict_memory) return init_resources(err);
   try {
@@ -337,12 +350,18 @@ bool Engine::init_resources(std::string* err) {
   } else if (cfg_.use_graphs) {
     ensure_graphs();
   }
+  if (cfg_.max_slots == 2) init_batch();
   print_mem_stats("engine-ready");
   return true;
 }
 
 void Engine::shutdown() {
+  if (batch_) {
+    try { batch_->drain(); } catch (...) { reset(); forget_live_checkpoint(); }
+    batch_.reset();
+  }
   if (disk_cache_) {
+    disk_cache_->drain_io();
     // Oldest first so a tight budget preferentially retains the live chat.
     for (auto it = inactive_.rbegin(); it != inactive_.rend(); ++it) disk_cache_->save(*it);
     inactive_.clear();
@@ -417,9 +436,8 @@ size_t Engine::workspace_layout(int M, bool gguf, bool allocate) {
   // All heads run after the FFN slots die. The wide head uses both slots.
   size_t o_logits   = gguf && (size_t)M * INTER >= 16ull * VOCAB
                         ? o_m1 : reserve((size_t)16 * VOCAB * 4);
-  // Each submission uploads either linear group bases or one tree. The
-  // stream orders their uses, and both fit the same 256-byte arena slot.
-  size_t o_pos      = reserve(sizeof(VerifyPosition));
+  const size_t pos_bytes = cfg_.max_slots == 2 ? sizeof(VerifyBatch2Position) : sizeof(VerifyPosition);
+  size_t o_pos      = reserve(pos_bytes);
   size_t o_pid      = reserve(32 * 4);
   size_t o_pval     = reserve(32 * 4);
 
@@ -458,7 +476,7 @@ size_t Engine::workspace_layout(int M, bool gguf, bool allocate) {
 
   for (int s = 0; s < 2; s++) {
     CK_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_eraw_[s]), (size_t)M * H * 4, hipHostMallocDefault));
-    CK_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_pos_[s]), sizeof(VerifyPosition), hipHostMallocDefault));
+    CK_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_pos_[s]), pos_bytes, hipHostMallocDefault));
     CK_HIP(hipEventCreateWithFlags(&ev_h2d_[s], hipEventDisableTiming));
     CK_HIP(hipEventRecord(ev_h2d_[s], stream_));
   }
@@ -541,25 +559,41 @@ size_t Engine::inactive_bytes() const {
   return used;
 }
 
-// Full attention uses identity-mapped 256-token pages. Even transposed V and
-// its scales are contiguous up to a complete page boundary. Copy their native
-// representation without requantizing or changing the graph's device pointers.
+// The RAM/disk ABI is logical layer-major, plane-major, then page-major.
+// Full pages of transposed V have the same physical stride as K.
 bool Engine::transfer_full_prefix(PrefixSnapshot& s, bool restore) {
-  const int n = s.aligned_pos;
-  if (!s.full || n <= 0 || n % PAGE_TOKENS || n / PAGE_TOKENS > kv_.cap_pages) return false;
+  const int n = s.aligned_pos, count = n / PAGE_TOKENS;
+  if (!s.full || n <= 0 || n % PAGE_TOKENS || count > kv_.cap_pages) return false;
+  std::span<const int> map;
+  if (kv_.shared) {
+    map = kv_.shared->pages[kv_.shared->bound].map;
+    if (int(map.size()) < count) return false;
+  }
+  struct TransferPin {
+    KVPool::Shared* pool;
+    int slot;
+    ~TransferPin() { if (pool) pool->pages.unpin(slot); }
+  };
+  if (kv_.shared) kv_.shared->pages.pin(kv_.shared->bound);
+  TransferPin pin{kv_.shared.get(), kv_.shared ? kv_.shared->bound : 0};
   CK_HIP(hipStreamSynchronize(stream_));
   uint8_t* cursor = s.full.get();
   auto plane = [&](auto* device, size_t width) {
-    size_t bytes = size_t(n) * width * sizeof(*device);
-    hipError_t rc = restore ? hipMemcpy(device, cursor, bytes, hipMemcpyHostToDevice)
-                            : hipMemcpy(cursor, device, bytes, hipMemcpyDeviceToHost);
-    cursor += bytes;
-    if (rc == hipSuccess) return true;
-    std::fprintf(stderr, "[CHAT] %s failed, discarding snapshot: %s\n",
-                 restore ? "restore" : "save", hipGetErrorString(rc));
-    return false;
+    size_t stride = size_t(PAGE_TOKENS) * width * sizeof(*device);
+    auto* host = cursor;
+    cursor += count * stride;
+    return for_page_runs(map, count, kv_.cap_pages, [&](PageRun run) {
+      auto* d = reinterpret_cast<uint8_t*>(device) + run.physical * stride;
+      auto* h = host + run.logical * stride;
+      const auto bytes = run.count * stride;
+      return hipSuccess == (restore ? hipMemcpy(d, h, bytes, hipMemcpyHostToDevice)
+                                    : hipMemcpy(h, d, bytes, hipMemcpyDeviceToHost));
+    });
   };
   for (int i = 0; i < FULL_LAYERS; ++i) {
+    // Re-fetch plane pointers after each yield. Admission can grow the
+    // pool while this slot is suspended, preserving every physical ID.
+    if (running_ && i) yield_transfer();
     if (!plane(kv_.full_k[i], KV_DIM) || !plane(kv_.full_v[i], KV_DIM) ||
         !plane(kv_.full_ks[i], KVH) || !plane(kv_.full_vs[i], KVH)) return false;
   }
@@ -601,6 +635,19 @@ void Engine::archive_prefix(bool flush) {
   if (!archive_snapshot(ckpt_, flush) && !saved_retry) archive_snapshot(replay_anchor_, flush);
 }
 
+void Engine::evict_for(size_t bytes) {
+  const size_t budget = size_t(cfg_.context_cache_mib) << 20;
+  size_t used = inactive_bytes();
+  while (!inactive_.empty() && used > budget - bytes) {
+    used -= inactive_.back().host_bytes();
+    if (disk_cache_) {
+      if (kv_.shared) disk_cache_->save_async(std::move(inactive_.back()));
+      else disk_cache_->save(inactive_.back());
+    }
+    inactive_.pop_back();
+  }
+}
+
 bool Engine::archive_snapshot(PrefixSnapshot& s, bool flush) {
   if (s.aligned_pos <= 0 || s.aligned_pos > pos_ || s.aligned_pos % PAGE_TOKENS || !s.image_spans.empty() ||
       !resident_spans_.empty() || !s.valid_windows() || !checkpoint_matches(s, resident_ids_, {}) ||
@@ -608,18 +655,10 @@ bool Engine::archive_snapshot(PrefixSnapshot& s, bool flush) {
   const size_t budget = size_t(cfg_.context_cache_mib) << 20;
   const size_t bytes = s.host_bytes();
   const bool keep = !flush && bytes <= budget;
-  // Persist hot progress on a switch even when the RAM mirror fits. Cold
-  // prefill entries retain the existing write-back policy.
+  // The synchronous path also persists hot progress on a switch.
   const bool persist = disk_cache_ && (!keep || !s.replayable) && disk_cache_->fits(s);
   if (!keep && !persist) return false;
-  if (keep) {
-    size_t used = inactive_bytes();
-    while (used > budget - bytes) {
-      used -= inactive_.back().host_bytes();
-      if (disk_cache_) disk_cache_->save(inactive_.back());
-      inactive_.pop_back();
-    }
-  }
+  if (keep && !kv_.shared) evict_for(bytes);
   try {
     if (!s.full) {
       const auto mem = query_mem_stats();
@@ -632,8 +671,17 @@ bool Engine::archive_snapshot(PrefixSnapshot& s, bool flush) {
         return false;
       }
     }
-    const bool saved = persist && disk_cache_->save(s);
-    if (keep) inactive_.push_front(std::move(s));
+    // In batch mode retained mirrors use write-back on eviction/drain.
+    // Disk-only snapshots detach completely before their slot is recycled.
+    if (kv_.shared && persist && !keep) {
+      disk_cache_->save_async(std::move(s));
+      return true;
+    }
+    const bool saved = persist && !kv_.shared && disk_cache_->save(s);
+    if (keep) {
+      if (kv_.shared) evict_for(bytes);
+      inactive_.push_front(std::move(s));
+    }
     else s.full.reset(); // Release a disk-only retry before staging the latest prefix.
     return saved || keep;
   } catch (const std::bad_alloc&) {
@@ -1052,8 +1100,14 @@ void Engine::run_forward_body(int T, bool with_head, bool tree) {
   else run_forward_impl<false>(T, with_head, tree);
 }
 
-template<bool Patched>
-void Engine::run_forward_impl(int T, bool with_head, bool tree) {
+void Engine::run_forward_pair(const PairInput& input, PairWriter writer) {
+  if (!writer || !can_verify32() || cfg_.max_slots != 2) throw std::logic_error("invalid paired forward");
+  if (delta_) run_forward_impl<true, true>(32, true, false, &input, writer);
+  else run_forward_impl<false, true>(32, true, false, &input, writer);
+}
+
+template<bool Patched, bool Paired>
+void Engine::run_forward_impl(int T, bool with_head, bool tree, const PairInput* pair, PairWriter writer) {
   int hdim = H, mode2 = 2, mode0 = 0;
   float eps = RMS_EPS, peps = POST_NORM_EPS, qs = Q_SCALE;
   void* ae[] = {&d_eraw_, &weights_.final_norm, &d_x_, &hdim, &eps, &mode2};
@@ -1292,8 +1346,9 @@ void Engine::run_forward_impl(int T, bool with_head, bool tree) {
       int group = 16;
       for (int t = 0; t < T; t += group) {
         auto* q = d_qbuf_ + t * Q_DIM;
-        auto* pos = d_pos_ + t / group;
-        launch(q, pos);
+        const int lane = t / group;
+        auto* pos = d_pos_ + lane * (Paired ? sizeof(VerifyLanePosition) / sizeof(int) : 1);
+        launch(q, pos, lane);
         auto* gate = d_gatebuf_ + t * Q_DIM;
         auto* out = d_zh_ + t * Q_DIM;
         void* am[] = {&d_attn_acc_, &d_attn_m_, &d_attn_l_, &out, &group, &S, &gate};
@@ -1307,7 +1362,9 @@ void Engine::run_forward_impl(int T, bool with_head, bool tree) {
       auto* ks = kv_.full_ks[fi];
       auto* vs = kv_.full_vs[fi];
       int* ptable = kv_.d_ptable[fi];
-      if (raw_pair) {
+      if constexpr (Paired) {
+        writer(*this, *pair, li);
+      } else if (raw_pair) {
         void* aqr[] = {&d_part_, &d_qbuf_, &d_gatebuf_, &kb, &vb, &ks, &vs, &ptable, &d_pos_, &qs};
         launch_timed(4, "raw_input_full", input_groups, 1, 1, HD, aqr);
       } else if (verify) {
@@ -1322,7 +1379,11 @@ void Engine::run_forward_impl(int T, bool with_head, bool tree) {
       }
       finish_grouped_gate();
       if (verify) {
-        verify_attention([&](float* q, int* pos) {
+        verify_attention([&](float* q, int* pos, int lane) {
+          if constexpr (Paired) {
+            ptable = pair->slots[lane].pages[fi];
+            tree = (pair->tree_mask >> lane) & 1;
+          }
           void* aa[] = {&q, &kb, &vb, &ks, &vs, &ptable, &d_attn_acc_, &d_attn_m_, &d_attn_l_, &pos};
           launch_timed(6, tree ? "tree_attn_ver16_q8" : "lc_attn_ver16_q8", KVH * S, 1, 1, 512, aa);
         });
@@ -1350,7 +1411,9 @@ void Engine::run_forward_impl(int T, bool with_head, bool tree) {
       auto* kb = kv_.slide_k[slide_layer_idx(li)];
       auto* vb = kv_.slide_v[slide_layer_idx(li)];
       int* ptable = nullptr;
-      if (raw_pair) {
+      if constexpr (Paired) {
+        writer(*this, *pair, li);
+      } else if (raw_pair) {
         void* aqr[] = {&d_part_, &d_qbuf_, &d_gatebuf_, &kb, &vb, &weights_.invf, &d_pos_, &qs};
         launch_timed(4, "raw_input_slide", input_groups, 1, 1, HD, aqr);
       } else if (verify) {
@@ -1366,7 +1429,13 @@ void Engine::run_forward_impl(int T, bool with_head, bool tree) {
       }
       finish_grouped_gate();
       if (verify) {
-        verify_attention([&](float* q, int* pos) {
+        verify_attention([&](float* q, int* pos, int lane) {
+          if constexpr (Paired) {
+            const auto offset = size_t(slide_layer_idx(li)) * WINP * KV_DIM;
+            kb = pair->slots[lane].slide_k + offset;
+            vb = pair->slots[lane].slide_v + offset;
+            tree = (pair->tree_mask >> lane) & 1;
+          }
           void* aa[] = {&q, &kb, &vb, &d_attn_acc_, &d_attn_m_, &d_attn_l_, &pos};
           launch_timed(5, tree ? "tree_attn_ver16_slide" : "lc_attn_ver16_slide", KVH * S, 1, 1, 512, aa);
         });
@@ -1998,8 +2067,64 @@ void Engine::prepare_kv(int needed_tokens, bool allow_reload) {
 static thread_local SpeculationStats last_spec;
 SpeculationStats last_speculation_stats() { return last_spec; }
 
+#if __has_include("batch_gpu.inl") && !defined(RDNA4_BATCH_REPLAY) && !defined(RDNA4_NO_BATCH_GPU)
+} // namespace rdna4
+#include "batch_gpu.inl"
+namespace rdna4 {
+#define RDNA4_BATCH_GPU_AVAILABLE
+#elif defined(RDNA4_BATCH_REPLAY)
+#define RDNA4_BATCH_GPU_AVAILABLE
+#else
+// Link-safe before Track 2 lands. No adapter is constructed in this build.
+// The owner still runs independent single-lane steps and private target KV.
+void BatchGpu::submit_pair(const PairInput&) { throw std::logic_error("paired GPU unavailable"); }
+void BatchGpu::read_picks(int*) { throw std::logic_error("paired GPU unavailable"); }
+void BatchGpu::read_top128(int, topk::Batch&) { throw std::logic_error("paired GPU unavailable"); }
+void BatchGpu::read_logits(int, float*) { throw std::logic_error("paired GPU unavailable"); }
+void BatchGpu::commit_tree(const SlotDeviceView&, int, int, uint64_t, int) { throw std::logic_error("paired GPU unavailable"); }
+void BatchGpu::propose(const SlotDeviceView&, int, int, int*) { throw std::logic_error("paired GPU unavailable"); }
+bool BatchGpu::propose_pair(const PairInput&, int (*)[15]) { return false; }
+void BatchGpu::inject(const SlotDeviceView&, int, int, int) { throw std::logic_error("paired GPU unavailable"); }
+void BatchGpu::invalidate(uint64_t) {}
+#endif
+#include "batch_runtime.inl"
+
 GenResult Engine::generate(const GenRequest& req) {
-  last_spec = {}; // includes empty requests and cancelled prefills
+  if (batch_) {
+    // A synchronous caller on an opt-in session must still hold a lease.
+    last_spec = {};
+    if (req.prompt_ids.size() > uint64_t(cfg_.max_ctx)) throw std::length_error("prompt exceeds context");
+    if (req.prompt_ids.empty() || req.max_new <= 0 || req.prompt_ids.size() == size_t(cfg_.max_ctx)) {
+      GenResult result;
+      result.prompt_tokens = int(req.prompt_ids.size());
+      return result;
+    }
+    auto a = batch_->admit(0, {uint32_t(req.prompt_ids.size()), uint32_t(req.max_new), 0, true});
+    if (a.status != AdmitStatus::Granted) throw std::runtime_error(a.error.empty() ? "engine busy" : a.error);
+    RoundCompletion done;
+    try {
+      batch_->start_round(a.ticket, req);
+      for (;;) {
+        auto step = batch_->step(1 << a.ticket.slot);
+        if (!step.completed.empty()) { done = std::move(step.completed.front()); break; }
+      }
+    } catch (...) {
+      batch_->release(a.ticket);
+      throw;
+    }
+    batch_->release(a.ticket);
+    if (done.failure) std::rethrow_exception(done.failure);
+#if defined(RDNA4_HAS_MEMORY_ADMISSION) || defined(RDNA4_BATCH_REPLAY)
+    last_spec = static_cast<EngineBatchBackend*>(batch_.get())->stats_for(a.ticket.slot);
+#endif
+    return std::move(done.result);
+  }
+  return generate_impl<false>(req, nullptr);
+}
+
+template<bool Batch>
+GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
+  if constexpr (!Batch) last_spec = {}; // includes empty requests and cancelled prefills
   SpeculationStats spec;
   GenResult res;
   const std::vector<int>& prompt = req.prompt_ids;
@@ -2017,7 +2142,10 @@ GenResult Engine::generate(const GenRequest& req) {
   const int max_new = std::min(req.max_new, cfg_.max_ctx - P);
   if (max_new <= 0) return res;
 
-  bool draft_on = (draft_ && draft_->ready());
+  bool solo_draft = false;
+  bool& draft_on = Batch ? seq->draft_on : solo_draft;
+  draft_on = draft_ && draft_->ready();
+  if constexpr (Batch) if (seq->lane && !seq->gpu) draft_on = false;
   constexpr int draft_ring = WIN + 16;
   const double prepare_start = now_ms();
   const bool chat_cache = (cfg_.context_cache_mib > 0 || disk_cache_) && !cfg_.strict_memory &&
@@ -2068,9 +2196,20 @@ GenResult Engine::generate(const GenRequest& req) {
     const int floor = std::max(local, incoming.aligned_pos);
     if (disk_cache_ && floor < (P - 1) / PAGE_TOKENS * PAGE_TOKENS) {
       disk_start = now_ms();
-      auto disk = disk_cache_->load(prompt, floor, draft_on, &disk_bytes, cfg_.cold_prefix_only);
+      PrefixSnapshot disk;
+      if constexpr (Batch) {
+        seq->lookup = disk_cache_->lookup_async(prompt, floor, draft_on, cfg_.cold_prefix_only);
+        seq->yield(Phase::Prefill);
+        seq->lookup->ready.wait(false);
+        disk_bytes = seq->lookup->bytes;
+        disk = std::move(seq->lookup->snapshot);
+        seq->lookup.reset();
+      } else disk = disk_cache_->load(prompt, floor, draft_on, &disk_bytes, cfg_.cold_prefix_only);
       if (disk.full) {
-        if (incoming.full) inactive_.push_front(std::move(incoming));
+        if (incoming.full) {
+          if constexpr (Batch) evict_for(incoming.host_bytes());
+          inactive_.push_front(std::move(incoming));
+        }
         incoming = std::move(disk);
       }
     }
@@ -2105,12 +2244,13 @@ GenResult Engine::generate(const GenRequest& req) {
       destroy_graphs();
   }
 
-  prepare_kv(P + std::min(max_new, 1024), !draft_on);
+  if constexpr (Batch) ensure_graphs();
+  else prepare_kv(P + std::min(max_new, 1024), !draft_on);
   // A reload has no old draft rows. A conservative high-water mark blocks
   // proposals and draft snapshots until WIN new contiguous rows are injected.
   if (hot && !draft_on && draft_ && draft_->ready()) draft_writes_ = {pos_ + draft_ring};
   if (mixed_cache) resident_spans_ = req.image_spans;
-  draft_on = (draft_ && draft_->ready());
+  if constexpr (!Batch) draft_on = (draft_ && draft_->ready());
 
   // Growth can move every full-attention pointer and change draft availability.
   if (incoming.full && transfer_full_prefix(incoming, true)) {
@@ -2126,7 +2266,10 @@ GenResult Engine::generate(const GenRequest& req) {
     CK_HIP(hipStreamSynchronize(stream_));
     kv_.restore_sliding_from_host(ckpt_.slide_k, ckpt_.slide_v);
     const bool restore_draft = draft_on && !ckpt_.draft_k.empty();
-    if (restore_draft) draft_->restore_kv_from_host(ckpt_.draft_k, ckpt_.draft_v);
+    if (restore_draft) {
+      if constexpr (Batch) seq->draft_snapshot(ckpt_, true);
+      else draft_->restore_kv_from_host(ckpt_.draft_k, ckpt_.draft_v);
+    }
     resident_ids_ = ckpt_.prefix_ids;
     cached = pos_ = ckpt_.aligned_pos;
     if (disk_bytes) {
@@ -2163,8 +2306,10 @@ GenResult Engine::generate(const GenRequest& req) {
     ckpt_.prefix_ids.assign(resident_ids_.begin(), resident_ids_.begin() + boundary);
     ckpt_.image_spans = clip_spans(resident_spans_, boundary);
     kv_.save_sliding_to_host(ckpt_.slide_k, ckpt_.slide_v);
-    if (draft_on && draft_writes_.retains(boundary, WIN, draft_ring))
-      draft_->save_kv_to_host(ckpt_.draft_k, ckpt_.draft_v);
+    if (draft_on && draft_writes_.retains(boundary, WIN, draft_ring)) {
+      if constexpr (Batch) seq->draft_snapshot(ckpt_, false);
+      else draft_->save_kv_to_host(ckpt_.draft_k, ckpt_.draft_v);
+    }
     else { ckpt_.draft_k.clear(); ckpt_.draft_v.clear(); }
   };
 
@@ -2195,7 +2340,8 @@ GenResult Engine::generate(const GenRequest& req) {
       // The next snapshot or proposal needs the full ring, including 16 rewind slots.
       target_writes_.record(pos_ + seg);
       if (draft_on && pos_ + seg > end - draft_ring) {
-        draft_->inject(*this, pos_, seg);
+        if constexpr (Batch) seq->inject(pos_, seg);
+        else draft_->inject(*this, pos_, seg);
         draft_writes_.record(pos_ + seg);
       } else if (draft_on) {
         skipped_draft = true;
@@ -2209,6 +2355,17 @@ GenResult Engine::generate(const GenRequest& req) {
         need_ckpt = false;
       }
       if (track_growth && pos_ == P && P % PAGE_TOKENS == 0) capture_checkpoint(P, false);
+      if constexpr (Batch) {
+        if (pos_ < P) {
+          CK_HIP(hipStreamSynchronize(stream_));
+          if (on_prefill && !on_prefill(pos_, P, cached, pos_-cached, now_ms()-t_pre0)) {
+            cancelled = true;
+            break;
+          }
+          seq->yield(Phase::Prefill);
+        }
+        continue;
+      }
       if (!on_prefill) continue;
 
       if (pending != 0) {
@@ -2258,14 +2415,23 @@ GenResult Engine::generate(const GenRequest& req) {
   };
   if (mixed) rebuild_history();
   const auto& history = mixed ? real_history : resident_ids_;
-  Sampler sampler(req.sampler);
+  // The synchronous specialization keeps the same stack-local lifetime.
+  std::optional<RoundDecode> solo_decode;
+  auto& decode = (Batch ? seq->decode : solo_decode).emplace(req.sampler, P);
+  auto& sampler = decode.sampler;
+  auto& escape_sampler = decode.escape_sampler;
+  auto& escape_steps = decode.escape_steps;
+  auto& suffix = decode.suffix;
+  auto& gate = decode.gate;
+  auto& route_tokens = decode.route_tokens;
+  auto& indexed = decode.indexed;
   const bool sampler_active = req.sampler.active();
   std::vector<float> logits_buf;
   if (sampler_active || req.allowed_fn) logits_buf.resize(VOCAB);
 
   double t_dec0 = now_ms();
   const std::vector<int>* allowed0 = req.allowed_fn ? req.allowed_fn(res.out_ids) : nullptr;
-  int tok;
+  int& tok = decode.pending_anchor;
   if (!sampler_active && !allowed0) {
     tok = argmax_last(last_T);
   } else {
@@ -2273,8 +2439,6 @@ GenResult Engine::generate(const GenRequest& req) {
     tok = sampler.pick(logits_buf.data(), VOCAB, history, allowed0);
   }
 
-  SuffixDraft suffix;
-  SpeculationGate gate(P);
   const bool use_spec = cfg_.use_spec && max_new >= 3 && P + 16 < cfg_.max_ctx;
   const bool sampled_spec = use_spec && cfg_.spec_sample != SpecSample::Off;
   const bool reject = sampled_spec && cfg_.spec_sample == SpecSample::Reject && req.sampler.temp > 0;
@@ -2304,7 +2468,6 @@ GenResult Engine::generate(const GenRequest& req) {
   };
   // Tool requests first generate a constrained recipient header. Include it
   // in SAM history, but align edits and identifiers to the answer body.
-  size_t route_tokens = 0, indexed = 0;
   auto propose_local = [&]() -> DraftProposal {
     if (res.out_ids.size() <= route_tokens) return {};
     if (!indexed) {
@@ -2335,13 +2498,12 @@ GenResult Engine::generate(const GenRequest& req) {
 
   bool cont = emit_one(tok, allowed0 != nullptr);
   bool draft_disabled = false;
-  int escape_steps = 0;
-  std::unique_ptr<Sampler> escape_sampler;
   constexpr int kMaxEscapes = 8;
   int slow_steps = 0;
   int picks[32];
 
   auto check_wddm_thrash = [&](double step_ms, double limit_ms) {
+    if constexpr (Batch) return; // owner rechecks both slots together
     if (cfg_.strict_memory || !draft_on || !draft_) return;
     if (step_ms > limit_ms) {
       if (++slow_steps >= 2) {
@@ -2361,6 +2523,10 @@ GenResult Engine::generate(const GenRequest& req) {
 
   // Decode can outgrow the initial 1024-token reservation. Never reload mid-request.
   auto guard_decode_growth = [&](int rows) {
+    if constexpr (Batch) {
+      kv_.ensure_tokens(pos_ + rows);
+      return;
+    }
     if (draft_on && pos_ + rows > kv_.cap_pages * PAGE_TOKENS) {
       prepare_kv(pos_ + rows, false);
       draft_on = draft_ && draft_->ready();
@@ -2370,8 +2536,12 @@ GenResult Engine::generate(const GenRequest& req) {
   auto commit_rows = [&](int rows) {
     target_writes_.record(pos_ + rows);
     if (draft_on && !draft_disabled) {
-      draft_->inject(*this, pos_, std::min(rows, 16));
-      if (rows > 16) draft_->inject(*this, pos_ + 16, rows - 16, 16);
+      auto inject = [&](int offset, int count) {
+        if constexpr (Batch) seq->inject(pos_ + offset, count, offset);
+        else draft_->inject(*this, pos_ + offset, count, offset);
+      };
+      inject(0, std::min(rows, 16));
+      if (rows > 16) inject(16, rows - 16);
       draft_writes_.record(pos_ + rows);
     }
   };
@@ -2385,10 +2555,12 @@ GenResult Engine::generate(const GenRequest& req) {
   };
 
   while (cont) {
+    if constexpr (Batch) seq->yield(Phase::Decode);
     // Invariant here: resident_ids_.size() == P + res.out_ids.size() - 1 == pos_
     const int cyc_p = detect_cycle(res.out_ids);
     const int distance = cyc_p ? cyc_p : detect_ngram_loop(res.out_ids);
     if (distance) {
+      if constexpr (Batch) seq->yield(Phase::Recovery);
       const size_t target = cycle_rewind_target(res.out_ids, distance);
       const size_t keep = req.published_tokens ? std::max(target, req.published_tokens()) : target;
       if (!req.allow_cycle_escape || res.escapes >= kMaxEscapes ||
@@ -2440,6 +2612,7 @@ GenResult Engine::generate(const GenRequest& req) {
           const int seg = std::min(cfg_.max_t, new_pos - from);
           forward_prompt_slice(resident_ids_.data(), resident_spans_, from, seg);
           from += seg;
+          if constexpr (Batch) seq->yield(Phase::Recovery);
         }
       }
 
@@ -2501,16 +2674,25 @@ GenResult Engine::generate(const GenRequest& req) {
         candidate = {};
         candidate.route = route;
         candidate.size = 15;
+        if constexpr (Batch) {
+          seq->tree = use_tree;
+          seq->position = linear_position(pos_);
+          seq->ids[0] = anchor;
+          seq->proposed = false;
+          seq->yield(Phase::Proposal);
+        }
         const double start = now_ms();
+        if constexpr (Batch) {
+          if (seq->proposed) std::copy_n(seq->proposal, 15, candidate.ids.begin());
+          else if (seq->gpu) seq->gpu->propose(seq->device, anchor, pos_, candidate.ids.data());
+          else draft_->propose(*this, anchor, pos_, candidate.ids.data());
+        } else draft_->propose(*this, anchor, pos_, candidate.ids.data());
         if (use_tree) {
-          draft_->propose(*this, anchor, pos_, candidate.ids.data());
           const auto& batch = *read_top128();
           if (trace_path) trace.emplace_back(pos_, rem, int(route_tokens), 0, start, batch);
           if (conditional)
             TreePolicy::build(tree, batch, anchor, pos_, {req.sampler, indexed ? &suffix : nullptr, rem});
           else tree.build(batch, anchor, pos_, req.sampler.temp);
-        } else {
-          draft_->propose(*this, anchor, pos_, candidate.ids.data());
         }
         if (allow_wide && indexed) {
           suffix.extend_dflash(candidate);
@@ -2537,7 +2719,13 @@ GenResult Engine::generate(const GenRequest& req) {
         else std::copy_n(candidate.ids.begin(), candidate.size, ids + 1);
         guard_decode_growth(width);
         // Exclude first-use graph capture from the gate and watchdog timings.
-        if (width == 32 || use_tree) ensure_graphs(width == 32, use_tree);
+        if constexpr (Batch) {
+          seq->width = width;
+          seq->tree = use_tree;
+          seq->position = use_tree ? tree.layout : linear_position(pos_);
+          std::copy_n(ids, width, seq->ids);
+          seq->yield(Phase::Verify);
+        } else if (width == 32 || use_tree) ensure_graphs(width == 32, use_tree);
         const double t_st = now_ms();
         Sampler& live = escaping ? *escape_sampler : sampler;
         const topk::Batch* compact = nullptr;
@@ -2545,15 +2733,25 @@ GenResult Engine::generate(const GenRequest& req) {
         // Reuse the decode buffer for one reached row. Reading row zero
         // immediately keeps verification inside the WDDM watchdog interval.
         auto read_single = [&](int r) {
+          if constexpr (Batch) if (seq->paired) {
+            seq->gpu->read_logits(seq->lane * 16 + r, logits_buf.data());
+            return logits_buf.data();
+          }
           CK_HIP(hipMemcpyAsync(logits_buf.data(), d_logits_batch_ + size_t(r) * VOCAB,
                                 size_t(VOCAB) * sizeof(float), hipMemcpyDeviceToHost, stream_));
           CK_HIP(hipStreamSynchronize(stream_));
           return logits_buf.data();
         };
-        if (sampling) {
+        const bool paired = Batch && seq->paired;
+        if (paired) {
+          if (sampling && live.params().can_use_top128(allowed)) {
+            seq->gpu->read_top128(seq->lane * 16, seq->top);
+            compact = &seq->top;
+          } else if (!sampling) std::copy_n(seq->picks, 16, picks);
+        } else if (sampling) {
           submit_verify(ids, pos_, 16, use_tree ? &tree.layout : nullptr);
           if (live.params().can_use_top128(allowed)) compact = read_top128();
-          else full = reject ? read_single(0) : read_logit_rows(0, 16);
+          else full = (Batch || reject) ? read_single(0) : read_logit_rows(0, 16);
         } else if (width == 32) {
           verify32(ids, pos_, picks);
         } else {
@@ -2572,7 +2770,7 @@ GenResult Engine::generate(const GenRequest& req) {
           if (mixed) append_history(ids[row]);
           const double start = now_ms();
           const int next = live.sample_row(compact, row, history, allowed, [&](int r) {
-            if (reject) return full && !r ? full : read_single(r);
+            if (Batch || reject) return full && !r ? full : read_single(r);
             return full ? full + r * VOCAB : read_logit_rows(r, 1);
           });
           sample_ms += now_ms() - start;
@@ -2593,14 +2791,20 @@ GenResult Engine::generate(const GenRequest& req) {
           const auto result = tree.walk(pick_row, emit);
           committed = result.rows;
           final_match = result.final_match;
-          if (result.last != committed-1) commit_tree(tree.layout.path[result.last], committed);
+          if (result.last != committed-1) {
+            const auto path = tree.layout.path[result.last];
+            if (paired) seq->gpu->commit_tree(seq->device, pos_, seq->lane * 16, path, committed);
+            else commit_tree(path, committed);
+          }
         } else {
           committed = commit_target_first(candidate, pick_row, emit);
           final_match = sampling && committed <= candidate.size && tok == candidate.ids[committed-1];
         }
+        if constexpr (Batch) if (paired) seq->yield(Phase::Walked);
         const double inject = now_ms();
         commit_rows(committed);
-        gate.observe_verify(candidate, committed, verify_ms + sample_ms + (now_ms() - inject), proposal_ms);
+        gate.observe_verify(candidate, committed, paired ? 0.0 : verify_ms + sample_ms + (now_ms() - inject),
+                            Batch && seq->proposed ? 0.0 : proposal_ms);
         if (!sampling) {
           resident_ids_.insert(resident_ids_.end(), ids, ids + committed);
           if (mixed) {
@@ -2623,6 +2827,7 @@ GenResult Engine::generate(const GenRequest& req) {
       }
     }
 
+    if constexpr (Batch) seq->yield(Phase::Raw);
     // Exact plain decode1 path (including unprofitable speculative steps).
     if (trace_path) flush_trace(true); // raw GEMV is a different target
     const double t_st = now_ms();
@@ -2659,7 +2864,8 @@ GenResult Engine::generate(const GenRequest& req) {
 
   res.decode_ms = now_ms() - t_dec0;
   if (trace_path) flush_trace();
-  last_spec = spec;
+  if constexpr (Batch) seq->stats = spec;
+  else last_spec = spec;
   // Serving can retain a complete target while the draft window warms across turns.
   if (draft_on && (draft_disabled || (!live_cache && !draft_writes_.retains(pos_, WIN, draft_ring)))) reset();
   return res;

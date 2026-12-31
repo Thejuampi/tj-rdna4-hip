@@ -100,6 +100,22 @@ bool invalid_image_error(const std::string& error) {
   return error.starts_with("Vision error " + std::to_string(RV_ERR_INVALID_IMAGE) + " ");
 }
 
+// Phase 0 builds have no engine-side batch adapter yet.
+template<class Engine>
+constexpr bool has_batch_adapter = requires(Engine& e) { e.batch_backend(); };
+
+template<class Engine>
+rdna4::BatchBackend* batch_adapter(Engine& engine) noexcept {
+  if constexpr (has_batch_adapter<Engine>) return engine.batch_backend();
+  return nullptr;
+}
+
+template<class Engine>
+void install_batch_wakeup(Engine& engine, std::function<void()> wake) {
+  if constexpr (requires { engine.set_batch_wakeup(std::move(wake)); })
+    engine.set_batch_wakeup(std::move(wake));
+}
+
 class EngineSession final : public rdna4::ModelSession {
 public:
   ~EngineSession() override {
@@ -147,6 +163,7 @@ public:
     config.tokenizer = load_tokenizer ? &tokenizer : nullptr;
     std::optional<rdna4::AdmissionRequest> projector_plan;
     if (model.projector) {
+      config.max_slots = 1;
       try {
         if (!probe_and_admit(model, config, projector_plan.emplace(), error)) return false;
       } catch (const std::exception& e) {
@@ -176,6 +193,11 @@ public:
 
   std::string decode(const std::vector<int>& ids, bool skip_special) const override {
     return tokenizer.decode(ids, skip_special);
+  }
+
+  rdna4::BatchBackend* batch_backend() noexcept override { return batch_adapter(engine); }
+  void set_batch_wakeup(std::function<void()> wake) override {
+    install_batch_wakeup(engine, std::move(wake));
   }
 
   bool has_projector() const override { return vision_ && vision_->is_active(); }
@@ -681,6 +703,7 @@ std::optional<int> CommandLine::parse(int argc, char** argv) {
                   "                 --default-top-k K --default-rep-penalty R\n"
                   "    Per-model sampling_defaults and request fields take precedence.\n"
                   "  --default-reasoning-effort low|medium|high|xhigh (default high)\n"
+                  "  --max-slots 1|2       (concurrent generation slots, default 1)\n"
                   "  --lazy-load           (with --serve, load on first request)\n"
                   "  --hsaco PATH          (default rdna4_kernels.hsaco next to exe)\n"
                   "  --weight-delta FILE   (optional Glimmer GGUF projection or residual sidecar)\n"
@@ -760,6 +783,10 @@ int CommandLine::run() {
   }
   auto app = models_config_path ? rdna4::load_app_config(*models_config_path, defaults, overrides)
                                 : rdna4::resolve_app_config(defaults, overrides);
+  // If this build has no batch runtime at all, even --max-slots 2 takes
+  // the original path without starting an owner thread or allocating channels.
+  const int slots = has_batch_adapter<rdna4::Engine> ? app.server.max_slots : 1;
+  cfg.max_slots = serve_mode ? slots : 1;
   cfg.kv_cache_dir = app.kv_cache.directory.string();
   cfg.kv_cache_mib = app.kv_cache.max_mib;
   cfg.context_cache_mib = app.kv_cache.context_cache_mib;
@@ -983,19 +1010,23 @@ int CommandLine::run() {
       std::fprintf(stderr, "%s\n", err.c_str());
       return 1;
     }
-  } else if (!app.server.lazy_load && !manager.preload(err)) {
+  } else if (slots == 1 && !app.server.lazy_load && !manager.preload(err)) {
     std::fprintf(stderr, "%s\n", err.c_str());
     return 1;
   }
 
   if (serve_mode) {
     auto callbacks = manager.server_callbacks();
+    callbacks.max_slots = slots;
+    if (callbacks.max_slots == 2 && !app.server.lazy_load) callbacks.preload_model = manager.default_model_id();
     callbacks.default_reasoning_effort = default_reasoning_effort;
+    if (slots != app.server.max_slots)
+      std::fprintf(stderr, "[SERVE] Batch runtime unavailable in this build. Using one slot.\n");
     std::printf("[SERVE] listening on http://%s:%d (models=%zu, default=%s)\n",
                 app.server.host.c_str(), app.server.port, callbacks.models.size(), manager.default_model_id().c_str());
     std::fflush(stdout);
     rdna4::HttpServer server(std::move(callbacks));
-    ConsoleStop console_stop(server, !cfg.kv_cache_dir.empty() && cfg.kv_cache_mib > 0);
+    ConsoleStop console_stop(server, slots == 2 || (!cfg.kv_cache_dir.empty() && cfg.kv_cache_mib > 0));
     if (!server.serve(app.server.host, app.server.port, &err)) {
       std::fprintf(stderr, "Server error: %s\n", err.c_str());
       rc = 1;

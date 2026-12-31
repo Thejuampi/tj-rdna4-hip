@@ -5,6 +5,7 @@ import re
 from pathlib import Path
 import subprocess
 import tempfile
+import runpy
 
 
 root = Path(__file__).resolve().parents[1]
@@ -44,10 +45,15 @@ code = '\n'.join([
     section(draft, '__device__ __forceinline__ void step(', '// Only tokens 1..15'),
     draft[draft.index('namespace draft_fast {\nconstexpr int vocab'):],
 ])
+pair = (kernels / 'draft_pair.hip').read_text(encoding='utf-8')
+pair = pair.replace('Bank tile[2]', 'Bank tile[78]').replace('Bank (&tile)[2]', 'Bank (&tile)[78]')
+pair = pair.replace('tile[sb & 1]', 'tile[sb]')
+assert pair.count('auto& bank = tile[sb]') == 2
+code += '\n' + pair
 # GPU instruction scheduling directives do not apply to the serial WMMA shim.
 code = '\n'.join(line for line in code.splitlines() if not line.strip().startswith('#pragma unroll'))
 code = code.replace('Tile tile[2]', 'Tile tile[78]').replace('tile[sb & 1]', 'tile[sb]').replace('tile[sb&1]', 'tile[sb]')
-assert code.count('Tile tile[78]') == 3 and code.count('auto& bank = tile[sb]') == 3
+assert code.count('Tile tile[78]') == 3 and code.count('auto& bank = tile[sb]') == 5
 code = code.replace('asm volatile("" : "+v"(y));', '')
 # Replay both halves of the packed V multiply (rounded before addition).
 code, count = re.subn(r'asm\("v_fma_mix_f32 %0, %1, %2, neg\(0\) op_sel:\[0,([01]),0\] '
@@ -63,6 +69,20 @@ compiler = os.environ.get('RDNA4_HOST_CXX') or (Path(os.environ['LOCALAPPDATA'])
 model = json.loads((root / 'models.config.json').read_text(encoding='utf-8'))['models'][0]
 with tempfile.TemporaryDirectory(dir=build) as directory:
     work = Path(directory)
+    # Reuse the production decode replay's exact shuffle and LDS simulation.
+    decode = runpy.run_path(str(root / 'tests/test_decode_cpu.py'))
+    host = (root / 'tests/replay_attention.cpp').read_text(encoding='utf-8').split('struct Cache {')[0]
+    (work / 'writer_host.inc').write_text(host, encoding='utf-8')
+    body = re.sub(r'__shared__ (alignas\(\d+\))', r'\1 __shared__', decode['attention']())
+    body = re.sub(r'asm(?: volatile)?\(""[^;]*\);', '(void)0;', body)
+    (work / 'decode.inc').write_text(body, encoding='utf-8')
+    writer = work / 'replay_writers.exe'
+    subprocess.run([compiler, '--target=x86_64-pc-windows-msvc', '-std=c++20', '-O3',
+                    '-march=native', '-ffp-contract=off', '-DBATCH2_WRITERS', '-Werror',
+                    '-I', work, '-I', src, '-I', kernels, '-I', root / 'tests',
+                    root / 'tests/replay_batch2.cpp', '-o', writer],
+                   env=dict(os.environ, TEMP=directory, TMP=directory), check=True)
+    subprocess.run([writer], check=True)
     (work / 'draft_replay.inc').write_text(code, encoding='utf-8')
     exe = work / 'replay_draft_fast.exe'
     subprocess.run([compiler, '--target=x86_64-pc-windows-msvc', '-std=c++20', '-O3',

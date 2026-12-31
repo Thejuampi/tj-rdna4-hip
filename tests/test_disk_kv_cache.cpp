@@ -326,6 +326,9 @@ struct Suite {
     auto v1 = model, ffn = model, fp16 = model, d = model, d2 = model;
     v1.patch = (repo / "patches/glimmer-1.5-svd-unit-v1.patch").string();
     ffn.patch = (repo / "patches/experimental/glimmer-1.5-svd-ultra-ffn146.patch").string();
+    // Clean worktrees ship two distinct patches. The experimental patch
+    // is local-only, so use the tracked second identity when absent.
+    if (!fs::exists(ffn.patch)) ffn.patch = (repo / "patches/glimmer-1.5-thinkingless.patch").string();
     fp16.kv_mode = "fp16";
     d.draft = (root / "draft.gguf").string();
     d2.draft = (root / "draft2.gguf").string();

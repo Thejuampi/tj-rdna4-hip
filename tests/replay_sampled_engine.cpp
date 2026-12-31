@@ -14,6 +14,9 @@
 #include <fstream>
 #include <list>
 #include <mutex>
+#include <optional>
+#include <condition_variable>
+#include <thread>
 #include <stdexcept>
 #include <unordered_set>
 
@@ -26,6 +29,9 @@ void print_mem_stats(const char*) {}
 
 namespace {
 namespace rdna4 { using namespace ::rdna4; }
+#ifndef RDNA4_BATCH_REPLAY
+#define RDNA4_NO_BATCH_GPU 1
+#endif
 #include "engine.h"
 #include "draft.h"
 using namespace rdna4;

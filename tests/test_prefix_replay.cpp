@@ -16,10 +16,13 @@
 #include <fstream>
 #include <list>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 #include <unordered_set>
 #include <utility>
+#include <iomanip>
+#include <sstream>
 
 namespace rdna4 {
 struct ReplayClock {
@@ -41,6 +44,9 @@ void softcap_logits(float* row, int n) {
   replay_clock.now += replay_clock.sample_ms;
 }
 }
+#ifndef RDNA4_BATCH_REPLAY
+#define RDNA4_NO_BATCH_GPU 1
+#endif
 #include "engine.h"
 #include "draft.h"
 
@@ -77,9 +83,38 @@ hipError_t replay_copy(void* dst, const void* src, size_t n) {
 }
 // Keep stubbed arguments type-checked and used without evaluating device calls.
 #define REPLAY_NOOP(call) ((void)sizeof(call), hipSuccess)
+#if defined(RDNA4_KV_REPLAY) || defined(RDNA4_BATCH_REPLAY)
+// CPU allocations only. A non-owned pointer belongs to the existing fixture.
+std::unordered_set<void*> simulated_planes;
+int fail_after = -1;
+hipError_t allocate_plane(void** dst, size_t bytes) {
+  if (fail_after == 0) return hipErrorOutOfMemory;
+  if (fail_after > 0) --fail_after;
+  *dst = std::calloc(1, bytes);
+  if (!*dst) return hipErrorOutOfMemory;
+  simulated_planes.insert(*dst);
+  return hipSuccess;
+}
+hipError_t release_plane(void* p) {
+  if (simulated_planes.erase(p)) std::free(p);
+  return hipSuccess;
+}
+#define hipMalloc(p,n) allocate_plane(p,n)
+#define hipFree(p) release_plane(p)
+#else
 #define hipFree(...) REPLAY_NOOP(hipFree(__VA_ARGS__))
 #define hipMalloc(...) REPLAY_NOOP(hipMalloc(__VA_ARGS__))
+#endif
+#ifdef RDNA4_BATCH_REPLAY
+int sliding_uploads = 0;
+hipError_t batch_copy(void* dst, const void* src, size_t n, hipMemcpyKind kind) {
+  if (kind == hipMemcpyHostToDevice && n == 2 * rdna4::disk_kv::slide_words) ++sliding_uploads;
+  return replay_copy(dst, src, n);
+}
+#define hipMemcpy(dst,src,n,kind) batch_copy(dst,src,n,kind)
+#else
 #define hipMemcpy(dst,src,n,kind) replay_copy(dst,src,n)
+#endif
 #define hipMemset(...) hipSuccess
 #define hipDeviceSynchronize(...) hipSuccess
 #define hipDeviceGetDefaultMemPool(...) hipSuccess
@@ -88,9 +123,20 @@ hipError_t replay_copy(void* dst, const void* src, size_t n) {
 #include "weights.cpp"
 #define hipStreamBeginCapture(...) hipSuccess
 #define hipStreamEndCapture(...) hipSuccess
-#define hipGraphInstantiate(...) hipSuccess
 #define hipGraphDestroy(...) hipSuccess
+#ifdef RDNA4_BATCH_REPLAY
+// Give the real ensure_graphs() distinct, non-null handles on the CPU.
+int graph_captures = 0, graph_destroys = 0;
+hipError_t capture_graph(hipGraphExec_t* exec) {
+  *exec = reinterpret_cast<hipGraphExec_t>(uintptr_t(++graph_captures));
+  return hipSuccess;
+}
+#define hipGraphInstantiate(exec,...) capture_graph(exec)
+#define hipGraphExecDestroy(...) (++graph_destroys, hipSuccess)
+#else
+#define hipGraphInstantiate(...) hipSuccess
 #define hipGraphExecDestroy(...) hipSuccess
+#endif
 #define hipGraphLaunch(...) hipSuccess
 #define hipMemsetAsync(...) hipSuccess
 #define hipMemcpyAsync(dst,src,n,kind,stream) replay_upload(dst,src,n,kind)
@@ -107,6 +153,9 @@ hipError_t replay_copy(void* dst, const void* src, size_t n) {
 #define hipEventCreateWithFlags(...) hipSuccess
 #define hipEventDestroy(...) hipSuccess
 #define hipEventElapsedTime(...) hipSuccess
+#ifdef RDNA4_BATCH_REPLAY
+#include "memory_admission.cpp"
+#endif
 #include "engine.cpp"
 
 // Shadow the draft ring with absolute positions so gaps and stale wraps fail
@@ -222,6 +271,9 @@ struct Fixture {
     e.cfg_.context_cache_mib = ram_mib;
     e.disk_cache_ = DiskKVCache::open(dir.string(), 768, {model, {}, e.draft_ ? model : ""});
     CHECK(e.disk_cache_);
+    buffers(pattern, tokens);
+  }
+  void buffers(uint8_t pattern, int tokens) {
     full.assign((tokens / PAGE_TOKENS) * KVPool::bytes_per_page_all(), pattern);
     auto* p = full.data();
     for (int i=0; i<FULL_LAYERS; ++i) {
@@ -850,4 +902,6 @@ int run_cases() {
 }
 } // namespace
 
+#if !defined(RDNA4_BATCH_REPLAY) && !defined(RDNA4_KV_REPLAY)
 int main() { return run_cases(); }
+#endif

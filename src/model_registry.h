@@ -58,6 +58,7 @@ struct ServerConfig {
   std::string host = "127.0.0.1";
   int port = 8090;
   bool lazy_load = false;
+  int max_slots = 1;
 };
 
 struct KvCacheConfig {
@@ -83,6 +84,7 @@ struct AppCliOverrides {
   std::optional<std::string> host;
   std::optional<int> port;
   std::optional<bool> lazy_load;
+  std::optional<int> max_slots;
   std::optional<std::string> kv_cache_dir;
   std::optional<int> kv_cache_mib;
   std::optional<int> context_cache_mib;
@@ -106,7 +108,7 @@ AppConfig load_app_config(const std::filesystem::path& path, const ModelEntryCon
 ModelRegistryConfig load_models_config(const std::string& path,
                                        const ModelEntryConfig& defaults = {});
 
-/// Owns one backend session and serializes access until each request finishes.
+/// Owns one session. A batch of same-model requests shares one registry pin.
 class ModelManager {
 public:
   using Loader = std::function<std::unique_ptr<ModelSession>(const ModelEntryConfig&,
@@ -116,6 +118,8 @@ public:
 
   const std::string& default_model_id() const { return registry_.default_model().id; }
   bool preload(std::string& error);
+  ModelLease lease_model(std::string_view id, std::string& error);
+  void unload();
   bool with_model(std::string_view id, const std::function<void(ModelSession&)>& use,
                   std::string& error);
   // The manager must outlive the server using these callbacks.
@@ -129,6 +133,7 @@ private:
   Loader load_;
   std::mutex session_mutex_;
   std::unique_ptr<ModelSession> session_;
+  uint64_t epoch_ = 0;
   std::atomic<const ModelEntryConfig*> active_{nullptr};
 };
 

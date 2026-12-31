@@ -1,6 +1,8 @@
 #pragma once
 
 #include "common.h"
+#include "batch_kv.h"
+#include "batch_views.h"
 #include "gguf_reader.h"
 #include "safetensors.h"
 #include <array>
@@ -119,6 +121,22 @@ struct KVPool {
 
   uint64_t generation = 0; // bumped whenever full_k/full_v are reallocated (invalidates HIP graphs)
 
+  // Absent for the identity-only engine. The active binding always occupies
+  // the original fields above so existing single-lane kernels need no branches.
+  struct Shared {
+    BatchPages pages;
+    SlotDeviceView secondary;
+    std::array<int, FULL_LAYERS * 4> plane_pages{};
+    int bound = 0;
+    explicit Shared(int capacity) : pages(capacity) { plane_pages.fill(capacity); }
+  };
+  std::unique_ptr<Shared> shared;
+  void grow_physical(int pages);
+  void allocate_secondary(bool draft);
+  void free_secondary(bool draft_only = false);
+  void bind(int slot);
+  void upload_map(int slot);
+  SlotDeviceView view(int slot) const;
   void init(int max_ctx_tokens, int initial_tokens = 16384);
   bool ensure_tokens(int needed_tokens); // returns true if pool grew (pointers changed)
   int grow_target_pages(int needed_tokens) const; // pages after the next stepped growth (== cap_pages if none)

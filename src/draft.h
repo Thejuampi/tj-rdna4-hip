@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine.h"
+#include "batch_views.h"
 #include "sample_topk.h"
 #include <array>
 #include <string>
@@ -52,20 +53,26 @@ public:
   void save_kv_to_host(std::vector<std::vector<uint16_t>>& dk, std::vector<std::vector<uint16_t>>& dv) const;
   void restore_kv_from_host(const std::vector<std::vector<uint16_t>>& dk, const std::vector<std::vector<uint16_t>>& dv);
 
+  // The GPU owner drains and invalidates BatchGpu before releasing a binding.
+  void bind_primary(SlotDeviceView& slot) const;
+  bool bind_secondary(SlotDeviceView& slot);
+  void release_secondary();
+
   float* d_feats() const { return d_feats_; }
   bool ready() const { return ready_; }
 
 private:
+  friend class BatchGpu;
   friend struct DraftSweep; // check_decode compares the sequential body on identical captures
   bool load_npz(const std::string& path, std::string* err);
   bool load_gguf(Engine& eng, const std::string& path, std::string* err);
   void upload_mask(const void* row);
   void ensure_graphs(Engine& eng);
   void destroy_graphs();
-  void run_inject_body(Engine& eng, int T);
+  void run_inject_body(Engine& eng, int T, const SlotDeviceView* slot = nullptr, int first = 0);
   bool fast_head(Engine& eng) const;
-  void run_propose_body(Engine& eng, bool tree = false);
-  void run_gguf_kv(Engine& eng, int layer, int T, float* input, bool prepared);
+  void run_propose_body(Engine& eng, bool tree = false, const SlotDeviceView* slot = nullptr);
+  void run_gguf_kv(Engine& eng, int layer, int T, float* input, bool prepared, const SlotDeviceView* slot = nullptr);
   void run_npz_gemm(Engine& eng, const DraftLinear& w, float* out, int T);
   // A null output leaves ordered split planes for the next consumer.
   int run_gguf_linear(Engine& eng, const DraftLinear& w, float* xin, float* out, int T, bool prepared);
@@ -84,6 +91,7 @@ private:
   std::array<DraftLayer, 5> layers_;
   std::array<_Float16*, 5> kvK_{}; // [2064, 1024]
   std::array<_Float16*, 5> kvV_{}; // [2064, 1024]
+  _Float16* secondary_ = nullptr; // one contiguous K/V allocation, owned separately
   float* invf_ = nullptr;
 
   // Scratch buffers

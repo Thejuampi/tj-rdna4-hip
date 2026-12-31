@@ -847,7 +847,13 @@ __device__ __forceinline__ IqHalfScale iq_scale_r16(_Float16 bd, uint32_t s,
                                                    uint32_t lane_scale_ab = 0) {
   if constexpr (ScaleLut) {
     // Select alpha and bias from the same VGPR with packed FMA operand selectors.
+#if defined(__AMDGCN__) || defined(__builtin_amdgcn_permlane16_var)
     auto word = __builtin_amdgcn_permlane16_var(0, lane_scale_ab, s, true, false);
+#else
+    // CPU lane replay has no cross-lane permute. Evaluate the selected lane.
+    (void)lane_scale_ab;
+    auto word = make_lane_scale_ab<QT, true>(s & 15);
+#endif
     half2v ab = __builtin_bit_cast(half2v, word);
     return {{ab[0], ab[0]}, {ab[1], ab[1]}, {bd, bd}};
   }
@@ -866,11 +872,17 @@ __device__ __forceinline__ uint2 nibble_mask(uint32_t n) {
 
 __device__ __forceinline__ vu4 gather_iq_sign_masks(uint8_t signs, uint2 lane_masks) {
   // SRC1[3:0] selects within each 16-lane row.
+#if defined(__AMDGCN__) || defined(__builtin_amdgcn_permlane16_var)
   auto gather = [](uint32_t word, uint32_t selector) {
     return (uint32_t)__builtin_amdgcn_permlane16_var(0, word, selector, true, false);
   };
   return {gather(lane_masks.x, signs), gather(lane_masks.y, signs),
           gather(lane_masks.x, signs >> 4), gather(lane_masks.y, signs >> 4)};
+#else
+  (void)lane_masks;
+  auto lo = nibble_mask(signs & 15), hi = nibble_mask(signs >> 4);
+  return {lo.x, lo.y, hi.x, hi.y};
+#endif
 }
 
 template<bool PerLane>
@@ -1136,7 +1148,9 @@ __device__ __forceinline__ void lane_ib_r16(const uint16_t* g, const LaneBlock& 
         for (int k = 0; k < 2; ++k) {
           uint32_t bytes = codes[k];
           // Keep the shared byte mask intact for four V_CVT_F32_UBYTEs.
-          asm("" : "+v"(bytes));
+#if defined(__AMDGCN__)
+          __asm__("" : "+v"(bytes));
+#endif
           #pragma unroll
           for (int i = 0; i < 4; ++i)
             w[4 * k + i] = dl * (float)(uint8_t)(bytes >> (8 * i)) - ml;
@@ -2738,6 +2752,9 @@ __device__ __forceinline__ void pre64_tail(const _Float16* xh, const uint8_t* w,
 template <int QT, Pre64Out Mode>
 __device__ __forceinline__ void ggml_gemm_pre64_fused(const _Float16* xh, const uint8_t* w, _Float16* y,
                                                      int rows, int K, const float* other) {
+#if defined(__AMDGCN__)
+  // The CPU fiber replay executes one complete 64-row block at a time.
+  // Only a device grid can dispatch the subdivided tail and end its waves.
   if constexpr (Mode == Pre64Out::SiluPack && pre64_pipeline<QT>) {
     if (gridDim.x == 320 && blockIdx.x >= 304 && rows == 3 * H_DIM && K == H_DIM) {
       pre64_tail<QT, true, Mode>(xh, w, y, K, other);
@@ -2745,6 +2762,7 @@ __device__ __forceinline__ void ggml_gemm_pre64_fused(const _Float16* xh, const 
       return;
     }
   }
+#endif
   if constexpr (pre64_four_wave<QT>)
     ggml_gemm_pre64_four_wave<QT, Mode>(xh, w, y, rows, K, other);
   else
@@ -2756,6 +2774,7 @@ __device__ __forceinline__ void ggml_gemm_pre64_fused(const _Float16* xh, const 
 template <int QT>
 __device__ __forceinline__ void ggml_gemm_pre64_plain(const _Float16* xh, const uint8_t* w,
                                                      float* y, int rows, int K) {
+#if defined(__AMDGCN__)
   if constexpr (pre64_pipeline<QT>) {
     // Predicate order matters for gfx1201 scheduling. Broadcast only for
     // IQ4_XS to preserve both full-tile loops' instruction sequences.
@@ -2776,6 +2795,7 @@ __device__ __forceinline__ void ggml_gemm_pre64_plain(const _Float16* xh, const 
       return;
     }
   }
+#endif
   if constexpr (pre64_four_wave<QT>) {
     ggml_gemm_pre64_four_wave<QT>(xh, w, y, rows, K);
     return;

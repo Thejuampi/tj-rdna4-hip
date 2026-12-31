@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <stdexcept>
 
 namespace rdna4 {
 
@@ -39,9 +40,18 @@ inline bool is_full_layer(int li) { return (li % 4) == 3; }
 inline int full_layer_idx(int li) { return li >> 2; }            // 0..12
 inline int slide_layer_idx(int li) { return li - (li >> 2); }      // 0..38
 
+// Only the owner thread inside a recoverable operation changes policy.
+inline thread_local bool recover_hip = false;
+struct RecoverHip {
+  bool prior = recover_hip;
+  RecoverHip() { recover_hip = true; }
+  ~RecoverHip() { recover_hip = prior; }
+};
+
 #define CK_HIP(expr) do { \
   hipError_t _e = (expr); \
   if (_e != hipSuccess) { \
+    if (::rdna4::recover_hip) throw std::runtime_error(std::string(#expr) + ": " + hipGetErrorString(_e)); \
     std::fprintf(stderr, "[HIP ERROR] %d (%s) at %s:%d: %s\n", \
                  (int)_e, hipGetErrorString(_e), __FILE__, __LINE__, #expr); \
     std::exit(1); \
@@ -65,6 +75,7 @@ struct MemStats {
   uint8_t adapter_luid[8] = {};
   uint32_t adapter_node_mask = 0;
   bool luid_ok = false;
+  bool hip_luid_matched = false;
 };
 
 MemStats query_mem_stats();

@@ -6,6 +6,10 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <condition_variable>
+#include <list>
+#include <mutex>
+#include <thread>
 #include <stdexcept>
 #include <unordered_map>
 #if defined(__SHA__) || defined(__SSE4_2__)
@@ -709,6 +713,71 @@ struct Store {
   }
 };
 } // namespace disk_kv
+
+struct DiskKVCache::Worker {
+  struct Job {
+    std::shared_ptr<Lookup> read;
+    std::vector<int> prompt;
+    int floor = 0;
+    bool draft = false, cold = false;
+    PrefixSnapshot write;
+  };
+  DiskKVCache& cache;
+  std::mutex mutex;
+  std::condition_variable changed;
+  std::list<Job> queue;
+  bool stopping = false;
+  std::thread thread;
+  explicit Worker(DiskKVCache& c) : cache(c), thread([this] {
+    for (;;) {
+      Job job;
+      {
+        std::unique_lock lock(mutex);
+        changed.wait(lock, [&] { return stopping || !queue.empty(); });
+        if (queue.empty()) return;
+        job = std::move(queue.front());
+        queue.pop_front();
+        changed.notify_one();
+      }
+      if (job.read) {
+        if (job.read.use_count() == 1) continue; // cancelled before lookup
+        auto& r = *job.read;
+        r.snapshot = cache.load(job.prompt, job.floor, job.draft, &r.bytes, job.cold);
+        r.ready.store(true);
+        r.ready.notify_all();
+      } else cache.save(job.write);
+    }
+  }) {}
+  ~Worker() {
+    { std::lock_guard lock(mutex); stopping = true; }
+    changed.notify_one();
+    thread.join();
+  }
+  void submit(Job job) {
+    std::unique_lock lock(mutex);
+    // Bound detached buffers even under sustained write-back pressure.
+    changed.wait(lock, [&] { return queue.size() < 2; });
+    queue.push_back(std::move(job));
+    changed.notify_one();
+  }
+};
+
+std::shared_ptr<DiskKVCache::Lookup> DiskKVCache::lookup_async(
+    std::vector<int> prompt, int floor, bool draft, bool cold) {
+  if (!worker_) worker_ = std::make_unique<Worker>(*this);
+  auto result = std::make_shared<Lookup>();
+  worker_->submit({result, std::move(prompt), floor, draft, cold, {}});
+  return result;
+}
+
+void DiskKVCache::save_async(PrefixSnapshot snapshot) {
+  if (!worker_) worker_ = std::make_unique<Worker>(*this);
+  Worker::Job job;
+  job.write = std::move(snapshot);
+  worker_->submit(std::move(job));
+}
+
+void DiskKVCache::drain_io() { worker_.reset(); }
 
 DiskKVCache::DiskKVCache() : impl_(std::make_unique<disk_kv::Store>()) {}
 DiskKVCache::~DiskKVCache() = default;

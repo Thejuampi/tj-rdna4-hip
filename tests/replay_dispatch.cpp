@@ -54,6 +54,10 @@ using Trace = std::vector<Launch>;
 Trace trace, capture;
 bool capturing = false;
 int replays = 0;
+#ifdef REPLAY_BATCH2
+int captures = 0;
+bool fail_capture = false;
+#endif
 #ifndef REPLAY_V090
 rdna4::InjectBindings expected_kv{};
 int copies = 0, syncs = 0;
@@ -76,6 +80,37 @@ const void* pointer(void* arg) {
 
 hipError_t record(const char* name, int gx, int gy, int gz, int bx, void** args) {
   Launch l{name, gx, gy, gz, bx};
+#ifdef REPLAY_BATCH2
+  if (l.name.starts_with("batch2_qk_write")) {
+    bool full = l.name.ends_with("_q8");
+    CHECK(gx == 32*34 && bx == 128);
+    l.buffer = pointer(args[full ? 7 : 3]);
+    l.side = pointer(args[full ? 8 : 5]);
+    l.dst = pointer(args[full ? 9 : 8]);
+    if (!full) { l.weight = pointer(args[4]); l.gains = pointer(args[6]); }
+  }
+  if (l.name.find("_attn_ver16_") != std::string::npos) {
+    l.weight = pointer(args[l.name.ends_with("_q8") ? 5 : 1]);
+    l.gains = pointer(args[2]);
+  }
+  if (l.name == "tree_commit") {
+    auto& c = *static_cast<VerifyCache*>(args[0]);
+    l.buffer = c.slide_k; l.side = c.features; l.dst = c.pages[12];
+    l.rows = *static_cast<int*>(args[3]); l.k = *static_cast<int*>(args[1]);
+    l.rank = int(*static_cast<uint64_t*>(args[2]) & 255);
+  }
+  if (l.name == "capture_feat") {
+    l.dst = pointer(args[1]); l.rows = *static_cast<int*>(args[2]);
+  }
+  if (l.name == "draft_qkv_finish" || l.name == "draft_att_half") {
+    bool finish = l.name == "draft_qkv_finish";
+    l.weight = pointer(args[finish ? 5 : 1]); l.gains = pointer(args[finish ? 6 : 2]);
+    l.side = pointer(args[finish ? 7 : 4]); l.dst = pointer(args[finish ? 4 : 3]);
+  }
+  if (l.name == "draft_sum_conv_add" || l.name == "draft_conv_half") {
+    l.buffer = pointer(args[0]); l.side = pointer(args[1]); l.dst = pointer(args[3]);
+  }
+#endif
 #ifndef REPLAY_V090
   if (l.name == "f32_to_f16_plain" || l.name.starts_with("sample_top128_")) {
     l.buffer = pointer(args[0]);
@@ -192,6 +227,10 @@ hipError_t record(const char* name, int gx, int gy, int gz, int bx, void** args)
 
 hipError_t begin_capture() {
   CHECK(!capturing);
+#ifdef REPLAY_BATCH2
+  if (fail_capture) return hipErrorOutOfMemory;
+  ++captures;
+#endif
   capture.clear();
   capturing = true;
   return hipSuccess;
@@ -235,7 +274,12 @@ hipError_t copy_upload(void* dst, const void* src, size_t bytes, hipMemcpyKind k
 #define hipModuleLoad(...) hipSuccess
 // Engine::launch_kernel receives the name before HIP would resolve a handle.
 #define hipModuleLaunchKernel(...) record(name, gx, gy, gz, bx, args)
+#ifdef REPLAY_BATCH2
+hipError_t resolve_symbol() { CHECK(!capturing); return hipSuccess; }
+#define hipModuleGetFunction(...) resolve_symbol()
+#else
 #define hipModuleGetFunction(...) hipSuccess
+#endif
 #define hipMemsetAsync(...) hipSuccess
 #define hipStreamBeginCapture(...) begin_capture()
 #define hipStreamEndCapture(st, g) end_capture(g)
@@ -243,7 +287,11 @@ hipError_t copy_upload(void* dst, const void* src, size_t bytes, hipMemcpyKind k
 #define hipGraphLaunch(exec, st) replay(exec)
 #define hipGraphExecDestroy(exec) (delete reinterpret_cast<Trace*>(exec), hipSuccess)
 #define hipGraphDestroy(...) hipSuccess
+#ifdef REPLAY_BATCH2
+#define hipMemcpyAsync(dst, src, bytes, kind, st) (std::memcpy(dst, src, bytes), hipSuccess)
+#else
 #define hipMemcpyAsync(...) hipSuccess
+#endif
 #define hipStreamSynchronize(...) hipSuccess
 #define hipEventSynchronize(...) hipSuccess
 #define hipEventElapsedTime(...) hipSuccess
@@ -260,7 +308,15 @@ hipError_t copy_upload(void* dst, const void* src, size_t bytes, hipMemcpyKind k
 #define hipMemcpyAsync(dst, src, bytes, kind, st) draft_copy(dst, src, bytes, kind)
 #define hipStreamSynchronize(...) (++syncs, hipSuccess)
 #endif
+#ifdef REPLAY_BATCH2
+#define hipMemset(dst, value, bytes) (std::memset(dst, value, bytes), hipSuccess)
+#undef hipMemcpyAsync
+#define hipMemcpyAsync(dst, src, bytes, kind, st) (std::memcpy(dst, src, bytes), hipSuccess)
+#endif
 #include "draft.cpp"
+#ifdef REPLAY_BATCH2
+#include "batch_gpu.inl"
+#endif
 
 using namespace rdna4;
 int count(std::string_view prefix) {
@@ -1265,7 +1321,9 @@ int run(int argc, char** argv) {
 }
 } // namespace
 
+#ifndef REPLAY_BATCH2
 int main(int argc, char** argv) {
   try { return run(argc, argv); }
   catch (const std::exception& e) { std::fprintf(stderr, "FAIL %s\n", e.what()); return 1; }
 }
+#endif

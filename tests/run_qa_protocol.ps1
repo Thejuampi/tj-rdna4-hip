@@ -14,7 +14,7 @@ $Tokenizer = (Resolve-Path -LiteralPath $Tokenizer).Path
 $compiler = Join-Path $Rocm 'lib\llvm\bin\clang++.exe'
 if ($env:RDNA4_HOST_CXX) { $compiler = $env:RDNA4_HOST_CXX }
 $exe = Join-Path $build 'test_qa_protocol.exe'
-$files = @('tests\test_qa_protocol.cpp', 'tests\test_server_hardening.cpp', 'src\server.cpp', 'src\chat_template.cpp',
+$files = @('tests\test_qa_protocol.cpp', 'tests\test_server_hardening.cpp', 'src\server.cpp', 'src\chat_turn.cpp', 'src\batch_scheduler.cpp', 'src\chat_template.cpp',
            'src\sampler.cpp', 'src\tokenizer.cpp') | ForEach-Object { Join-Path $root $_ }
 $savedTemp, $savedTmp = $env:TEMP, $env:TMP
 try {

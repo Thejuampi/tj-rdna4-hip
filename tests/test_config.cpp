@@ -72,6 +72,7 @@ void discovery_and_legacy(const Fixture& f) {
     f.write(std::string(bom) + legacy);
     CHECK(discover_models_config(f.dir) == f.file);
     auto app = load_app_config(f.file);
+    CHECK(app.server.max_slots == 1);
     CHECK(app.server.host == "127.0.0.1" && app.server.port == 8090 && !app.server.lazy_load);
     CHECK(app.kv_cache.directory.empty() && app.kv_cache.max_mib == 8192 && app.kv_cache.context_cache_mib == 2304);
     CHECK(app.sampling.spec_sample == SpecSample::Wmma && app.sampling.reasoning_effort == "high");
@@ -94,7 +95,7 @@ void discovery_and_legacy(const Fixture& f) {
 }
 
 constexpr auto full = R"({
-  "server":{"host":"localhost","port":65535,"lazy_load":false},
+  "server":{"max_slots":2,"host":"localhost","port":65535,"lazy_load":false},
   "kv_cache":{"directory":"data/\u7f13\u5b58/kv","max_mib":512,"context_cache_mib":128},
   "sampling":{"temperature":0.7,"top_p":0.85,"min_p":0.1,"top_k":48,
               "repetition_penalty":1.2,"frequency_penalty":-0.1,"presence_penalty":0.4,
@@ -108,6 +109,12 @@ constexpr auto full = R"({
 void precedence(const Fixture& f) {
   f.write(full);
   auto app = load_app_config(f.file);
+  CHECK(app.server.max_slots == 2);
+  CHECK(load_app_config(f.file, {}, flags({"--max-slots","1"})).server.max_slots == 1);
+  auto slots = json::parse(full);
+  slots.get("server")->set("max_slots", 1);
+  CHECK(resolve_app_config({}, {}, &slots).server.max_slots == 1);
+  CHECK(resolve_app_config({}, flags({"--max-slots","2"}), &slots).server.max_slots == 2);
   CHECK(app.server.host == "localhost" && app.server.port == 65535 && !app.server.lazy_load);
   CHECK(app.kv_cache.directory == f.dir / u8"data/\u7f13\u5b58/kv");
   CHECK(app.kv_cache.max_mib == 512 && app.kv_cache.context_cache_mib == 128);
@@ -212,6 +219,8 @@ void invalid_json(const Fixture& f) {
     {"server.host", "null"}, {"server.host", R"("")"}, {"server.host", R"("my host")"},
     {"server.host", R"("x\t")"}, {"server.host", R"("\u007f")"}, {"server.host", R"("x\u0000y")"},
     {"server.host", R"("x\u009fy")"}, {"server.host", R"("x\u00a0y")"}, {"server.host", R"("x\u2003y")"},
+    {"server.max_slots","0"}, {"server.max_slots","3"}, {"server.max_slots",R"("2")"},
+    {"server.max_slots","2.0"}, {"server.max_slots","true"}, {"server.max_slots","null"},
     {"server.port","0"}, {"server.port","65536"}, {"server.port","-1"}, {"server.port","1.5"},
     {"server.port",R"("8090")"}, {"server.lazy_load","1"},
     {"kv_cache.enabled","0"}, {"kv_cache.directory","false"}, {"kv_cache.directory",R"("bad\u0000dir")"},
@@ -226,7 +235,7 @@ void invalid_json(const Fixture& f) {
     {"sampling.presence_penalty","false"}, {"sampling.seed","-1"}, {"sampling.seed","null"},
     {"sampling.seed","2.5"}
   };
-  auto cli = flags({"--port","1234","--kv-cache-dir","cli","--default-temp","0.2"});
+  auto cli = flags({"--max-slots","2","--port","1234","--kv-cache-dir","cli","--default-temp","0.2"});
   for (auto [field, value] : bad) {
     std::string name(field);
     auto dot = name.find('.');
@@ -262,6 +271,9 @@ void invalid_json(const Fixture& f) {
 }
 
 void invalid_flags() {
+  for (auto value : {"0","-1","3","2.0","02","1junk",""}) {
+    rejects("--max-slots", [&] { flags({"--max-slots", value}); });
+  }
   for (auto value : {"0","-1","65536","10.5","123abc","2147483648",""}) {
     rejects("--port", [&] { flags({"--port", value}); });
   }

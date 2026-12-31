@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.h"
+#include "batch_api.h"
 #include "disk_kv_cache.h"
 #include "server.h"
 #include "suffix_draft.h"
@@ -18,6 +19,9 @@
 namespace rdna4 {
 
 class DFlashDraft;
+class BatchGpu;
+class EngineBatchBackend;
+struct SequenceState;
 
 struct EngineConfig {
   std::string model_dir = R"(G:\models\Muse-Glimmer-1.5-30B)";
@@ -38,6 +42,7 @@ struct EngineConfig {
   std::string kv_cache_dir; // empty disables all persistent cache I/O
   int kv_cache_mib = 8192;
   bool conditional_tree = true; // conditional Tree16 scoring in --spec-sample=reject
+  int max_slots = 1;
 };
 
 class Engine {
@@ -92,6 +97,7 @@ public:
   };
   std::vector<int> generate_greedy(const std::vector<int>& prompt, int max_new, GenStats* stats = nullptr);
   GenResult generate(const GenRequest& req);
+  BatchBackend* batch_backend() noexcept { return batch_.get(); }
   void set_use_spec(bool on) { cfg_.use_spec = on; }
   void clear_prefix_ckpt();
   DFlashDraft* draft() const { return draft_.get(); }
@@ -140,6 +146,20 @@ public:
   };
 
 private:
+  friend class BatchGpu;
+  friend class EngineBatchBackend;
+  friend struct SequenceState;
+  std::unique_ptr<BatchBackend> batch_;
+  void init_batch();
+  SequenceState* running_ = nullptr;
+  void yield_transfer();
+  void evict_for(size_t bytes);
+  template<bool Batch> GenResult generate_impl(const GenRequest&, SequenceState*);
+
+  // BatchGpu supplies the two kernel ABIs. We own the shared V32 projections,
+  // the delta chain, per-half attention/merge and the feature taps.
+  using PairWriter = void (*)(Engine&, const PairInput&, int layer);
+  void run_forward_pair(const PairInput& input, PairWriter writer);
   bool init_resources(std::string* err);
   void launch_timed(int bucket, const char* name, int gx, int gy, int gz, int bx, void** args);
   void alloc_workspace() { workspace_layout(cfg_.max_t, weights_.is_gguf, true); }
@@ -147,7 +167,9 @@ private:
   void free_workspace();
   void submit_prefill(int slot, int pos0, int T);
   void run_forward_body(int T, bool with_head, bool tree = false);
-  template<bool Patched> void run_forward_impl(int T, bool with_head, bool tree);
+  template<bool Patched, bool Paired = false>
+  void run_forward_impl(int T, bool with_head, bool tree, const PairInput* pair = nullptr,
+                        PairWriter writer = nullptr);
   struct DeviceDelta;
   std::unique_ptr<DeviceDelta> delta_;
   bool load_weight_delta(std::string* err);

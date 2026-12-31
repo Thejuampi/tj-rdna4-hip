@@ -80,8 +80,14 @@ delta_isa = build / 'weight_delta.isa'
 main_hsaco = build / 'rdna4_kernels.hsaco'
 delta_hsaco = build / 'weight_delta.hsaco'
 module = main_hsaco.read_bytes()
+paired = (b'batch2_qk_write_slide', b'batch2_qk_write_q8', b'draft_bf16_conv_pair',
+          b'draft_qkv32_pair', b'draft_out32_pair', b'draft_pick_final_pair', b'draft_gate_up32_pair', b'draft_head_iq4_xs_pair')
 with tempfile.TemporaryDirectory(dir=build) as tmp:
     path = Path(tmp) / 'main.hsaco'
+    for symbol in paired:
+        path.write_bytes(module.replace(symbol, symbol[:-1] + b'X'))
+        result = subprocess.run([auditor, path], capture_output=True)
+        assert result.returncode == 1 and b'missing mandatory paired kernel' in result.stderr
     for symbol in (b'draft_inject_kv16', b'draft_inject_finish'):
         # Rename every reference together so the ELF remains internally valid.
         path.write_bytes(module.replace(symbol, symbol[:-1] + b'X'))
@@ -90,7 +96,7 @@ with tempfile.TemporaryDirectory(dir=build) as tmp:
     path.write_bytes(module.replace(b'draft_inject_kv16', b'other_inject_kv16'))
     result = subprocess.run([auditor, path], capture_output=True)
     assert result.returncode == 1 and b'unexpected main or draft kernel count' in result.stderr
-print('PASS mandatory injection symbols and exact draft kernel count')
+print('PASS mandatory paired and injection symbols and exact draft kernel count')
 if main_isa.exists() or delta_isa.exists():
     main = main_isa.read_bytes()
     delta = delta_isa.read_bytes()
@@ -105,7 +111,7 @@ if main_isa.exists() or delta_isa.exists():
             if result.returncode != 1 or reason not in result.stderr:
                 raise RuntimeError(f'{reason!r}: {result.returncode}: {result.stderr!r}')
 
-        hot = (b'raw_input_full', b'rms_norm', b'sig_mul_f16', b'sig_mul_f16_packed256',
+        hot = (*paired, b'raw_input_full', b'rms_norm', b'sig_mul_f16', b'sig_mul_f16_packed256',
                b'ver16_qk_write_q8', b'lc_attn_ver16_q8',
                b'lc_attn_ver16_slide', b'ggml_gemm_v16_full_IQ4_XS', b'ggml_gemm_v16_full_IQ3_XXS',
                b'ver16_kv_q8_0', b'raw_pick_final', b'prefill_wmma_full_q8', b'draft_qkv16',

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.h"
+#include "batch_api.h"
 
 #include <cstdint>
 #include <string>
@@ -19,6 +20,32 @@ uint64_t estimate_kv_vram_bytes(int max_ctx);
 uint64_t estimate_gguf_weights_vram_bytes(const std::string& path, uint64_t* load_peak_bytes = nullptr);
 // DFlash weights, KV rings and device workspace. Graph/runtime costs are separate.
 uint64_t estimate_draft_vram_bytes(const std::string& path, int max_t = DEFAULT_MAXT);
+
+inline constexpr uint64_t kBatchLocalReserve = 328ull << 20;
+inline constexpr uint64_t kBatchNonLocalReserve = 4ull << 20;
+inline constexpr uint64_t kBatchRuntimeAllowance = 64ull << 20;
+
+struct BatchBudget {
+  int max_ctx = DEFAULT_MAX_CTX;
+  int capacity = 0;
+  int peer_pages = 0;
+  uint64_t peer_end = 0;
+  bool peer_exclusive = false;
+  bool need_secondary = false;
+  bool draft = false;
+  uint64_t pending_local = 0;
+  uint64_t pending_nonlocal = 0;
+};
+
+struct TurnPlan {
+  AdmitStatus status = AdmitStatus::Rejected;
+  int end = 0; // logical horizon, before speculative slack
+  int pages = 0, target = 0;
+  uint64_t growth = 0, resize_peak = 0, rings = 0, tables = 0, additional = 0;
+};
+TurnPlan plan_turn(const MemStats&, const BatchBudget&, const TurnDemand&);
+bool batch_resident(const MemStats&, bool concurrent, uint64_t extra = 0,
+                    uint64_t pending_nonlocal = 0);
 
 struct AdmissionRequest {
   std::string model_id;

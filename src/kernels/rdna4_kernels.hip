@@ -2474,3 +2474,5 @@ gemm_q4_i8_r128_f16(const int8_t* __restrict__ qa,
 #include "prefill_fused.hip"
 #include "raw_decode.hip"
 #include "draft_fast.hip"
+#include "batch2_verify.hip"
+#include "draft_pair.hip"

@@ -294,6 +294,10 @@ bool AppCliOverrides::parse_option(std::string_view flag, const std::function<st
   } else if (flag == "--port") {
     port = cli_number<int>(flag, next());
     if (*port < 1 || *port > 65535) throw std::invalid_argument("--port must be in [1, 65535]");
+  } else if (flag == "--max-slots") {
+    const auto value = next();
+    if (value != "1" && value != "2") throw std::invalid_argument("--max-slots must be 1 or 2");
+    max_slots = value == "2" ? 2 : 1;
   } else if (flag == "--lazy-load") {
     lazy_load = true;
   } else if (flag == "--kv-cache-dir") {
@@ -349,12 +353,13 @@ AppConfig resolve_app_config(ModelEntryConfig defaults, const AppCliOverrides& c
       throw std::invalid_argument(std::string(name) + "." + e.what());
     }
   };
-  section("server", {"host", "port", "lazy_load"}, [&](const json::Value& obj) {
+  section("server", {"host", "port", "lazy_load", "max_slots"}, [&](const json::Value& obj) {
     if (obj.contains("host")) {
       server.host = string_field(obj, "host");
       validate_host(server.host, "host");
     }
     server.port = integer_field(obj, "port", server.port, 1, 65535);
+    server.max_slots = integer_field(obj, "max_slots", server.max_slots, 1, 2);
     server.lazy_load = bool_field(obj, "lazy_load", server.lazy_load);
   });
   section("kv_cache", {"enabled", "directory", "max_mib", "context_cache_mib"}, [&](const json::Value& obj) {
@@ -382,6 +387,7 @@ AppConfig resolve_app_config(ModelEntryConfig defaults, const AppCliOverrides& c
   // Validate JSON settings before applying overrides, even for shadowed fields.
   if (cli.host) server.host = *cli.host;
   if (cli.port) server.port = *cli.port;
+  if (cli.max_slots) server.max_slots = *cli.max_slots;
   if (cli.lazy_load) server.lazy_load = *cli.lazy_load;
   if (cli.kv_cache_dir) cache.directory = *cli.kv_cache_dir;
   if (cli.kv_cache_mib) cache.max_mib = *cli.kv_cache_mib;
@@ -450,8 +456,28 @@ bool ModelManager::activate(const ModelEntryConfig& entry, std::string& error) {
     error = "Could not load model '" + entry.id + "'" + (load_error.empty() ? "" : ": " + load_error);
     return false;
   }
+  ++epoch_;
   active_.store(&entry);
   return true;
+}
+
+ModelLease ModelManager::lease_model(std::string_view id, std::string& error) {
+  const auto* entry = registry_.find(id);
+  if (!entry) {
+    error = "Model '" + std::string(id) + "' not found";
+    return {};
+  }
+  auto lock = std::make_shared<std::unique_lock<std::mutex>>(session_mutex_);
+  if (!activate(*entry, error)) return {};
+  // Alias the shared lock. No second session can be activated until the
+  // scheduler has drained the backend and dropped every reference to it.
+  return {std::shared_ptr<ModelSession>(std::move(lock), session_.get()), epoch_};
+}
+
+void ModelManager::unload() {
+  std::lock_guard lock(session_mutex_);
+  active_.store(nullptr);
+  session_.reset();
 }
 
 bool ModelManager::preload(std::string& error) {
@@ -489,6 +515,10 @@ ServerCallbacks ModelManager::server_callbacks() {
   callbacks.with_model = [this](std::string_view id, const auto& use, std::string& error) {
     return with_model(id, use, error);
   };
+  callbacks.lease_model = [this](std::string_view id, std::string& error) {
+    return lease_model(id, error);
+  };
+  callbacks.unload_model = [this] { unload(); };
   callbacks.active_model = [this] {
     const auto* entry = active_.load();
     return entry ? entry->id : std::string{};

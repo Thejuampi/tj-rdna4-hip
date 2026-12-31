@@ -9,6 +9,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace rdna4 {
@@ -86,6 +87,8 @@ struct RegisteredModelInfo {
   uint64_t max_image_bytes = 16777216;
 };
 
+class BatchBackend;
+
 /// The tokenizer and inference functions of one loaded model.
 class ModelSession {
 public:
@@ -93,6 +96,9 @@ public:
   virtual std::vector<int> encode(const std::string& text, bool add_bos) const = 0;
   virtual std::string decode(const std::vector<int>& ids, bool skip_special) const = 0;
   virtual GenResult generate(GenRequest req) = 0;
+  virtual BatchBackend* batch_backend() noexcept { return nullptr; }
+  // Async backends signal cache/budget readiness after Wait or StepKind::Waiting.
+  virtual void set_batch_wakeup(std::function<void()>) {}
   virtual bool has_projector() const { return false; }
   virtual std::string media_marker() const { return "<__media__>"; }
   virtual bool prepare_multimodal(const RenderedPrompt&, const std::vector<MultimodalImageInput>&,
@@ -101,6 +107,26 @@ public:
     is_client_error = true;
     return false;
   }
+};
+
+// A pin is shared only by the owner thread and its active turns. The final
+// lease releases the registry lock on that same thread.
+class ModelLease {
+public:
+  ModelLease() = default;
+  ModelLease(std::shared_ptr<ModelSession> pin, uint64_t epoch, uint64_t request = 0)
+      : session_(std::move(pin)), epoch_(epoch), request_(request) {}
+  ModelLease(ModelLease&&) noexcept = default;
+  ModelLease& operator=(ModelLease&&) noexcept = default;
+  ModelLease for_request(uint64_t request) const { return {session_, epoch_, request}; }
+  ModelSession& session() const { return *session_; }
+  uint64_t epoch() const { return epoch_; }
+  uint64_t request_id() const { return request_; }
+  explicit operator bool() const { return bool(session_); }
+
+private:
+  std::shared_ptr<ModelSession> session_;
+  uint64_t epoch_ = 0, request_ = 0;
 };
 
 struct ServerCallbacks {
@@ -119,6 +145,11 @@ struct ServerCallbacks {
   size_t max_workers = 16;
   // Called once, outside the gate mutex, when a request first finds the engine busy.
   std::function<void()> on_queued;
+  int max_slots = 1;
+  // Optional for embedders that provide only the original scoped with_model.
+  std::function<ModelLease(std::string_view, std::string&)> lease_model;
+  std::function<void()> unload_model;
+  std::string preload_model;
 };
 
 struct ChatStream {

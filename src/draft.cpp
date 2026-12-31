@@ -362,8 +362,39 @@ void DFlashDraft::destroy_graphs() {
   destroy(graph_inject_max_);
 }
 
+void DFlashDraft::bind_primary(SlotDeviceView& slot) const {
+  slot.draft_k = kvK_;
+  slot.draft_v = kvV_;
+}
+
+bool DFlashDraft::bind_secondary(SlotDeviceView& slot) {
+  if (!ready_) return false;
+  constexpr size_t plane = 2064ull * 1024;
+  constexpr size_t bytes = 10 * plane * sizeof(_Float16);
+  static_assert(bytes == 42270720);
+  if (!secondary_) {
+    void* ptr = nullptr;
+    if (hipMalloc(&ptr, bytes) != hipSuccess) return false;
+    if (hipMemset(ptr, 0, bytes) != hipSuccess) {
+      (void)hipFree(ptr);
+      return false;
+    }
+    secondary_ = static_cast<_Float16*>(ptr);
+  }
+  for (int i = 0; i < 5; ++i) {
+    slot.draft_k[i] = secondary_ + i*plane;
+    slot.draft_v[i] = secondary_ + (5+i)*plane;
+  }
+  return true;
+}
+
+void DFlashDraft::release_secondary() {
+  if (secondary_) (void)hipFree(std::exchange(secondary_, nullptr));
+}
+
 void DFlashDraft::free_all() {
   destroy_graphs();
+  release_secondary();
   for (void* p : gpu_allocs_) { if (p) (void)hipFree(p); }
   gpu_allocs_.clear();
   for (int s = 0; s < 2; s++) {
@@ -471,20 +502,24 @@ void DFlashDraft::run_rms(Engine& eng, float* x, float* w, float* y, int T) {
 
 // Injection writes the exact T rows starting at *d_pos_.
 // Consume K before V reuses d_part_. Both read the same encoder/conv input.
-void DFlashDraft::run_gguf_kv(Engine& eng, int i, int T, float* input, bool prepared) {
+void DFlashDraft::run_gguf_kv(Engine& eng, int i, int T, float* input, bool prepared, const SlotDeviceView* slot) {
+  auto keys = slot ? slot->draft_k : kvK_;
+  auto values = slot ? slot->draft_v : kvV_;
   auto& L = layers_[i];
   int h8 = 8;
   float* no_q = nullptr;
   int sk = run_gguf_linear(eng, L.k, input, nullptr, T, prepared);
-  void* ak[] = {&d_part_, &L.attn_k_norm, &invf_, &no_q, &kvK_[i], &d_pos_, &h8, &sk};
+  void* ak[] = {&d_part_, &L.attn_k_norm, &invf_, &no_q, &keys[i], &d_pos_, &h8, &sk};
   eng.launch_kernel("draft_sum_rope", T * 8, 1, 1, 128, ak);
   int sv = run_gguf_linear(eng, L.v, input, nullptr, T, true);
-  void* av[] = {&d_part_, &kvV_[i], &d_pos_, &sv};
+  void* av[] = {&d_part_, &values[i], &d_pos_, &sv};
   eng.launch_kernel("draft_sum_store", T * 4, 1, 1, 256, av);
 }
 
-void DFlashDraft::run_inject_body(Engine& eng, int T) {
-  run_lin(eng, fc_, d_feats_, d_denc_, T);
+void DFlashDraft::run_inject_body(Engine& eng, int T, const SlotDeviceView* slot, int first) {
+  auto keys = slot ? slot->draft_k : kvK_;
+  auto values = slot ? slot->draft_v : kvV_;
+  run_lin(eng, fc_, first ? d_feats_ + first*5*H : d_feats_, d_denc_, T);
   run_rms(eng, d_denc_, enc_norm_, d_dencn_, T);
   constexpr size_t partial_bytes = 10 * 26 * 16 * 1024 * sizeof(float);
   static_assert(partial_bytes == 256 * 5 * H * sizeof(_Float16) && partial_bytes == 17039360);
@@ -503,7 +538,7 @@ void DFlashDraft::run_inject_body(Engine& eng, int T) {
         int m = first+j, layer = m%5;
         auto& l = layers_[layer];
         b.weight[j] = m < 5 ? l.k.data : l.v.data;
-        b.ring[j] = m < 5 ? kvK_[layer] : kvV_[layer];
+        b.ring[j] = m < 5 ? keys[layer] : values[layer];
         if (m < 5) b.k_norm[j] = l.attn_k_norm;
       }
       void* project[] = {&input, &b, &partial, &T};
@@ -516,7 +551,7 @@ void DFlashDraft::run_inject_body(Engine& eng, int T) {
   // All ten K/V projections share one prepared encoder input. GEMV reads FP32 directly.
   for (int i = 0; i < 5; i++) {
     if (fc_.format == DraftLinear::Q4_K) {
-      run_gguf_kv(eng, i, T, d_dencn_, i != 0);
+      run_gguf_kv(eng, i, T, d_dencn_, i != 0, slot);
       continue;
     }
     DraftLayer& L = layers_[i];
@@ -524,10 +559,10 @@ void DFlashDraft::run_inject_body(Engine& eng, int T) {
     run_lin(eng, L.k, d_dencn_, d_dkraw_, T, i != 0);
     void* ar[] = {&d_dkraw_, &L.attn_k_norm, &invf_, &d_dknI_, &d_pos_, &h8};
     eng.launch_kernel("draft_norm_rope", T * 8, 1, 1, 128, ar);
-    void* ask[] = {&d_dknI_, &kvK_[i], &d_pos_};
+    void* ask[] = {&d_dknI_, &keys[i], &d_pos_};
     eng.launch_kernel("draft_store", T * 4, 1, 1, 256, ask);
     run_lin(eng, L.v, d_dencn_, d_dvraw_, T, true);
-    void* asv[] = {&d_dvraw_, &kvV_[i], &d_pos_};
+    void* asv[] = {&d_dvraw_, &values[i], &d_pos_};
     eng.launch_kernel("draft_store", T * 4, 1, 1, 256, asv);
   }
 }
@@ -538,7 +573,9 @@ bool DFlashDraft::fast_head(Engine& eng) const {
          head.type == GGML_TYPE_IQ4_XS && head.rows == VOCAB && head.K == H;
 }
 
-void DFlashDraft::run_propose_body(Engine& eng, bool tree) {
+void DFlashDraft::run_propose_body(Engine& eng, bool tree, const SlotDeviceView* slot) {
+  auto keys = slot ? slot->draft_k : kvK_;
+  auto values = slot ? slot->draft_v : kvV_;
   const bool gguf = fc_.format == DraftLinear::Q4_K;
   // The teacher's 16-row logits arena is idle until the proposal head.
   // Borrow it for Q8/K26/V26 planes without growing the draft workspace.
@@ -588,7 +625,7 @@ void DFlashDraft::run_propose_body(Engine& eng, bool tree) {
       // Same split boundaries, one grid and one ordered Q/K/V consumer.
       void* ag[] = {&d_half_, &L.q.data, &L.k.data, &L.v.data, &logits};
       eng.launch_kernel("draft_qkv16", 32*8 + 2*8*26, 1, 1, 256, ag);
-      void* af[] = {&logits, &L.attn_q_norm, &L.attn_k_norm, &invf_, &d_dq_, &kvK_[i], &kvV_[i], &d_pos_};
+      void* af[] = {&logits, &L.attn_q_norm, &L.attn_k_norm, &invf_, &d_dq_, &keys[i], &values[i], &d_pos_};
       eng.launch_kernel("draft_qkv_finish", 48, 16, 1, 128, af);
     } else {
       run_lin(eng, L.q, d_du2_, d_dq_, 16);
@@ -597,13 +634,13 @@ void DFlashDraft::run_propose_body(Engine& eng, bool tree) {
       run_lin(eng, L.k, d_du2_, d_dk_, 16);
       void* ark[] = {&d_dk_, &L.attn_k_norm, &invf_, &d_dkn_, &d_pos_, &h8};
       eng.launch_kernel("draft_norm_rope", 16 * 8, 1, 1, 128, ark);
-      void* ask[] = {&d_dkn_, &kvK_[i], &d_pos_};
+      void* ask[] = {&d_dkn_, &keys[i], &d_pos_};
       eng.launch_kernel("draft_store", 64, 1, 1, 256, ask);
       run_lin(eng, L.v, d_du2_, d_dv_, 16);
-      void* asv[] = {&d_dv_, &kvV_[i], &d_pos_};
+      void* asv[] = {&d_dv_, &values[i], &d_pos_};
       eng.launch_kernel("draft_store", 64, 1, 1, 256, asv);
     }
-    void* aat[] = {&d_dq_, &kvK_[i], &kvV_[i], gguf ? (void*)&d_half_ : (void*)&d_da_, &d_pos_};
+    void* aat[] = {&d_dq_, &keys[i], &values[i], gguf ? (void*)&d_half_ : (void*)&d_da_, &d_pos_};
     eng.launch_kernel(gguf ? "draft_att_half" : "draft_att2", gguf ? 256 : 512, 1, 1, 256, aat);
     if (gguf) output_parts(L.o, d_half_);
     else run_lin(eng, L.o, d_da_, d_dout_, 16);

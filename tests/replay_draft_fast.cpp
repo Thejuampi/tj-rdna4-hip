@@ -60,27 +60,28 @@ float cpu_dot(float v) {
 // K16 tile. Check *every* activation fragment against the plain input
 // before using its token-transposed copy for vectorized CPU fma.
 constexpr int max_k = 19968;
-alignas(32) half operands[2][128][max_k], activation[16*max_k];
-float8 columns[max_k][2];
+alignas(32) half operands[2][128][max_k], activation[32*max_k];
+float8 columns[max_k][4];
 int start_k, width;
-bool head, paired;
+bool head, paired, dual;
 int active_rows = 16;
 float8 cpu_wmma(half8 a, half8 b, float8 acc) {
   int t = threadIdx.x & 15, side = (threadIdx.x/16)&1, row = (threadIdx.x/32)*16 + t;
   // The fused gate/up visits both weights for each K256.
-  int matrix = paired ? (call/16)&1 : 0;
-  int k0 = start_k + 16*(paired ? (call/32)*16 + call%16 : call), k = k0 + side*8;
+  int step = dual ? call/2 : call, slot = dual ? call%2 : 0;
+  int matrix = paired ? (step/16)&1 : 0;
+  int k0 = start_k + 16*(paired ? (step/32)*16 + step%16 : step), k = k0 + side*8;
   ++call;
   CHECK(k0+16 <= width);
   if (!pass) {
     std::memcpy(&operands[matrix][row][k], &b, sizeof b);
     return acc;
   }
-  CHECK(!std::memcmp(&a, activation + (head ? max(1,t) : min(t,active_rows-1))*width + k, sizeof a));
+  CHECK(!std::memcmp(&a, activation + 16*slot*width + (head ? max(1,t) : min(t,active_rows-1))*width + k, sizeof a));
   CHECK(!std::memcmp(&b, &operands[matrix][row][k], sizeof b));
   for (int i = k0; i < k0+16; ++i) {
     float8 mul = float(operands[matrix][row][i]);
-    acc = __builtin_elementwise_fma(columns[i][side], mul, acc);
+    acc = __builtin_elementwise_fma(columns[i][slot*2+side], mul, acc);
   }
   return acc;
 }
@@ -109,6 +110,20 @@ namespace r3 { float keep_f32(float v) { return v; } }
 #define __builtin_elementwise_fma half_fma
 #define __builtin_amdgcn_exp2f exp2f
 #define __all(x) (x)
+// Distinct high/residual markers check both BF16 streams and their order.
+using draft_bf16x8 = half8;
+float8 bf16_step(half8 x, half8 w, float8 acc) {
+  int slot = (call/2)%2, u = blockIdx.z*32 + call/4;
+  int lane = threadIdx.x&31, rb = blockIdx.x*8 + (threadIdx.x>>5);
+  for (int i = 0; i < 8; ++i) {
+    same(x[i], half((u*64 + lane + 32*(call%2) + 7*i)%997 + slot*1000));
+    same(w[i], half((rb*416*32 + u*32 + lane + i)%991));
+    acc[i] += float(x[i])+float(w[i]);
+  }
+  ++call;
+  return acc;
+}
+#define __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12 bf16_step
 #include "draft_replay.inc"
 #undef __builtin_elementwise_fma
 
@@ -233,7 +248,7 @@ template<class Launch> void run_tile(int first, int end, Launch launch, bool pri
     for (threadIdx.x = 0; threadIdx.x < 256; ++threadIdx.x) {
       call = 0;
       launch();
-      CHECK(call == (end-first)*16*(paired ? 2 : 1));
+      CHECK(call == (end-first)*16*(paired ? 2 : 1)*(dual ? 2 : 1));
     }
   }
 }
@@ -461,6 +476,21 @@ void pick(Floats& logits, bool edges) {
     for (threadIdx.x = 0; threadIdx.x < 256; ++threadIdx.x)
       draft_pick_final(tmp.data(), ids, values);
   CHECK(ids[0] == -71 && values[0] == guard);
+  // Reverse the second lane's rows so an accidental slot-zero read fails.
+  tmp.resize(30*picks);
+  for (int r = 0; r < 15; ++r)
+    std::copy_n(tmp.data()+r*picks, picks, tmp.data()+(29-r)*picks);
+  int pair_ids[32]{};
+  float pair_values[32]{};
+  pair_ids[0] = pair_ids[16] = -71;
+  for (int s : {0,1}) for (int r = 0; r < 15; ++r) {
+    blockIdx = {r,s,0};
+    for (threadIdx.x = 0; threadIdx.x < 256; ++threadIdx.x)
+      draft_pick_final_pair(tmp.data(), pair_ids, pair_values);
+    same(pair_ids[s*16+r+1], ids[s ? 15-r : r+1]);
+    same(pair_values[s*16+r+1], values[s ? 15-r : r+1]);
+  }
+  CHECK(pair_ids[0] == -71 && pair_ids[16] == -71);
   for (int t = 1; t <= 15; ++t) {
     float best = -INFINITY;
     int id = -1;
@@ -471,6 +501,87 @@ void pick(Floats& logits, bool edges) {
     same(id, ids[t]);
     same(best, values[t]);
   }
+}
+
+void pair_bf16() {
+  std::vector<half8> tiles(2*416*64), w(104*416*32);
+  for (int j = 0; j < int(tiles.size()); ++j)
+    for (int i = 0; i < 8; ++i) tiles[j][i] = (j%(416*64)+7*i)%997 + (j/(416*64))*1000;
+  for (int j = 0; j < int(w.size()); ++j)
+    for (int i = 0; i < 8; ++i) w[j][i] = (j+i)%991;
+  Floats out(13*32*1664, guard);
+  for (int z = 0; z < 13; ++z) for (int x = 0; x < 13; ++x) {
+    blockIdx = {x,0,z};
+    for (threadIdx.x = 0; threadIdx.x < 256; ++threadIdx.x) {
+      call = 0;
+      draft_bf16_conv_pair(tiles.data(), w.data(), out.data());
+      CHECK(call == 128);
+    }
+  }
+  for (int z = 0; z < 13; ++z) for (int i = 0; i < 16*1664; ++i) {
+    int j = z*32*1664+i;
+    CHECK(out[j] > 0 && out[j+16*1664] == out[j]+64000);
+  }
+  std::puts("PASS paired BF16 high/residual order and all 13 split planes");
+}
+
+// Replay each paired launch and both original kernels on distinct operands.
+// The shim checks every WMMA fragment, lane, partition and destination bit.
+void pair_tiles(const GgufFile& draft, const uint16_t* packed, const Halves& a, const Halves& b) {
+  auto* input = reinterpret_cast<const half8*>(activation);
+  auto compare = [&](int K, int first, int end, int stride, bool iq, auto single, auto both) {
+    using Value = decltype(single(input, nullptr));
+    std::vector<Value> ref(2*stride, Value(-7)), got(ref);
+    for (int s : {1,0}) {
+      prepare(s ? b : a, K, iq);
+      run_tile(first, end, [&] { single(input, ref.data()+s*stride); }, iq);
+      if (s) {
+        std::copy_n(activation, 16*K, activation+16*K);
+        for (int k = 0; k < K; ++k) {
+          columns[k][2] = columns[k][0]; columns[k][3] = columns[k][1];
+        }
+      }
+    }
+    dual = true;
+    run_tile(first, end, [&] { both(input, got.data()); }, iq);
+    dual = false;
+    CHECK(!std::memcmp(ref.data(), got.data(), got.size()*sizeof(Value)));
+    CHECK(std::memcmp(ref.data(), ref.data()+stride, stride*sizeof(Value)));
+  };
+  auto get = [&](const char* n) { return repack(draft.require(std::string("blk.0.")+n+".weight")); };
+  auto q = get("attn_q"), k = get("attn_k"), v = get("attn_v");
+  for (int block : {0, 31, 32, 95, 128, 255, 256, 463, 464, 671}) {
+    blockIdx = {block,0,0};
+    auto p = qkv_span(block);
+    compare(H_DIM, p.begin, p.end, 8*nq+52*nk, false,
+      [&](auto x, float* y){ draft_qkv16(x,q.data(),k.data(),v.data(),y); return 0.f; },
+      [&](auto x, float* y){ draft_qkv32_pair(x,q.data(),k.data(),v.data(),y); });
+  }
+  for (int nsb : {16,78}) {
+    auto w = get(nsb == 16 ? "attn_output" : "ffn_down");
+    for (int s = 0; s < 8; ++s) {
+      blockIdx = {s%2 ? 51 : 0,0,s};
+      compare(nsb*256, s*nsb/8, (s+1)*nsb/8, 8*16*H_DIM, false,
+        [&](auto x, float* y){ draft_out16(x,w.data(),y,nsb); return 0.f; },
+        [&](auto x, float* y){ draft_out32_pair(x,w.data(),y,nsb); });
+    }
+  }
+  auto g = get("ffn_gate"), u = get("ffn_up");
+  paired = true;
+  for (int block : {0, 155}) {
+    blockIdx = {block,0,0};
+    compare(H_DIM, 0, 26, 16*19968, false,
+      [&](auto x, half* y){ draft_gate_up16(x,g.data(),u.data(),y); return half{}; },
+      [&](auto x, half* y){ draft_gate_up32_pair(x,g.data(),u.data(),y); });
+  }
+  paired = false;
+  for (int block : {0, vocab/128}) {
+    blockIdx = {block,0,0};
+    compare(H_DIM, 0, 26, 16*vocab, true,
+      [&](auto x, float* y){ draft_head_iq4_xs(x,packed,y); return 0.f; },
+      [&](auto x, float* y){ draft_head_iq4_xs_pair(x,packed,y); });
+  }
+  std::puts("PASS dual QKV, O/down, gate/up and IQ4_XS tiles vs two independent launches");
 }
 
 void vocabulary(const GgufTensor& weights, const uint16_t* packed, const Halves& x, int pos) {
@@ -511,6 +622,8 @@ int main(int argc, char** argv) {
     for (int r = 0; r < draft_fast::vocab; r += 16)
       for (int j = 0; j < 26*68; ++j)
         for (int c = 0; c < 16; ++c) packed[r*26*68+j*16+c] = raw[(r+c)*26*68+j];
+    pair_bf16();
+    pair_tiles(draft, packed.data(), cold, warm);
     vocabulary(w, packed.data(), cold, 0);
     vocabulary(w, packed.data(), warm, 2048);
     return 0;

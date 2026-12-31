@@ -581,28 +581,34 @@ void KVPool::init(int max_ctx_tokens, int initial_tokens) {
 
 int KVPool::grow_target_pages(int needed_tokens) const {
   int need_pages = (needed_tokens + PAGE_TOKENS - 1) / PAGE_TOKENS;
-  if (need_pages <= cap_pages) return cap_pages;
-  // Stepped growth (+16K tok below 32K, then +8K tok): never doubles 1.6 GiB at once.
-  int step_pages = (cap_pages < 128) ? 64 : 32;
-  int new_pages = (cap_pages == 0) ? std::max(64, need_pages) : std::max(need_pages, cap_pages + step_pages);
-  return std::min(new_pages, max_pages);
+  return stepped_pages(cap_pages, need_pages, max_pages);
 }
 
-// Replace one plane at a time to limit transient VRAM. Shrink discards
-// the old prefix after reset, while growth preserves all resident pages.
+// Publish each replacement only after both the copy and initialization
+// succeed. On failure the old capacity is still valid across ALL planes.
+// A retry skips already expanded planes and never recaptures a stale graph.
 static void resize_full_kv(KVPool& pool, int pages, bool preserve) {
+  int plane = 0;
+  bool changed = false;
   auto resize = [&]<class T>(T*& ptr, size_t width) {
-    size_t old = preserve ? pool.cap_pages * PAGE_TOKENS * width : 0;
-    size_t count = pages * PAGE_TOKENS * width;
+    int* actual = pool.shared ? &pool.shared->plane_pages[plane++] : nullptr;
+    if (actual && *actual >= pages && preserve) return;
+    const size_t old = preserve ? size_t(pool.cap_pages) * PAGE_TOKENS * width : 0;
+    const size_t count = size_t(pages) * PAGE_TOKENS * width;
     if (!preserve && ptr) { (void)hipFree(ptr); ptr = nullptr; }
     T* next = nullptr;
     CK_HIP(hipMalloc(reinterpret_cast<void**>(&next), count * sizeof(T)));
-    if (old) {
-      CK_HIP(hipMemcpy(next, ptr, old * sizeof(T), hipMemcpyDeviceToDevice));
-      (void)hipFree(ptr);
+    try {
+      if (old) CK_HIP(hipMemcpy(next, ptr, old * sizeof(T), hipMemcpyDeviceToDevice));
+      CK_HIP(hipMemset(next + old, 0, (count - old) * sizeof(T)));
+    } catch (...) {
+      (void)hipFree(next);
+      throw;
     }
-    CK_HIP(hipMemset(next + old, 0, (count - old) * sizeof(T)));
+    if (!changed) { ++pool.generation; changed = true; }
+    if (ptr) (void)hipFree(ptr);
     ptr = next;
+    if (actual) *actual = pages;
   };
   for (int i = 0; i < FULL_LAYERS; ++i) {
     resize(pool.full_k[i], KV_DIM);
@@ -611,11 +617,12 @@ static void resize_full_kv(KVPool& pool, int pages, bool preserve) {
     resize(pool.full_vs[i], KVH);
   }
   CK_HIP(hipDeviceSynchronize());
+  if (pool.shared) pool.shared->pages.grow(pages);
   pool.cap_pages = pages;
-  ++pool.generation;
 }
 
 bool KVPool::shrink_to(int target_tokens) {
+  if (shared) return false; // never discard another sequence's pages
   int target_pages = std::max(64, (target_tokens + PAGE_TOKENS - 1) / PAGE_TOKENS);
   target_pages = std::min(target_pages, max_pages);
   if (cap_pages <= std::max(128, target_pages * 2)) return false;
@@ -629,6 +636,8 @@ bool KVPool::shrink_to(int target_tokens) {
 
 bool KVPool::ensure_tokens(int needed_tokens) {
   int need_pages = (needed_tokens + PAGE_TOKENS - 1) / PAGE_TOKENS;
+  if (shared && need_pages > int(shared->pages[shared->bound].map.size()))
+    throw std::length_error("KV launch exceeds mapped reservation");
   if (need_pages <= cap_pages) return false;
   if (need_pages > max_pages) {
     std::fprintf(stderr, "KVPool requested %d tokens > max_ctx %d\n", needed_tokens, max_ctx);
@@ -664,7 +673,85 @@ void KVPool::restore_sliding_from_host(const std::vector<uint16_t>& src_k, const
   CK_HIP(hipMemcpy(slide_v_slab, src_v.data(), elems * 2, hipMemcpyHostToDevice));
 }
 
+void KVPool::grow_physical(int pages) {
+  if (!shared || pages > 2 * max_pages) throw std::length_error("invalid physical pool size");
+  if (pages > cap_pages) resize_full_kv(*this, pages, true);
+}
+
+void KVPool::allocate_secondary(bool draft) {
+  auto& v = shared->secondary;
+  if (shared->bound || v.slide_k) throw std::logic_error("secondary slot already bound");
+  // Secondary bindings have their own graph lifetime. Neither allocation
+  // nor release moves the primary rings, tables or shared full KV planes.
+  auto alloc = [](auto*& ptr, size_t bytes) {
+    CK_HIP(hipMalloc(reinterpret_cast<void**>(&ptr), bytes));
+    CK_HIP(hipMemset(ptr, 0, bytes));
+  };
+  try {
+    for (auto& table : v.pages) alloc(table, size_t(max_pages) * sizeof(int));
+    for (auto* slab : {&v.slide_k, &v.slide_v})
+      alloc(*slab, size_t(SLIDE_LAYERS) * WINP * KV_DIM * sizeof(_Float16));
+    if (draft) for (auto* rings : {&v.draft_k, &v.draft_v})
+      for (auto& ring : *rings) alloc(ring, size_t(WIN + 16) * 1024 * sizeof(_Float16));
+  } catch (...) {
+    free_secondary();
+    throw;
+  }
+}
+
+void KVPool::free_secondary(bool draft_only) {
+  if (!shared) return;
+  bind(0);
+  auto& v = shared->secondary;
+  auto drop = [](auto*& p) { if (p) (void)hipFree(p); p = nullptr; };
+  for (auto* rings : {&v.draft_k, &v.draft_v}) for (auto& ring : *rings) drop(ring);
+  if (draft_only) return;
+  drop(v.slide_k);
+  drop(v.slide_v);
+  for (auto& p : v.pages) drop(p);
+}
+
+void KVPool::bind(int slot) {
+  if (!shared || shared->bound == slot) return;
+  auto& other = shared->secondary;
+  std::swap(slide_k_slab, other.slide_k);
+  std::swap(slide_v_slab, other.slide_v);
+  std::swap(d_ptable, other.pages);
+  for (int i = 0; i < SLIDE_LAYERS; ++i) {
+    slide_k[i] = slide_k_slab + size_t(i) * WINP * KV_DIM;
+    slide_v[i] = slide_v_slab + size_t(i) * WINP * KV_DIM;
+  }
+  shared->bound = slot;
+}
+
+SlotDeviceView KVPool::view(int slot) const {
+  SlotDeviceView v;
+  if (!shared || shared->bound == slot) {
+    v.slide_k = slide_k_slab;
+    v.slide_v = slide_v_slab;
+    v.pages = d_ptable;
+  } else {
+    v.slide_k = shared->secondary.slide_k;
+    v.slide_v = shared->secondary.slide_v;
+    v.pages = shared->secondary.pages;
+  }
+  if (slot) {
+    v.draft_k = shared->secondary.draft_k;
+    v.draft_v = shared->secondary.draft_v;
+  }
+  v.binding_generation = generation;
+  return v;
+}
+
+void KVPool::upload_map(int slot) {
+  const auto& map = shared->pages[slot].map;
+  for (auto* p : view(slot).pages)
+    CK_HIP(hipMemcpy(p, map.data(), map.size() * sizeof(int), hipMemcpyHostToDevice));
+}
+
 void KVPool::free_all() {
+  free_secondary();
+  shared.reset();
   if (slide_k_slab) { (void)hipFree(slide_k_slab); slide_k_slab = nullptr; }
   if (slide_v_slab) { (void)hipFree(slide_v_slab); slide_v_slab = nullptr; }
   for (int i = 0; i < FULL_LAYERS; i++) {

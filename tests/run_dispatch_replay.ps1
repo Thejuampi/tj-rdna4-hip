@@ -24,7 +24,8 @@ function Invoke-DispatchReplay([string]$source, [string]$name, [string[]]$extra)
   if ($extra -notcontains '-DREPLAY_V090') {
     $inputs += @('model_registry.cpp','sampler.cpp','chat_template.cpp') | ForEach-Object { Join-Path $src $_ }
   }
-  & $compiler @flags @extra (Join-Path $PSScriptRoot 'replay_dispatch.cpp') @inputs -o $exe
+  $unit = if ($name -eq 'replay_batch2') { 'replay_batch2.cpp' } else { 'replay_dispatch.cpp' }
+  & $compiler @flags @extra (Join-Path $PSScriptRoot $unit) @inputs -o $exe
   if ($LASTEXITCODE) { throw "$name build failed" }
   & $exe $Model $patch $root
   if ($LASTEXITCODE) { throw "$name failed" }
@@ -37,6 +38,7 @@ try {
     Invoke-DispatchReplay (Resolve-Path -LiteralPath $ReferenceRoot).Path 'replay_v090' @('-DREPLAY_V090')
   }
   Invoke-DispatchReplay $root 'replay_dispatch' @()
+  Invoke-DispatchReplay $root 'replay_batch2' @()
 } finally {
   $env:TEMP, $env:TMP = $savedTemp, $savedTmp
 }

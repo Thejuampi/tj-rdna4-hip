@@ -106,6 +106,56 @@ void add_draft_workspace(DeviceAllocations& plan, uint64_t max_t, bool gguf) {
 
 } // namespace
 
+bool batch_resident(const MemStats& m, bool concurrent, uint64_t extra, uint64_t pending) {
+  if (!m.dxgi_ok || !m.hip_luid_matched)
+    return !concurrent && !extra && !pending && !m.dxgi_ok;
+  const auto limit = std::min(kMaxNonLocalVramBytes, m.vram_nonlocal_budget);
+  if (m.vram_nonlocal_usage > limit || m.vram_local_usage >= m.vram_local_budget) return false;
+  const auto nonlocal = limit - m.vram_nonlocal_usage;
+  const auto local = m.vram_local_budget - m.vram_local_usage;
+  return pending <= nonlocal && kBatchNonLocalReserve <= nonlocal - pending &&
+         extra < local && kBatchLocalReserve < local - extra;
+}
+
+TurnPlan plan_turn(const MemStats& m, const BatchBudget& b, const TurnDemand& demand) {
+  TurnPlan p;
+  if (b.max_ctx <= 0 || b.max_ctx > INT_MAX - WINP ||
+      !demand.prompt_tokens || demand.prompt_tokens >= uint32_t(b.max_ctx) ||
+      !demand.max_generated || b.capacity < 0 || b.peer_pages < 0) return p;
+  const int limit = (b.max_ctx + PAGE_TOKENS - 1) / PAGE_TOKENS;
+  if (b.capacity > 2 * limit || b.peer_pages > b.capacity || b.peer_pages > limit) return p;
+  const uint64_t total = uint64_t(demand.prompt_tokens) + demand.max_generated + demand.max_inserted;
+  p.end = int(std::min<uint64_t>(b.max_ctx, total));
+  p.pages = (int(std::min<uint64_t>(b.max_ctx, total + 31)) + PAGE_TOKENS - 1) / PAGE_TOKENS;
+  const bool pair = b.peer_pages != 0;
+  if (pair && (b.peer_exclusive || demand.exclusive || p.end > 100000 || b.peer_end > 100000)) {
+    p.status = AdmitStatus::RequiresSolo;
+    return p;
+  }
+  p.target = stepped_pages(b.capacity, p.pages + b.peer_pages, limit * 2);
+  p.growth = checked_mul(p.target - b.capacity, KVPool::bytes_per_page_all());
+  p.resize_peak = p.growth ? checked_mul(b.capacity, PAGE_TOKENS * KV_DIM) : 0;
+  DeviceAllocations overhead;
+  if (b.need_secondary) {
+    constexpr uint64_t slide = uint64_t(SLIDE_LAYERS) * WINP * KV_DIM * sizeof(_Float16);
+    constexpr uint64_t ring = uint64_t(WIN + 16) * 1024 * sizeof(_Float16);
+    p.rings = 2 * slide + (b.draft ? 10 * ring : 0);
+    p.tables = checked_mul(limit, FULL_LAYERS * sizeof(int));
+    overhead.add(slide, 2);
+    if (b.draft) overhead.add(ring, 10);
+    overhead.add(limit * sizeof(int), FULL_LAYERS);
+  }
+  // Charge up to one alignment page plus metadata for each replacement.
+  if (p.growth) overhead.add(4096, 4 * FULL_LAYERS);
+  try {
+    p.additional = checked_add(b.pending_local, checked_add(overhead.total, checked_add(p.growth, p.resize_peak)));
+    if (pair || p.additional) p.additional = checked_add(p.additional, kBatchRuntimeAllowance);
+  } catch (const std::overflow_error&) { return p; }
+  if (batch_resident(m, pair, p.additional, b.pending_nonlocal)) p.status = AdmitStatus::Granted;
+  else if (pair) p.status = AdmitStatus::Wait;
+  return p;
+}
+
 uint64_t estimate_kv_vram_bytes(int max_ctx) {
   if (max_ctx <= 0) throw std::invalid_argument("max_ctx must be positive");
   constexpr uint64_t sliding = 2ull * SLIDE_LAYERS * WINP * KV_DIM * sizeof(_Float16);

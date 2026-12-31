@@ -22,6 +22,7 @@ struct SequenceState {
   int horizon = 0;
   bool exclusive = false, cancelled = false;
   int pos = 0, last_prompt = 0;
+  int immutable_pos = 0; // Published prefill boundary, never advanced by decode.
   std::vector<int> resident;
   std::vector<ImageSpan> spans;
   RingWrites target, draft;
@@ -82,6 +83,7 @@ struct SequenceState {
     } catch (...) {
       s.failure = std::current_exception();
     }
+    if (s.cancelled || s.failure || s.result.out_ids.empty()) s.immutable_pos = 0;
     s.draft_on = false;
     s.decode.reset();
     s.phase = Phase::Done;
@@ -145,7 +147,7 @@ class EngineBatchBackend final : public BatchBackend {
   }
   void refresh() {
     for (auto& s : slots) s.device = kv.view(s.lane);
-#if defined(RDNA4_BATCH_GPU_AVAILABLE) && !defined(RDNA4_BATCH_REPLAY)
+#ifdef RDNA4_BATCH_GPU_AVAILABLE
     if (e.draft_) e.draft_->bind_primary(slots[0].device);
 #endif
   }
@@ -226,6 +228,7 @@ class EngineBatchBackend final : public BatchBackend {
     }
   }
   void archive(SequenceState& s) {
+    s.immutable_pos = 0;
     kv.bind(s.lane);
     s.exchange();
     try { e.archive_prefix(); }
@@ -251,8 +254,93 @@ class EngineBatchBackend final : public BatchBackend {
   }
   void abort(SequenceState& s, OwnerFiber& owner, std::exception_ptr error = {}) {
     s.cancelled = true;
+    s.immutable_pos = 0;
     if (s.fiber) resume(s, owner);
     if (error) s.failure = error;
+  }
+
+  void rollback_admission(SequenceState& s) {
+    (void)hipStreamSynchronize(e.stream_);
+    kv.bind(0); // A failed host restore can leave the secondary bound.
+    s.resident.clear();
+    s.spans.clear();
+    s.checkpoint = {}; s.replay_anchor = {};
+    s.target = s.draft = {};
+    s.pos = s.last_prompt = s.immutable_pos = 0;
+    if (kv.shared) {
+      kv.shared->pages.retire(s.lane);
+      if (s.lane) drop_secondary();
+      refresh();
+    }
+    trim_default_pool();
+  }
+
+  const PrefixSnapshot* matching_prefix(const SequenceState& peer, const TurnDemand& d) const {
+    if (d.exclusive || !d.prompt_data || d.prompt_len <= size_t(PAGE_TOKENS) || !kv.shared ||
+        peer.phase == Phase::Prefill || peer.phase == Phase::Recovery || peer.phase == Phase::Done ||
+        peer.cancelled || peer.failure || !peer.spans.empty()) return nullptr;
+    const auto& donor = kv.shared->pages[peer.lane];
+    if (donor.pins || donor.retiring) return nullptr;
+    const bool allow_warmup = (e.cfg_.context_cache_mib > 0 || e.disk_cache_) &&
+                              !e.cfg_.strict_memory && !e.cfg_.cold_prefix_only;
+    const PrefixSnapshot* best = nullptr;
+    for (auto* snap : {&peer.checkpoint, &peer.replay_anchor}) {
+      const int n = snap->aligned_pos;
+      if (n <= 0 || n % PAGE_TOKENS || size_t(n) >= d.prompt_len ||
+          n > peer.immutable_pos || n > peer.pos || n / PAGE_TOKENS > int(donor.map.size()) ||
+          (best && n <= best->aligned_pos) || !snap->valid_windows() || !snap->image_spans.empty() ||
+          snap->prefix_ids.size() != size_t(n) ||
+          !std::equal(snap->prefix_ids.begin(), snap->prefix_ids.end(), d.prompt_data)) continue;
+      if (e.has_draft() && !peer.draft.retains(n, WIN, WIN + 16) &&
+          snap->draft_k.empty() && !allow_warmup) continue;
+      best = snap;
+    }
+    return best;
+  }
+
+  void copy_prefix(SequenceState& s, const SequenceState& peer, const PrefixSnapshot& snap) {
+    const int n = snap.aligned_pos;
+    // Only the windows are private. Never clone the optional full-page mirror.
+    PrefixSnapshot copy{n, snap.prefix_ids, {}, snap.slide_k, snap.slide_v,
+                        snap.draft_k, snap.draft_v, snap.replayable, nullptr};
+    const auto& dst = s.device;
+    const auto& src = peer.device;
+    const bool slide_live = peer.target.retains(n, WIN, WINP) && dst.slide_k && src.slide_k;
+    if (slide_live) {
+      constexpr size_t bytes = size_t(SLIDE_LAYERS) * WINP * KV_DIM * sizeof(_Float16);
+      CK_HIP(hipMemcpyAsync(dst.slide_k, src.slide_k, bytes, hipMemcpyDeviceToDevice, e.stream_));
+      CK_HIP(hipMemcpyAsync(dst.slide_v, src.slide_v, bytes, hipMemcpyDeviceToDevice, e.stream_));
+      s.target = peer.target;
+    } else {
+      kv.bind(s.lane);
+      kv.restore_sliding_from_host(snap.slide_k, snap.slide_v);
+      kv.bind(0);
+      s.target = {n + (WINP - WIN)};
+    }
+    if (e.has_draft()) {
+      if (peer.draft.retains(n, WIN, WIN + 16) && dst.draft_k[0] && src.draft_k[0]) {
+        constexpr size_t bytes = disk_kv::draft_words * 2;
+        for (size_t l = 0; l < disk_kv::draft_layers; ++l) {
+          CK_HIP(hipMemcpyAsync(dst.draft_k[l], src.draft_k[l], bytes, hipMemcpyDeviceToDevice, e.stream_));
+          CK_HIP(hipMemcpyAsync(dst.draft_v[l], src.draft_v[l], bytes, hipMemcpyDeviceToDevice, e.stream_));
+        }
+        s.draft = peer.draft;
+      } else if (!copy.draft_k.empty()) {
+        s.draft_snapshot(copy, true);
+        s.draft = {n + 16};
+      } else {
+        s.draft = {n + WIN + 16};
+      }
+    }
+    CK_HIP(hipStreamSynchronize(e.stream_));
+    s.resident = snap.prefix_ids;
+    s.checkpoint = std::move(copy);
+    s.pos = s.immutable_pos = n;
+#ifndef RDNA4_BATCH_REPLAY
+    std::fprintf(stderr, "[COW] slot=%d shared %d tok (%d pages, %.1f MiB saved) from slot=%d (%s)\n",
+                 s.lane, n, n / PAGE_TOKENS, snap.full_bytes() / 1048576.0, peer.lane,
+                 slide_live ? "D2D" : "H2D");
+#endif
   }
 
 public:
@@ -280,29 +368,32 @@ public:
     auto& s = slots[i];
     auto& peer = slots[1-i];
     const bool pair = live(1-i);
-    const bool sec_warm = secondary_warm();
-    BatchBudget b{e.cfg_.max_ctx, kv.cap_pages, pair ? kv.shared->pages[1-i].reserved : 0,
-                  uint64_t(peer.horizon), peer.exclusive, i == 1 && !sec_warm, e.has_draft()};
-    auto plan = plan_turn(query_mem_stats(), b, d);
-    if (!plan.pages) return {AdmitStatus::Rejected, {}, "invalid turn demand"};
-    if (pair && plan.status == AdmitStatus::RequiresSolo) return {plan.status, {}, {}};
-    if (plan.status != AdmitStatus::Granted) {
-      if (!pair && kv.shared && kv.shared->secondary.slide_k) {
-        CK_HIP(hipStreamSynchronize(e.stream_));
-        drop_secondary();
-      }
-      plan = plan_turn(trim_and_query_vram(e.stream_), b, d);
-      if (!pair && plan.status != AdmitStatus::Granted && e.draft_ && !e.cfg_.strict_memory) {
-        shed();
-        b.draft = false;
-        plan = plan_turn(query_mem_stats(), b, d);
-      }
-    }
-    if (plan.status != AdmitStatus::Granted)
-      return {plan.status, {}, pair ? "" : "insufficient WDDM headroom for turn"};
-    if (!kv.shared) kv.shared = std::make_unique<KVPool::Shared>(kv.cap_pages);
-    auto& pages = kv.shared->pages;
+    TurnPlan plan;
     try {
+      const auto* snap = pair ? matching_prefix(peer, d) : nullptr;
+      const int shared_pages = snap ? snap->aligned_pos / PAGE_TOKENS : 0;
+      BatchBudget b{e.cfg_.max_ctx, kv.cap_pages, pair ? kv.shared->pages[1-i].reserved : 0,
+                    uint64_t(peer.horizon), peer.exclusive, i == 1 && !secondary_warm(), e.has_draft()};
+      b.shared_pages = shared_pages;
+      plan = plan_turn(query_mem_stats(), b, d);
+      if (!plan.pages) return {AdmitStatus::Rejected, {}, "invalid turn demand"};
+      if (pair && plan.status == AdmitStatus::RequiresSolo) return {plan.status, {}, {}};
+      if (plan.status != AdmitStatus::Granted) {
+        if (!pair && kv.shared && kv.shared->secondary.slide_k) {
+          CK_HIP(hipStreamSynchronize(e.stream_));
+          drop_secondary();
+        }
+        plan = plan_turn(trim_and_query_vram(e.stream_), b, d);
+        if (!pair && plan.status != AdmitStatus::Granted && e.draft_ && !e.cfg_.strict_memory) {
+          shed();
+          b.draft = false;
+          plan = plan_turn(query_mem_stats(), b, d);
+        }
+      }
+      if (plan.status != AdmitStatus::Granted)
+        return {plan.status, {}, pair ? "" : "insufficient WDDM headroom for turn"};
+      if (!kv.shared) kv.shared = std::make_unique<KVPool::Shared>(kv.cap_pages);
+      auto& pages = kv.shared->pages;
       CK_HIP(hipStreamSynchronize(e.stream_));
       if (pages[i].reserved > plan.pages) {
         // A smaller output budget need not evict an exact resident prefix.
@@ -318,22 +409,21 @@ public:
         if (kv.shared->secondary.slide_k) drop_secondary();
         kv.allocate_secondary(e.has_draft());
       }
-      if (!pages.reserve(i, plan.pages)) throw std::logic_error("KV reservation unavailable");
+      const bool reserved = shared_pages ? pages.reserve_and_share(i, 1-i, plan.pages, shared_pages)
+                                         : pages.reserve(i, plan.pages);
+      if (!reserved) throw std::logic_error("KV reservation unavailable");
       pages.map(i, plan.pages);
       kv.upload_map(i);
       if (!pair) reload_at_boundary();
       refresh();
       if (!batch_resident(query_mem_stats(), pair)) throw std::runtime_error("pressure after KV allocation");
+      if (snap) copy_prefix(s, peer, *snap);
     } catch (const std::exception& ex) {
-      s.resident.clear();
-      s.spans.clear();
-      s.checkpoint = {}; s.replay_anchor = {};
-      s.pos = s.last_prompt = 0;
-      pages.retire(i);
-      if (i) drop_secondary();
-      refresh();
-      trim_default_pool();
+      rollback_admission(s);
       return {pair ? AdmitStatus::Wait : AdmitStatus::Rejected, {}, ex.what()};
+    } catch (...) {
+      rollback_admission(s);
+      throw;
     }
     s.ticket = {epoch, id, ++serial, uint8_t(i)};
     s.horizon = plan.end;
@@ -347,6 +437,10 @@ public:
     if (!valid(t)) throw std::invalid_argument("stale slot ticket");
     auto& s = slots[t.slot];
     if (s.fiber || s.cancelled || s.failure || draining) throw std::logic_error("slot unavailable");
+    const size_t shared = kv.shared ? size_t(kv.shared->pages[t.slot].shared) * PAGE_TOKENS : 0;
+    if (shared && (req.prompt_ids.size() <= shared || s.resident.size() < shared ||
+                   !std::equal(s.resident.begin(), s.resident.begin() + shared, req.prompt_ids.begin())))
+      throw std::invalid_argument("round prompt diverges inside shared CoW prefix");
     if ((!req.image_spans.empty() && !s.exclusive) || req.max_new <= 0 ||
         req.prompt_ids.empty() || req.prompt_ids.size() >= size_t(e.cfg_.max_ctx) ||
         std::min<uint64_t>(e.cfg_.max_ctx, req.prompt_ids.size() + uint64_t(req.max_new)) > uint64_t(s.horizon))
@@ -376,7 +470,7 @@ public:
     try {
       const bool pair = live(0) && live(1);
       if (!batch_resident(query_mem_stats(), pair)) {
-        if (!pair && kv.shared && kv.shared->secondary.slide_k) {
+        if (!live(1) && kv.shared && kv.shared->secondary.slide_k) {
           CK_HIP(hipStreamSynchronize(e.stream_));
           drop_secondary();
         }
@@ -420,6 +514,7 @@ public:
         auto narrow = [](auto& s) { return s.phase == Phase::Verify && s.width == 16; };
         if (together && narrow(slots[0]) && narrow(slots[1])) {
           auto p = input();
+          for (int lane : {0, 1}) e.assert_kv_writable(p.positions[lane].pos, 16, lane);
           gpu->submit_pair(p);
           int picks[32];
           gpu->read_picks(picks);
@@ -461,7 +556,10 @@ public:
   SpeculationStats stats_for(int lane) const { return slots[lane].stats; }
 
   void cancel(SlotTicket t) noexcept override {
-    if (valid(t)) slots[t.slot].cancelled = true;
+    if (valid(t)) {
+      slots[t.slot].cancelled = true;
+      slots[t.slot].immutable_pos = 0;
+    }
   }
   void release(SlotTicket t) override {
     if (!valid(t)) throw std::invalid_argument("stale slot release");

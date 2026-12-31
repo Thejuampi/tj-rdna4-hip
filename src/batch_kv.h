@@ -15,17 +15,27 @@ class BatchPages {
 public:
   struct Slot {
     int reserved = 0;
+    int shared = 0; // Same read-only prefix length in both slots.
     std::vector<int> map;
     unsigned pins = 0;
     bool retiring = false;
   };
   explicit BatchPages(int capacity = 0) { grow(capacity); }
-  int capacity() const { return int(owner_.size()); }
+  int capacity() const { return int(refcount_.size()); }
   int reserved() const { return slots_[0].reserved + slots_[1].reserved; }
   int available() const { return int(free_.size()); }
+  int allocated() const { return capacity() - available(); }
+  int reserved_physical() const {
+    return allocated() + (slots_[0].reserved - int(slots_[0].map.size()))
+                       + (slots_[1].reserved - int(slots_[1].map.size()));
+  }
+  int shared_pages() const { return slots_[0].shared; }
+  bool is_shared(int s, int logical_page) const;
+  void assert_writable(int s, int first_page, int page_count) const;
   const Slot& operator[](int s) const { return slots_.at(s); }
   void grow(int capacity);
   bool reserve(int s, int count);
+  bool reserve_and_share(int dst, int src, int total_logical, int shared_count);
   void map(int s, int count);
   void trim(int s, int keep);
   void pin(int s);
@@ -33,7 +43,8 @@ public:
   void retire(int s);
 private:
   std::array<Slot, 2> slots_;
-  std::vector<int> owner_, free_; // Sorted free IDs allow run extension and deterministic reuse.
+  std::vector<uint8_t> refcount_; // 0 free, 1 exclusive, 2 shared read-only.
+  std::vector<int> free_; // Sorted free IDs allow run extension and deterministic reuse.
   void reclaim(int s);
 };
 

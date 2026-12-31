@@ -59,8 +59,20 @@ hipError_t replay_sync(hipStream_t) {
 // With stub device pointers, tag each physical sliding slot by its absolute
 // input row. The staged upload width includes all rejected verification rows.
 std::array<uint16_t,rdna4::WINP> target_rows;
-hipError_t replay_upload(void*, const void* src, size_t n, hipMemcpyKind kind) {
+#ifdef RDNA4_BATCH_REPLAY
+int ring_copies = 0, fail_ring_copy = -1;
+std::vector<std::pair<int,int>> target_writes;
+#endif
+hipError_t replay_upload(void* dst, const void* src, size_t n, hipMemcpyKind kind) {
   static int pos;
+#ifdef RDNA4_BATCH_REPLAY
+  if (kind == hipMemcpyDeviceToDevice) {
+    CHECK(dst && src && dst != src);
+    CHECK(n == 2 * rdna4::disk_kv::slide_words || n == 2 * rdna4::disk_kv::draft_words);
+    if (++ring_copies == fail_ring_copy) return hipErrorOutOfMemory;
+    std::memcpy(dst, src, n);
+  }
+#endif
   if (kind == hipMemcpyHostToDevice) {
     if (n == sizeof(int) || n == 2 * sizeof(int)) {
       pos = *static_cast<const int*>(src);
@@ -68,6 +80,9 @@ hipError_t replay_upload(void*, const void* src, size_t n, hipMemcpyKind kind) {
     }
     else if (n % (rdna4::H * sizeof(float)) == 0) {
       const int count = int(n / (rdna4::H * sizeof(float)));
+#ifdef RDNA4_BATCH_REPLAY
+      target_writes.emplace_back(pos, count);
+#endif
       for (int i=pos; i<pos+count; ++i) target_rows[i % rdna4::WINP] = uint16_t(i+1);
     }
   }

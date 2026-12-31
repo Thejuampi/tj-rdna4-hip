@@ -12,9 +12,20 @@ Max(a,b) == IF a > b THEN a ELSE b
 \* Independent bounded projections avoid multiplying unrelated environmental
 \* choices. A stream fence, a 256-row chunk and a target walk are atomic.
 \* GPU and disk calls eventually return or fault. Each turn has finite work.
-PoolInit == [phase |-> Both("idle"), map |-> Both({}), free |-> Pages,
-             ticket |-> Both(0), next |-> 1, pins |-> {}, reserved |-> Both(0),
-             graph |-> Both(0), epoch |-> Both(0), tags |-> [p \in Pages |-> 0]]
+\* One map entry is one complete 256-token full-KV page. Refcounts are
+\* updated by the allocator, independently checked against both ordered maps.
+N == Cardinality(Pages)
+Range(m) == {m[j] : j \in DOMAIN m}
+Owners(p) == {i \in S : p \in Range(x.map[i])}
+Writable(i, targets) ==
+  \A p \in targets : x.ref[p] = 1 /\ Owners(p) = {i}
+PageInit == [map |-> Both(<<>>), free |-> Pages, reserved |-> Both(0),
+             shared |-> Both(0), ref |-> [p \in Pages |-> 0], pins |-> {},
+             pinned |-> Both({}), badWrite |-> FALSE, denied |-> <<>>]
+PoolInit == PageInit @@
+            [phase |-> Both("idle"), ticket |-> Both(0), next |-> 1,
+             graph |-> Both(0), epoch |-> Both(0), tags |-> [p \in Pages |-> 0],
+             origin |-> Both(<<>>)]
 CommitInit == [phase |-> Both("prefill"), pos |-> [i \in S |-> Base(i)-512],
                accepted |-> Both(0), rng |-> Both(0), drawn |-> Both(0),
                feature |-> Both(-1), published |-> Both(0), tag |-> Both(<<>>),
@@ -28,13 +39,21 @@ PressureInit == [phase |-> "admit", budget |-> 6, usage |-> 3, peak |-> 0,
                  draft |-> TRUE, pressure |-> FALSE, launch |-> FALSE]
 CacheInit == [phase |-> "save", ram |-> 0, tips |-> {}, transfer |-> 0,
               visible |-> 0, complete |-> FALSE, id |-> 1]
-JoinedInit == [phase |-> Both("submitted"), fence |-> FALSE, barrier |-> FALSE,
-               leases |-> S, epoch |-> 1, pressure |-> FALSE, shed |-> FALSE,
-               request |-> [i \in S |-> i+1], archived |-> {}, pins |-> {},
-               free |-> {}, visible |-> Both(0), cancelled |-> {},
-               owner |-> [p \in Pages |-> (p-1)%2],
-               rows |-> [p \in Pages |-> <<>>]]
-Init == \/ mode = "joined" /\ x = JoinedInit
+\* Keep the interleaved exclusive launch. The CoW case starts one fence
+\* earlier with a stable donor and two free pages for the private tails.
+JoinedInit(cow) ==
+  LET m == 0 :> <<1,3>> @@ 1 :> (IF cow THEN <<>> ELSE <<2,4>>)
+      spare == IF cow THEN {2,4} ELSE {}
+  IN [PageInit EXCEPT !.map = m, !.free = spare,
+        !.reserved = IF cow THEN (0 :> 3 @@ 1 :> 0) ELSE Both(2),
+        !.ref = [p \in Pages |-> IF p \in spare THEN 0 ELSE 1]] @@
+     [phase |-> IF cow THEN (0 :> "live" @@ 1 :> "idle") ELSE Both("submitted"),
+      cow |-> cow, fence |-> FALSE, barrier |-> FALSE,
+      leases |-> IF cow THEN {0} ELSE S, epoch |-> 1, pressure |-> FALSE, shed |-> FALSE,
+      request |-> [i \in S |-> i+1], archived |-> {}, visible |-> Both(0), cancelled |-> {},
+      rows |-> [p \in Pages |-> IF cow /\ p \in {1,3} THEN <<1,1,256*((p+1) \div 2)>>
+                                ELSE <<>>]]
+Init == \/ mode = "joined" /\ \E cow \in BOOLEAN : x = JoinedInit(cow)
         \/ mode = "pool" /\ x = PoolInit
         \/ mode = "commit" /\ x = CommitInit
         \/ mode = "ring" /\ x = RingInit
@@ -42,27 +61,79 @@ Init == \/ mode = "joined" /\ x = JoinedInit
         \/ mode = "pressure" /\ x = PressureInit
         \/ mode = "cache" /\ x = CacheInit
 
-\* BatchPages::reserve/map/retire and EngineBatchBackend::release. A ticket
-\* reserves two pages before it writes the second. Tag is the incarnation.
+\* v3.2.0 contract for BatchPages::reserve/map. Only a live, fenced
+\* donor supplies complete, matching logical pages. Record a denial as a
+\* transition too, so double charging cannot hide behind a disabled action.
+Borrow(i,h,r) ==
+  LET d == 1-i
+      prefix == SubSeq(x.map[d],1,h)
+      charge == x.reserved[d] + r - (IF Bug="doubleCharge" THEN 0 ELSE h)
+  IN IF charge > N THEN [x EXCEPT !.denied = <<x.reserved[d],r,h>>]
+     ELSE [x EXCEPT !.map[i] = prefix, !.reserved[i] = r, !.shared = Both(h),
+            !.ref = [p \in Pages |-> IF p \in Range(prefix) THEN x.ref[p]+1 ELSE x.ref[p]]]
+
+MapPage(a,i,p) ==
+  [a EXCEPT !.map[i] = Append(@,p), !.ref[p] = @+1, !.free = @ \ {p}]
+
+\* Snapshot the physical IDs at pin time. A premature unmap must not
+\* erase the evidence of an outstanding archive read.
+Pin(i) == [x EXCEPT !.pins = @ \cup {i}, !.pinned[i] = Range(x.map[i])]
+Unpin(i) == [x EXCEPT !.pins = @ \ {i}, !.pinned[i] = {}]
+
+\* BatchPages::retire/reclaim. Unsharing leaves the survivor's map and
+\* reservation intact, including its original prefix contents.
+Release(i) ==
+  LET held == Range(x.map[i])
+      reclaim == {p \in held : x.ref[p]=1 \/ Bug="freeShared"}
+  IN [x EXCEPT !.phase[i] = "idle", !.map[i] = <<>>, !.reserved[i] = 0,
+       !.shared = Both(0), !.free = @ \cup reclaim,
+       !.ref = [p \in Pages |-> IF p \in held THEN x.ref[p]-1 ELSE x.ref[p]]]
+
+\* As in BatchPages::map, extend a contiguous run when possible,
+\* otherwise take the first free ID. Keep all first-page placements.
+Extension(i) ==
+  LET p == x.map[i][Len(x.map[i])]+1 IN
+  IF p \in x.free THEN p ELSE CHOOSE q \in x.free : \A r \in x.free : q<=r
+
 Pool(i) ==
+  LET d == 1-i IN
   \/ /\ x.phase[i] = "idle" /\ x.next <= 3
-     /\ (IF Bug = "mappedOnly" THEN Cardinality(x.free) >= 1
-         ELSE x.reserved[1-i] + (IF x.next=3 THEN 3 ELSE 2) <= 4)
-     /\ \E p \in (IF Bug = "alias" THEN Pages ELSE x.free) :
-          x' = [x EXCEPT !.phase[i] = "mapped", !.map[i] = {p}, !.free = @ \ {p},
-                 !.next = @+1, !.ticket[i] = x.next, !.reserved[i] = IF x.next=3 THEN 3 ELSE 2,
-                 !.tags[p] = x.next, !.graph[i] = IF Bug = "stale" THEN @ ELSE x.epoch[i]]
-  \/ /\ x.phase[i] = "mapped"
-     /\ \E p \in x.free :
-          x' = [x EXCEPT !.phase[i] = "live", !.map[i] = @ \cup {p},
-                 !.free = @ \ {p}, !.tags[p] = x.ticket[i]]
-  \/ /\ x.phase[i] \in {"mapped","live"}
-     /\ x' = [x EXCEPT !.phase[i] = "archive", !.pins = @ \cup {i}]
+     /\ \E r \in (IF x.next=3 THEN {3} ELSE IF x.next=2 /\ x.phase[d]="idle" THEN {2,3} ELSE {2}) :
+       /\ (IF Bug = "mappedOnly" THEN x.free # {} ELSE x.reserved[d]+r <= N)
+       /\ \E p \in (IF Bug = "alias" THEN Pages ELSE x.free) :
+          x' = [MapPage(x,i,p) EXCEPT !.phase[i] = "write", !.origin[i] = <<x.next>>,
+                 !.next = @+1, !.ticket[i] = x.next, !.reserved[i] = r,
+                 !.graph[i] = IF Bug = "stale" THEN @ ELSE x.epoch[i]]
+  \/ /\ x.phase[i] = "idle" /\ x.next=3 /\ x.denied= <<>>
+     /\ x.phase[d] = "live" /\ Len(x.map[d]) >= 2
+     /\ \E h \in 1..2 :
+          LET a == Borrow(i,h,3) IN
+          x' = IF a.denied # <<>> THEN a
+               ELSE [a EXCEPT !.phase[i] = "live", !.origin[i] = SubSeq(x.origin[d],1,h),
+                     !.next = @+1, !.ticket[i] = x.next, !.graph[i] = x.epoch[i]]
+  \/ /\ x.phase[i] = "live" /\ Len(x.map[i]) < x.reserved[i]
+     /\ x.free # {}
+     /\ x' = [MapPage(x,i,Extension(i)) EXCEPT !.phase[i] = "write",
+                !.origin[i] = Append(@,x.ticket[i])]
+  \* Mapping precedes the physical write. Even the first write must have
+  \* exclusive ownership in the pre-state.
+  \/ /\ x.phase[i] = "write"
+     /\ LET p == x.map[i][Len(x.map[i])] IN
+        x' = [x EXCEPT !.phase[i] = "live", !.tags[p] = x.ticket[i],
+                !.badWrite = @ \/ ~Writable(i,{p})]
+  \* An optional full restore (Engine::transfer_full_prefix) before
+  \* archival must reject the entire copy if any page is shared.
+  \/ /\ x.phase[i] = "live"
+     /\ \E restore \in BOOLEAN :
+         LET copy == restore /\ (x.shared[i]=0 \/ Bug="writeShared") IN
+         x' = [Pin(i) EXCEPT !.phase[i] = "archive",
+               !.badWrite = @ \/ (copy /\ ~Writable(i,Range(x.map[i])))]
   \/ /\ x.phase[i] = "archive"
-     /\ x' = [x EXCEPT !.phase[i] = "retiring", !.pins = @ \ {i}]
+     /\ x' = [Unpin(i) EXCEPT !.phase[i] = "retiring"]
   \/ /\ (x.phase[i] = "retiring" \/ (Bug = "early" /\ x.phase[i] = "archive"))
-     /\ x' = [x EXCEPT !.phase[i] = "idle", !.map[i] = {}, !.ticket[i] = 0,
-              !.epoch[i] = @+1, !.reserved[i] = 0, !.free = @ \cup x.map[i]]
+     /\ x' = [Release(i) EXCEPT !.ticket[i] = 0, !.origin[i] = <<>>, !.epoch[i] = @+1,
+               !.tags = [p \in Pages |-> IF p \in Range(x.map[i]) /\ x.ref[p]=1
+                                          THEN 0 ELSE x.tags[p]]]
 
 \* Slot-local prefill, propose/submit_pair, target-first walk, gather,
 \* inject, publish. The real host replay exhausts all 256 count pairs.
@@ -181,16 +252,30 @@ Cache ==
        x' = [x EXCEPT !.complete = ok, !.phase = "done",
                     !.visible = IF ok \/ Bug="partial" THEN x.transfer ELSE 0]
 
-\* Coupled lifetime projection. Two interleaved page maps [1,3] and [2,4].
-\* The last and first row straddling a page edge witness each half's tags.
-\* A lease may be cancelled between the peer's walk and publication. Fencing
-\* the shared launch precedes reclamation, even for a cancelled incarnation.
-Tag(i,p) == <<1,i+1,Base(i)+(IF p<=2 THEN 0 ELSE 15)>>
-Joined ==
+\* Coupled lifetime projection. The two exclusive rows witness opposite
+\* sides of a page edge. CoW retains two full donor pages and submits
+\* one private suffix per slot. Only the fence writes the submitted rows.
+RowTag(i,j) ==
+  IF x.cow /\ j<=2 THEN <<1,1,256*j>>
+  ELSE <<1,i+1,Base(i)+(IF j=1 THEN 0 ELSE 15)>>
+Targets(i) == Range(SubSeq(x.map[i],x.shared[i]+1,Len(x.map[i])))
+JoinedSubmit ==
+  /\ x.phase[0]="live" /\ x.phase[1]="idle"
+  /\ LET a == Borrow(1,2,3) IN
+     x' = IF a.denied # <<>> THEN [a EXCEPT !.phase[0]="submitted"]
+          ELSE [MapPage(MapPage(a,0,2),1,4) EXCEPT !.leases = S, !.phase = Both("submitted")]
+JoinedRun ==
   \/ /\ ~x.fence
      /\ x' = [x EXCEPT !.fence = TRUE,
-          !.rows = [p \in Pages |-> Tag(x.owner[p],p)],
-          !.phase = [i \in S |-> IF i \in x.cancelled THEN "retire" ELSE "walk"]]
+          !.badWrite = @ \/ (\E i \in x.leases : ~Writable(i,Targets(i))),
+          !.rows = [p \in Pages |->
+             IF p \in Targets(0) \cup Targets(1)
+             THEN LET i == CHOOSE s \in S : p \in Targets(s)
+                      j == CHOOSE k \in DOMAIN x.map[i] : x.map[i][k]=p
+                  IN RowTag(i,j)
+             ELSE x.rows[p]],
+          !.phase = [i \in S |-> IF i \notin x.leases THEN "idle"
+                       ELSE IF i \in x.cancelled THEN "retire" ELSE "walk"]]
   \/ /\ ~x.barrier
      /\ x' = [x EXCEPT !.barrier = TRUE]
   \/ /\ ~x.pressure /\ x.leases # {}
@@ -204,26 +289,24 @@ Joined ==
      \/ /\ x.phase[i] = "walk"
         /\ x' = [x EXCEPT !.phase[i] = "publish"]
      \/ /\ x.phase[i] = "publish" /\ (~x.pressure \/ x.shed)
-        /\ x' = [x EXCEPT !.phase[i] = "archive", !.visible[i] = x.request[i],
-                 !.pins = @ \cup {i}]
+        /\ x' = [Pin(i) EXCEPT !.phase[i] = "archive", !.visible[i] = x.request[i]]
      \/ /\ x.phase[i] = "archive"
-        /\ x' = [x EXCEPT !.phase[i] = "retire", !.pins = @ \ {i},
-                           !.archived = @ \cup {x.request[i]}]
+        /\ x' = [Unpin(i) EXCEPT !.phase[i] = "retire", !.archived = @ \cup {x.request[i]}]
      \/ /\ x.phase[i] = "retire" /\ x.fence /\ i \notin x.pins
-        /\ x' = [x EXCEPT !.phase[i] = "idle", !.leases = @ \ {i},
-                           !.free = @ \cup {i+1,i+3}, !.visible[i] = 0]
+        /\ x' = [Release(i) EXCEPT !.leases = @ \ {i}, !.visible[i] = 0]
   \/ /\ x.barrier /\ x.leases = {} /\ x.epoch = 1
      /\ x' = [x EXCEPT !.epoch = 2]
+Joined == IF x.phase[0]="live" THEN JoinedSubmit ELSE JoinedRun
 
 JoinedSafety == IF mode="joined" THEN
   /\ (x.epoch = 2 => x.leases = {} /\ x.fence /\ x.free = Pages /\ x.pins = {})
-  /\ (x.free # {} => x.fence)
+  /\ (~x.fence /\ x.phase[0] # "live" /\ x.denied = <<>> => x.leases=S /\ x.free={})
   /\ x.pins \subseteq x.leases
   /\ \A i \in S :
     /\ (i \in x.cancelled => x.visible[i]=0 /\ x.request[i] \notin x.archived)
-    /\ (i \in x.leases => {i+1,i+3} \cap x.free = {})
+    /\ (i \in x.leases <=> x.map[i] # <<>>)
     /\ (x.visible[i] # 0 => x.visible[i]=x.request[i] /\ i \in x.leases /\
-          \A p \in {i+1,i+3} : x.rows[p]=Tag(i,p))
+          \A j \in DOMAIN x.map[i] : x.rows[x.map[i][j]]=RowTag(i,j))
   ELSE TRUE
 
 Terminal == CASE mode="joined" -> x.epoch=2
@@ -247,17 +330,44 @@ DrainCompletes == (IF mode \in {"switch","joined"} THEN x.barrier ELSE FALSE) ~>
 DecodeProgress == \A i \in S : (IF mode="commit" THEN x.phase[i]="walk" ELSE FALSE)
                                   ~> (IF mode="commit" THEN x.phase[i]="done" ELSE TRUE)
 
-NoAliasing == IF mode="pool" THEN x.map[0] \cap x.map[1] = {} ELSE TRUE
-PageConservation == IF mode="pool" THEN
-  /\ x.map[0] \cup x.map[1] \cup x.free = Pages
-  /\ (x.map[0] \cup x.map[1]) \cap x.free = {} ELSE TRUE
-ArchivePinSound == IF mode="pool" THEN \A i \in x.pins : x.map[i] # {} ELSE TRUE
-AggregateCapacity == IF mode="pool" THEN x.reserved[0]+x.reserved[1] <= 4 ELSE TRUE
-ReservationSound == CASE mode="pool" -> \A i \in S : Cardinality(x.map[i]) <= x.reserved[i]
+HasPages == mode \in {"pool","joined"}
+NoAliasing == IF HasPages THEN
+  LET h == x.shared[0] IN
+  /\ x.shared = Both(h) /\ h \in 0..Min(Len(x.map[0]),Len(x.map[1]))
+  /\ \A i \in S : Cardinality(Range(x.map[i])) = Len(x.map[i])
+  /\ \A j \in DOMAIN x.map[0], k \in DOMAIN x.map[1] :
+       (x.map[0][j] = x.map[1][k]) <=> (j=k /\ j<=h)
+  ELSE TRUE
+PageConservation == IF HasPages THEN
+  /\ \A i \in S : Range(x.map[i]) \subseteq Pages
+  /\ \A p \in Pages : x.ref[p] = Cardinality(Owners(p))
+  /\ x.free = {p \in Pages : x.ref[p]=0}
+  /\ \A i \in x.pins : x.pinned[i] \cap x.free = {}
+  ELSE TRUE
+ArchivePinSound == IF HasPages THEN
+  \A i \in x.pins : x.pinned[i] # {} /\ x.pinned[i] = Range(x.map[i])
+  ELSE TRUE
+PhysicalReserved == Cardinality(Range(x.map[0]) \cup Range(x.map[1]))
+                    + (x.reserved[0]-Len(x.map[0])) + (x.reserved[1]-Len(x.map[1]))
+AggregateCapacity == IF HasPages THEN
+  /\ \A i \in S : Len(x.map[i]) <= x.reserved[i]
+  /\ PhysicalReserved = x.reserved[0]+x.reserved[1]-x.shared[0]
+  /\ PhysicalReserved <= N
+  ELSE TRUE
+SharedReadOnly == IF HasPages THEN ~x.badWrite ELSE TRUE
+\* A refusal must actually exceed physical capacity. In particular the
+\* mandatory Joined request (3,3,2) consumes exactly four pages.
+AdmissionExact == IF HasPages THEN
+  x.denied # <<>> => x.denied[1]+x.denied[2]-x.denied[3] > N
+  ELSE TRUE
+ReservationSound == CASE HasPages -> \A i \in S : Len(x.map[i]) <= x.reserved[i]
                      [] mode="commit" -> \A i \in S : x.high[i] <= Base(i)+16
                      [] OTHER -> TRUE
 GraphLifetime == IF mode="pool" THEN \A i \in S : x.phase[i] # "idle" => x.graph[i]=x.epoch[i] ELSE TRUE
-CrossSlotIsolation == CASE mode="pool" -> \A i \in S : \A p \in x.map[i] : x.tags[p]=x.ticket[i]
+CrossSlotIsolation == CASE mode="pool" -> \A i \in S :
+    /\ Len(x.origin[i]) = Len(x.map[i])
+    /\ \A j \in DOMAIN x.map[i] :
+        (x.phase[i] # "write" \/ j < Len(x.map[i])) => x.tags[x.map[i][j]]=x.origin[i][j]
   [] mode="commit" -> \A i \in S : x.tag[i] \in {<<>>,<<1,i+1,Base(i)>>}
   [] OTHER -> TRUE
 FeatureIsolation == IF mode="commit" THEN \A i \in S : x.feature[i] \in {-1,i*16} ELSE TRUE

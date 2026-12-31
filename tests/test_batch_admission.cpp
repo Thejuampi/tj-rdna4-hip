@@ -4,6 +4,37 @@
 
 using namespace rdna4;
 #define CHECK(x) do { if (!(x)) throw std::runtime_error(#x); } while (0)
+
+void shared_admission(const MemStats& m) {
+  BatchBudget b{DEFAULT_MAX_CTX, 4, 3, 512};
+  const TurnDemand d{512, 1};
+  CHECK(!d.prompt_data && !d.prompt_len && !b.shared_pages);
+  CHECK(plan_turn(m, b, d).target == 68);
+  b.shared_pages = 2;
+  const auto fit = plan_turn(m, b, d);
+  CHECK(fit.status == AdmitStatus::Granted && fit.pages == 3 && fit.target == 4);
+  CHECK(!fit.growth && !fit.resize_peak && fit.additional == kBatchRuntimeAllowance);
+
+  // Exceed the 32-page growth step so rounding cannot hide a second discount.
+  b = {DEFAULT_MAX_CTX, 128, 100, 25000};
+  b.shared_pages = 20;
+  const auto growth = plan_turn(m, b, {25000, 500});
+  CHECK(growth.status == AdmitStatus::Granted && growth.pages == 100 && growth.target == 180);
+  CHECK(growth.growth == 52 * KVPool::bytes_per_page_all());
+  CHECK(growth.resize_peak == 128ull * PAGE_TOKENS * KV_DIM);
+
+  auto reject = [&](int peer, int shared) {
+    b.peer_pages = peer;
+    b.shared_pages = shared;
+    const auto p = plan_turn(m, b, d);
+    CHECK(p.status == AdmitStatus::Rejected && !p.pages && !p.target && !p.end);
+  };
+  reject(3, -1);
+  reject(0, 1);
+  reject(1, 2);
+  reject(4, 4);
+}
+
 int main() {
   constexpr uint64_t MiB = 1ull << 20;
   static_assert(KVPool::bytes_per_page_all() == 1730560);
@@ -12,6 +43,7 @@ int main() {
   m.vram_local_budget = 1217 * MiB;
   m.vram_nonlocal_budget = 7ull << 30;
   m.vram_nonlocal_usage = 97710505;
+  shared_admission(m);
   BatchBudget b{DEFAULT_MAX_CTX, 64, 33, 8192, false, true, true};
   TurnDemand d{4000,4096,0,false};
   const auto p = plan_turn(m,b,d);
@@ -55,5 +87,5 @@ int main() {
   b = {16384,64,64,16384,false,true,false};
   auto pair = plan_turn(m,b,{16000,384});
   CHECK(pair.target == 128 && pair.pages == 64 && pair.rings == 92012544);
-  std::puts("PASS aggregate admission, exact ring/plane charges, guards, overflow, large solo and telemetry");
+  std::puts("PASS aggregate admission, shared-page discount, exact ring/plane charges, guards, overflow, large solo and telemetry");
 }

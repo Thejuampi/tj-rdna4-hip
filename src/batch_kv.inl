@@ -5,15 +5,50 @@ inline void BatchPages::grow(int n) {
   if (n < capacity()) throw std::logic_error("cannot shrink shared KV");
   free_.reserve(n);
   const int old = capacity();
-  owner_.resize(n, -1);
+  refcount_.resize(n, 0);
   for (int p = old; p < n; ++p) free_.push_back(p);
 }
 
 inline bool BatchPages::reserve(int s, int count) {
   auto& a = slots_.at(s);
-  if (a.retiring || count < int(a.map.size()) || count > capacity() - slots_[1-s].reserved) return false;
+  if (a.retiring || count < int(a.map.size()) ||
+      count - a.reserved > capacity() - reserved_physical()) return false;
   a.reserved = count;
   return true;
+}
+
+inline bool BatchPages::reserve_and_share(int dst, int src, int total_logical, int shared_count) {
+  if (dst == src) return false;
+  auto& a = slots_.at(dst);
+  const auto& donor = slots_.at(src);
+  if (a.retiring || donor.retiring || !a.map.empty() || a.reserved ||
+      shared_count < 0 || shared_count > int(donor.map.size()) || shared_count > total_logical ||
+      total_logical - shared_count > capacity() - reserved_physical()) return false;
+
+  // An empty destination guarantees every donor page is exclusive. Allocate
+  // before publishing the reservation so the remaining operations cannot fail.
+  a.map.reserve(total_logical);
+  a.reserved = total_logical;
+  for (int j = 0; j < shared_count; ++j) {
+    const int p = donor.map[j];
+    a.map.push_back(p);
+    ++refcount_[p];
+  }
+  slots_[0].shared = slots_[1].shared = shared_count;
+  return true;
+}
+
+inline bool BatchPages::is_shared(int s, int logical_page) const {
+  const auto& pages = slots_.at(s).map;
+  return logical_page >= 0 && logical_page < int(pages.size()) && refcount_[pages[logical_page]] > 1;
+}
+
+inline void BatchPages::assert_writable(int s, int first_page, int page_count) const {
+  const auto& pages = slots_.at(s).map;
+  if (first_page < 0 || page_count < 0 || page_count > int(pages.size()) - first_page)
+    throw std::logic_error("unmapped KV write");
+  for (int j = first_page; j < first_page + page_count; ++j)
+    if (refcount_[pages[j]] > 1) throw std::logic_error("shared KV write");
 }
 
 inline void BatchPages::map(int s, int count) {
@@ -40,7 +75,7 @@ inline void BatchPages::map(int s, int count) {
         it = end;
       }
     }
-    for (auto it = first; it != last; ++it) owner_[*it] = s;
+    for (auto it = first; it != last; ++it) ++refcount_[*it];
     a.map.insert(a.map.end(), first, last);
     left -= int(last-first);
     free_.erase(first, last);
@@ -72,9 +107,9 @@ inline void BatchPages::trim(int s, int keep) {
   while (int(a.map.size()) > keep) {
     const int p = a.map.back();
     a.map.pop_back();
-    owner_[p] = -1;
-    free_.push_back(p);
+    if (!--refcount_[p]) free_.push_back(p);
   }
+  if (keep < a.shared) slots_[0].shared = slots_[1].shared = keep;
   a.reserved = keep;
   std::sort(free_.begin(), free_.end());
 }

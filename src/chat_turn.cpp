@@ -537,9 +537,10 @@ struct ChatTurn::State {
       }
       inserted = (kMaxChatRounds - 1) * (1 + continuation.size() + longest);
     }
+    const bool exclusive = session.has_projector() || !prompt.image_spans.empty();
     return {static_cast<uint32_t>(prompt_tokens), static_cast<uint32_t>(std::min(limit, free_context())),
             static_cast<uint32_t>(std::min(inserted, size_t(free_context()))),
-            session.has_projector() || !prompt.image_spans.empty()};
+            exclusive, exclusive || prompt.ids.empty() ? nullptr : prompt.ids.data(), prompt.ids.size()};
   }
 
   std::optional<GenRequest> begin_round() {

@@ -128,11 +128,13 @@ TurnPlan plan_turn(const MemStats& m, const BatchBudget& b, const TurnDemand& de
   p.end = int(std::min<uint64_t>(b.max_ctx, total));
   p.pages = (int(std::min<uint64_t>(b.max_ctx, total + 31)) + PAGE_TOKENS - 1) / PAGE_TOKENS;
   const bool pair = b.peer_pages != 0;
+  if (b.shared_pages < 0 || b.shared_pages > b.peer_pages || b.shared_pages > p.pages)
+    return TurnPlan{};
   if (pair && (b.peer_exclusive || demand.exclusive || p.end > 100000 || b.peer_end > 100000)) {
     p.status = AdmitStatus::RequiresSolo;
     return p;
   }
-  p.target = stepped_pages(b.capacity, p.pages + b.peer_pages, limit * 2);
+  p.target = stepped_pages(b.capacity, b.peer_pages + p.pages - b.shared_pages, limit * 2);
   p.growth = checked_mul(p.target - b.capacity, KVPool::bytes_per_page_all());
   p.resize_peak = p.growth ? checked_mul(b.capacity, PAGE_TOKENS * KV_DIM) : 0;
   DeviceAllocations overhead;

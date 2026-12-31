@@ -209,6 +209,7 @@ private:
   std::list<PrefixSnapshot> inactive_;  // MRU first, scoped to this loaded model
   std::unique_ptr<DiskKVCache> disk_cache_;
   void forget_live_checkpoint();
+  void assert_kv_writable(int pos0, int count, int lane = -1) const;
   void guard_prefix_write(int pos0);
   size_t inactive_bytes() const;
   void archive_prefix(bool flush = false);

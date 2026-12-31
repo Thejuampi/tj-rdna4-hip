@@ -1,6 +1,7 @@
 #pragma once
 
 #include "server.h"
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <string>
@@ -8,7 +9,7 @@
 
 namespace rdna4 {
 
-// Frozen Phase 0 public batching contract (HIP-free, owned by Track 1).
+// Public batching contract (HIP-free).
 
 struct SlotTicket {
   uint64_t model_epoch = 0;
@@ -22,6 +23,9 @@ struct TurnDemand {
   uint32_t max_generated = 0;
   uint32_t max_inserted = 0;
   bool exclusive = false;
+  // Borrowed for admission only. A null pointer disables prefix matching.
+  const int* prompt_data = nullptr;
+  size_t prompt_len = 0;
 };
 
 enum class AdmitStatus : uint8_t {

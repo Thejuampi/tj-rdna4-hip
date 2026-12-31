@@ -35,6 +35,7 @@ struct BatchBudget {
   bool draft = false;
   uint64_t pending_local = 0;
   uint64_t pending_nonlocal = 0;
+  int shared_pages = 0;
 };
 
 struct TurnPlan {

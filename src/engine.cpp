@@ -589,18 +589,12 @@ void Engine::launch_timed(int bucket, const char* name, int gx, int gy, int gz, 
   prof_->calls[bucket]++;
 }
 
-void Engine::reset() {
-  pos_ = 0;
-  last_prompt_ = 0;
-  resident_ids_.clear();
-  resident_spans_.clear();
-  target_writes_ = draft_writes_ = {};
-}
-
-void Engine::forget_live_checkpoint() {
-  ckpt_ = {};
-  replay_anchor_ = {};
-  last_prompt_ = 0;
+void Engine::assert_kv_writable(int pos0, int count, int lane) const {
+  if (!kv_.shared || count <= 0) return;
+  if (pos0 < 0 || pos0 > INT_MAX - (count - 1)) throw std::logic_error("invalid KV write");
+  const int first = pos0 / PAGE_TOKENS;
+  const int last = (pos0 + (count - 1)) / PAGE_TOKENS;
+  kv_.shared->pages.assert_writable(lane < 0 ? kv_.shared->bound : lane, first, last - first + 1);
 }
 
 // Raw diagnostics can bypass generate() and overwrite the device prefix
@@ -632,6 +626,7 @@ bool Engine::transfer_full_prefix(PrefixSnapshot& s, bool restore) {
   if (kv_.shared) {
     map = kv_.shared->pages[kv_.shared->bound].map;
     if (int(map.size()) < count) return false;
+    if (restore) assert_kv_writable(0, n);
   }
   struct TransferPin {
     KVPool::Shared* pool;
@@ -797,6 +792,7 @@ void Engine::ensure_graphs(bool need_ver32, bool need_tree) {
   hipStream_t saved = stream_;
   if (!graphs_warmed_) {
     // Warm up lazily cached functions only once at pos_ == 0 (never overwrite live KV!)
+    assert_kv_writable(0, std::max(16, cfg_.max_t));
     int dummy_pos = 0;
     CK_HIP(hipMemsetAsync(d_eraw_, 0, (size_t)cfg_.max_t * H * 4, saved));
     CK_HIP(hipMemcpyAsync(d_pos_, &dummy_pos, sizeof(int), hipMemcpyHostToDevice, saved));
@@ -1755,6 +1751,8 @@ void Engine::forward_prompt_slice(const int* ids, const std::vector<ImageSpan>& 
 }
 
 void Engine::submit_prefill(int slot, int pos0, int T) {
+  // Common launch point for text, mixed prompt slices and recovery replay.
+  assert_kv_writable(pos0, T);
   guard_prefix_write(pos0);
   upload_pos(pos0, slot);
   CK_HIP(hipMemcpyAsync(d_eraw_, h_eraw_[slot], (size_t)T * H * 4, hipMemcpyHostToDevice, stream_));
@@ -1768,6 +1766,7 @@ void Engine::submit_prefill(int slot, int pos0, int T) {
 }
 
 int Engine::decode1(int tok, int pos0, float* h_logits_out) {
+  assert_kv_writable(pos0, 1);
   guard_prefix_write(pos0);
   bool grew = kv_.ensure_tokens(pos0 + 1);
   if (cfg_.use_graphs && (grew || !graph_dec1_ || !graph_ver16_ || !graph_pre256_)) ensure_graphs();
@@ -1814,6 +1813,7 @@ void Engine::commit_tree(uint64_t path, int rows) {
 void Engine::submit_verify(const int* ids, int pos0, int T, const VerifyPosition* layout) {
   if (layout && (T != 16 || layout->pos != pos0))
     throw std::invalid_argument("Tree layout must match the verify16 prefix");
+  assert_kv_writable(pos0, T);
   guard_prefix_write(pos0);
   kv_.ensure_tokens(pos0 + T);
   ensure_graphs(T == 32, layout != nullptr);
@@ -1887,6 +1887,7 @@ float* Engine::read_logit_rows(int first, int count) {
 }
 
 void Engine::profile_at(int pos0) {
+  assert_kv_writable(0, pos0 + cfg_.max_t);
   guard_prefix_write(0);
   static const char* BNAME[ProfileBuckets::N] = {
     "rms_norm", "prep", "tern_gemm", "q4_kv", "qk_rope_kv", "attn_slide",
@@ -2153,6 +2154,22 @@ void BatchGpu::invalidate(uint64_t) {}
 #endif
 #include "batch_runtime.inl"
 
+void Engine::reset() {
+  if (running_) running_->immutable_pos = 0;
+  pos_ = 0;
+  last_prompt_ = 0;
+  resident_ids_.clear();
+  resident_spans_.clear();
+  target_writes_ = draft_writes_ = {};
+}
+
+void Engine::forget_live_checkpoint() {
+  if (running_) running_->immutable_pos = 0;
+  ckpt_ = {};
+  replay_anchor_ = {};
+  last_prompt_ = 0;
+}
+
 GenResult Engine::generate(const GenRequest& req) {
   if (batch_) {
     // A synchronous caller on an opt-in session must still hold a lease.
@@ -2215,6 +2232,13 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
   const bool chat_cache = (cfg_.context_cache_mib > 0 || disk_cache_) && !cfg_.strict_memory &&
                           cfg_.max_t == PAGE_TOKENS && !mixed;
   const bool live_cache = chat_cache && !cfg_.cold_prefix_only;
+  // A peer can join or retire at any decode suspension, including just
+  // before a rewind. Consult the current mapping at every recovery.
+  auto shared_floor = [&]() -> int {
+    if constexpr (Batch) if (kv_.shared) return kv_.shared->pages[seq->lane].shared * PAGE_TOKENS;
+    return 0;
+  };
+  const int shared = shared_floor();
 
   // Level 1: Hot resident KV reuse (exact within ring slack)
   int lcp = 0;
@@ -2239,20 +2263,22 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
   // Before the first wrap, even a rewind deeper than the ring's slack
   // is safe. After wrap, count physical writes including rejected proposals.
   bool hot = lcp > 0 && target_writes_.retains(lcp, WIN, WINP) &&
-      (live_cache || !draft_on || draft_writes_.retains(lcp, WIN, draft_ring));
+      (shared || live_cache || !draft_on || draft_writes_.retains(lcp, WIN, draft_ring));
   auto usable = [&](const PrefixSnapshot& s) {
-    return s.aligned_pos > 0 && s.aligned_pos < P && s.valid_windows() &&
-           (live_cache || !draft_on || !s.draft_k.empty()) &&
+    return s.aligned_pos > 0 && s.aligned_pos >= shared && s.aligned_pos < P && s.valid_windows() &&
+           (shared || live_cache || !draft_on || !s.draft_k.empty()) &&
            checkpoint_matches(s, prompt, req.image_spans);
   };
   bool use_live = !hot && usable(ckpt_);
   // An edit can invalidate the newest snapshot while its earlier aligned
   // anchor still matches. Both reference the same untouched full KV pages.
-  const bool use_anchor = !hot && !use_live && chat_cache && usable(replay_anchor_);
+  const bool use_anchor = !hot && !use_live && (shared || chat_cache) && usable(replay_anchor_);
+  if (shared && (lcp < shared || (!hot && !use_live && !use_anchor)))
+    throw std::logic_error("shared CoW prefix unavailable");
   PrefixSnapshot incoming;
   uint64_t disk_bytes = 0;
   double disk_start = 0;
-  if (chat_cache && req.external && (!inactive_.empty() || disk_cache_)) {
+  if (!shared && chat_cache && req.external && (!inactive_.empty() || disk_cache_)) {
     int local = hot ? lcp : 0;
     if (use_live) local = ckpt_.aligned_pos;
     if (use_anchor) local = replay_anchor_.aligned_pos;
@@ -2288,14 +2314,18 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
       // immediately recreate this page. Avoid duplicating it on every retry.
       const bool same = ckpt_.aligned_pos == P && lcp == P - 1 &&
                         resident_ids_.size() >= prompt.size() && resident_ids_[lcp] == prompt[lcp];
-      if (chat_cache && !same) archive_snapshot(ckpt_, false);
+      if (!shared && chat_cache && !same) archive_snapshot(ckpt_, false);
       ckpt_ = {};
       if (lcp < replay_anchor_.aligned_pos) replay_anchor_ = {};
+      if (shared && replay_anchor_.aligned_pos == shared) {
+        ckpt_ = std::move(replay_anchor_);
+        replay_anchor_ = {};
+      }
     }
     resident_ids_.resize(lcp);
     pos_ = lcp;
   } else if (use_anchor && !incoming.full) {
-    archive_snapshot(ckpt_, false);
+    if (!shared) archive_snapshot(ckpt_, false);
     ckpt_ = std::move(replay_anchor_);
     replay_anchor_ = {};
     use_live = true;
@@ -2345,6 +2375,7 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
     draft_writes_ = {pos_ + (restore_draft ? draft_ring - WIN : draft_ring)};
   }
   const bool track_growth = live_cache && (req.external || last_prompt_ > 0);
+  if constexpr (Batch) if (cached < seq->immutable_pos) seq->immutable_pos = 0;
   last_prompt_ = track_growth ? P : 0;
   res.cached_tokens = cached;
   const bool replayable = chat_cache && (cached == 0 || (use_live && ckpt_.replayable));
@@ -2359,7 +2390,12 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
     // including rejected rows, independently for the two ring capacities.
     if (boundary <= 0 || boundary > pos_ || !target_writes_.retains(boundary, WIN, WINP)) return;
     CK_HIP(hipStreamSynchronize(stream_));
-    if (cold) replay_anchor_ = {};
+    // Keep the shared boundary available even across multiple private
+    // checkpoints, so an edit or a wrap can replay only the private tail.
+    const int floor = shared_floor();
+    if (floor) {
+      if (ckpt_.aligned_pos == floor && boundary > floor) replay_anchor_ = std::move(ckpt_);
+    } else if (cold) replay_anchor_ = {};
     else if (chat_cache && ckpt_.aligned_pos > 0 &&
              (ckpt_.replayable || (boundary >= P && ckpt_.aligned_pos < P)) &&
              (disk_cache_ || ckpt_.host_bytes() <= (size_t(cfg_.context_cache_mib) << 20)))
@@ -2458,11 +2494,16 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
     if (cancelled) {
       // Only completed rows are reusable. An early draft gap invalidates
       // the resident ring, but writes after a snapshot cannot damage its pages.
-      if (skipped_draft) reset();
+      if (skipped_draft && shared) draft_writes_ = {pos_ + draft_ring};
+      else if (skipped_draft) reset();
       else if (mixed) resident_spans_ = clip_spans(resident_spans_, pos_);
       return res;
     }
     if (on_prefill && !on_prefill(P, P, cached, P - cached, res.prefill_ms)) return res;
+  }
+  if constexpr (Batch) {
+    if (ckpt_.aligned_pos > 0 && ckpt_.valid_windows())
+      seq->immutable_pos = std::max(seq->immutable_pos, ckpt_.aligned_pos);
   }
 
   // Keep a compact penalty window. Rebuild it from the retained prefix on a rewind.
@@ -2553,6 +2594,7 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
     res.out_ids.push_back(em);
     if (req.on_token) {
       if (!req.on_token(em)) {
+        if constexpr (Batch) seq->immutable_pos = 0;
         return false;
       }
     }
@@ -2637,6 +2679,8 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
       const int avoid_tok = res.out_ids[keep == res.out_ids.size() ? keep - distance : keep];
       const int anchor = res.out_ids[keep - 1];
       const int new_pos = P + static_cast<int>(keep) - 1;
+      const int floor = shared_floor();
+      if (new_pos < floor) throw std::logic_error("rewind inside shared CoW prefix");
       const int rewound = pos_ - new_pos;
 
       if (trace_path) flush_trace(); // never splice a continuation across a rewind
@@ -2664,11 +2708,13 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
       // If the sliding ring wrapped, resizing the token history cannot restore it.
       if (!target_writes_.retains(new_pos, WIN, WINP)) {
         int from = 0;
-        if (ckpt_.aligned_pos > 0 && ckpt_.aligned_pos <= new_pos &&
+        if (ckpt_.aligned_pos > 0 && ckpt_.aligned_pos >= floor && ckpt_.aligned_pos <= new_pos &&
+            ckpt_.valid_windows() &&
             checkpoint_matches(ckpt_, resident_ids_, resident_spans_)) {
           kv_.restore_sliding_from_host(ckpt_.slide_k, ckpt_.slide_v);
           from = ckpt_.aligned_pos;
         } else {
+          if (floor) throw std::logic_error("no safe checkpoint for shared CoW rewind");
           forget_live_checkpoint();
         }
         target_writes_ = {std::max(new_pos, from + (WINP - WIN))};
@@ -2856,6 +2902,7 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
           committed = result.rows;
           final_match = result.final_match;
           if (result.last != committed-1) {
+            assert_kv_writable(pos_, committed);
             const auto path = tree.layout.path[result.last];
             if (paired) seq->gpu->commit_tree(seq->device, pos_, seq->lane * 16, path, committed);
             else commit_tree(path, committed);
@@ -2931,7 +2978,10 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
   if constexpr (Batch) seq->stats = spec;
   else last_spec = spec;
   // Serving can retain a complete target while the draft window warms across turns.
-  if (draft_on && (draft_disabled || (!live_cache && !draft_writes_.retains(pos_, WIN, draft_ring)))) reset();
+  if (draft_on && (draft_disabled || (!live_cache && !draft_writes_.retains(pos_, WIN, draft_ring)))) {
+    if (shared_floor()) draft_writes_ = {pos_ + draft_ring};
+    else reset();
+  }
   return res;
 }
 

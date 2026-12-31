@@ -13,6 +13,10 @@ struct Oracle {
 } oracle;
 
 namespace rdna4 {
+void DFlashDraft::bind_primary(SlotDeviceView& slot) const {
+  slot.draft_k = kvK_;
+  slot.draft_v = kvV_;
+}
 #if __has_include("batch_gpu.inl")
 struct BatchGpu::Cache {};
 #endif
@@ -64,15 +68,24 @@ struct Owner : Fixture {
   EngineBatchBackend* b;
   SlotTicket t[2];
   topk::Batch tree_scores{};
-  Owner(bool draft = true, bool warm_primary = false) : Fixture(draft) {
+  std::vector<_Float16> draft_planes;
+  Owner(bool draft = true, bool warm_primary = false, int capacity = 20) : Fixture(draft) {
     wide();
     e.cfg_.max_slots = 2;
     e.cfg_.draft_path = draft ? "fixture-draft" : "";
     e.cfg_.spec_sample = SpecSample::Reject;
     e.h_top128_ = &tree_scores;
     if (warm_primary) {
-      e.kv_.cap_pages = 20; // Two ten-page reservations without physical growth.
+      e.kv_.cap_pages = capacity;
       buffers(17, e.kv_.cap_pages * PAGE_TOKENS);
+      if (draft) {
+        draft_planes.resize(2 * disk_kv::draft_layers * disk_kv::draft_words);
+        auto* plane = draft_planes.data();
+        for (auto* rings : {&e.draft_->kvK_, &e.draft_->kvV_}) for (auto& ring : *rings) {
+          ring = plane;
+          plane += disk_kv::draft_words;
+        }
+      }
       e.cfg_.context_cache_mib = 256;
       e.cfg_.use_graphs = true;
       e.ensure_graphs();
@@ -110,6 +123,13 @@ struct Owner : Fixture {
   void prefill(int i, GenRequest r) {
     b->start_round(t[i],std::move(r));
     do { CHECK(step(1<<i).kind == StepKind::Prefill); } while (b->slots[i].phase == Phase::Prefill);
+  }
+  GenResult finish(int i) {
+    for (;;) {
+      auto r = step(1 << i);
+      CHECK(r.advanced_mask == (1 << i));
+      if (!r.completed.empty()) return std::move(r.completed.front().result);
+    }
   }
   ~Owner() { e.shutdown(); }
 };
@@ -399,6 +419,261 @@ void rewind_and_parity() {
   seeded.sampler = {.temp=0.8,.top_k=2,.seed=71,.has_seed=true};
   CHECK(f.e.generate(seeded).out_ids == solo.e.generate(seeded).out_ids);
 }
+
+TurnDemand demand_for(const GenRequest& r, uint32_t budget = 256) {
+  return {uint32_t(r.prompt_ids.size()), budget, 0, false, r.prompt_ids.data(), r.prompt_ids.size()};
+}
+
+void live_cow(bool donor_first) {
+  // R0 = R1 = 10, H = 8. Any double charging forces physical growth.
+  Owner f(true, true, 12);
+  auto& kv = f.e.kv_;
+  auto& pages = kv.shared->pages;
+  auto& a = f.b->slots[0];
+  auto& b = f.b->slots[1];
+  const bool d2d = donor_first;
+  f.e.cfg_.use_spec = d2d;
+  auto donor = f.req(d2d ? 2053 : 2303, d2d ? 17 : 12);
+  donor.external = true;
+  f.prefill(0, donor);
+  CHECK(a.immutable_pos == 2048 && a.checkpoint.valid_windows());
+  if (!d2d) {
+    // Decode past both wrap thresholds. The newest snapshot includes
+    // generated rows, only the earlier prompt anchor is shareable.
+    f.step(1);
+    f.step(1);
+    CHECK(a.pos == 2305 && a.checkpoint.aligned_pos == 2304);
+    CHECK(a.immutable_pos == 2048 && a.replay_anchor.aligned_pos == 2048);
+  }
+  auto& snap = d2d ? a.checkpoint : a.replay_anchor;
+  const size_t slide_bytes = 2 * disk_kv::slide_words, draft_bytes = 2 * disk_kv::draft_words;
+  // Distinguish physical rings from their snapshots, including K/V and layer order.
+  std::memset(a.device.slide_k, 21, slide_bytes);
+  std::memset(a.device.slide_v, 22, slide_bytes);
+  for (int l = 0; l < 5; ++l) {
+    std::memset(a.device.draft_k[l], 30+l, draft_bytes);
+    std::memset(a.device.draft_v[l], 40+l, draft_bytes);
+  }
+  auto req = f.req(2059, d2d ? 18 : 4);
+  req.external = true;
+  req.prompt_ids[2048] = 45;
+  const auto original = pages[0].map;
+  const int uploads = sliding_uploads;
+  if (d2d) {
+    fail_ring_copy = ring_copies + 3;
+    CHECK(f.b->admit(2, demand_for(req)).status == AdmitStatus::Wait);
+    fail_ring_copy = -1;
+    CHECK(!pages.shared_pages() && pages[0].map == original && !pages[1].reserved);
+    CHECK(!b.pos && !b.immutable_pos && b.resident.empty() && !b.checkpoint.aligned_pos);
+    CHECK(!kv.shared->secondary.slide_k && !kv.shared->bound && a.immutable_pos == 2048);
+  }
+  const int copies = ring_copies;
+  f.t[1] = f.grant(3, demand_for(req));
+  CHECK(kv.cap_pages == 12 && pages.reserved() == 20 && pages.reserved_physical() == 12);
+  CHECK(pages.shared_pages() == 8 && !pages.available() && pages[0].map == original);
+  for (int j = 0; j < 10; ++j) CHECK((pages[0].map[j] == pages[1].map[j]) == (j < 8));
+  CHECK(b.pos == 2048 && b.immutable_pos == 2048 && b.resident == snap.prefix_ids);
+  CHECK(!b.checkpoint.full && b.checkpoint.valid_windows() && b.checkpoint.slide_k == snap.slide_k);
+  CHECK(b.target.end == (d2d ? a.target.end : 2048 + 256));
+  CHECK(b.draft.end == (d2d ? a.draft.end : 2048 + 16));
+  CHECK(ring_copies - copies == (d2d ? 12 : 0) && sliding_uploads - uploads == (d2d ? 0 : 2));
+  auto check_plane = [&](auto* dst, auto* src, const auto& host, size_t bytes) {
+    CHECK(dst != src && !std::memcmp(dst, d2d ? static_cast<const void*>(src) : host.data(), bytes));
+  };
+  check_plane(b.device.slide_k, a.device.slide_k, snap.slide_k, slide_bytes);
+  check_plane(b.device.slide_v, a.device.slide_v, snap.slide_v, slide_bytes);
+  for (int l = 0; l < 5; ++l) {
+    check_plane(b.device.draft_k[l], a.device.draft_k[l], snap.draft_k[l], draft_bytes);
+    check_plane(b.device.draft_v[l], a.device.draft_v[l], snap.draft_v[l], draft_bytes);
+  }
+  const auto map = pages[1].map;
+  for (bool truncate : {false, true}) {
+    auto bad = req;
+    if (truncate) bad.prompt_ids.resize(2048);
+    else bad.prompt_ids[2047]++;
+    bool refused = false;
+    try { f.b->start_round(f.t[1], std::move(bad)); }
+    catch (const std::invalid_argument& ex) {
+      refused = std::string_view(ex.what()) == "round prompt diverges inside shared CoW prefix";
+    }
+    CHECK(refused && !b.fiber && b.pos == 2048 && b.immutable_pos == 2048);
+    CHECK(b.resident == snap.prefix_ids && pages[1].map == map && pages.shared_pages() == 8);
+  }
+  f.prefill(1, req);
+  CHECK(b.pos == 2059 && b.resident == req.prompt_ids);
+  GenResult result;
+  if (donor_first) {
+    auto pair = f.step();
+    CHECK(pair.kind == StepKind::PairedVerify && pair.completed.size() == 1);
+    CHECK(pair.completed.front().ticket.slot == 0 && b.fiber);
+    f.b->release(f.t[0]);
+    CHECK(!a.immutable_pos && !pages.shared_pages() && pages[1].map == map);
+    result = f.finish(1);
+    f.b->release(f.t[1]);
+  } else {
+    result = f.finish(1);
+    f.b->release(f.t[1]);
+    CHECK(!b.immutable_pos && !pages.shared_pages() && pages[0].map == original);
+    CHECK(f.finish(0).out_ids == IDs(donor.max_new, 1));
+    f.b->release(f.t[0]);
+  }
+  CHECK(result.cached_tokens == 2048);
+  f.b->drain();
+  CHECK(!pages.allocated() && !pages.reserved());
+
+  Fixture solo(true);
+  solo.wide();
+  solo.e.cfg_.use_spec = d2d;
+  sequential_proposal = true;
+  // Match the paired adapter's staged picks, then its single raw step.
+  int emitted = 0;
+  req.on_token = [&](int) {
+    if (++emitted == 1) for (int j = 0; j < 16; ++j) solo.picks[j] = j+2;
+    if (emitted == 17) solo.picks[0] = 1;
+    return true;
+  };
+  if (!d2d) req.on_token = {};
+  auto expected = solo.e.generate(req);
+  CHECK(expected.cached_tokens == 0 && result.out_ids == expected.out_ids);
+  CHECK(result.spec_accepted == expected.spec_accepted);
+}
+
+void shared_recovery() {
+  Owner f(false, true);
+  auto& e = f.e;
+  auto& pages = e.kv_.shared->pages;
+  auto& a = f.b->slots[0];
+  auto& b = f.b->slots[1];
+  f.embedding.resize(512 * H);
+  e.weights_.embed.bf16 = f.embedding.data();
+  auto donor = f.req(2048, 2);
+  donor.external = true;
+  f.prefill(0, donor);
+  CHECK(a.immutable_pos == 2048 && a.replay_anchor.aligned_pos == 1792);
+
+  // The second copy of a 300-token period trips the 256-gram detector.
+  // Speculative rows beyond the committed end force a real target restore.
+  auto req = f.req(2331, 590);
+  req.external = true;
+  int emitted = 0, rewinds = 0;
+  req.on_token = [&](int) {
+    if (rewinds) return false;
+    ++emitted;
+    for (int j = 0; j < 32; ++j) f.picks[j] = (emitted + j) % 300 + 1;
+    return true;
+  };
+  req.on_rewind = [&](size_t keep) {
+    CHECK(keep == 300 && emitted == 556);
+    CHECK(e.ckpt_.aligned_pos == 2048 && !e.target_writes_.retains(e.pos_, WIN, WINP));
+    ++rewinds;
+  };
+  f.t[1] = f.grant(2, demand_for(req, req.max_new));
+  CHECK(pages.shared_pages() == 8 && b.pos == 2048); // longest eligible snapshot
+  const auto donor_ids = a.resident;
+  const auto donor_map = pages[0].map;
+  auto& incoming = e.inactive_.emplace_front();
+  incoming.aligned_pos = 2304;
+  incoming.prefix_ids.assign(2304, 47);
+  incoming.full = std::make_unique<uint8_t[]>(incoming.full_bytes());
+  e.kv_.save_sliding_to_host(incoming.slide_k, incoming.slide_v);
+  auto blocked = [](auto write) {
+    try { write(); }
+    catch (const std::logic_error& ex) { CHECK(std::string_view(ex.what()) == "shared KV write"); return; }
+    CHECK(false);
+  };
+  target_writes.clear();
+  for (int lane : {0, 1}) {
+    e.kv_.bind(lane);
+    blocked([&] { e.forward_prompt_slice(req.prompt_ids.data(), {}, 2047, 2); });
+    blocked([&] { e.decode1(1, 0); });
+    blocked([&] { e.verify16(req.prompt_ids.data(), 2047, f.picks); });
+    blocked([&] { e.verify32(req.prompt_ids.data(), 2040, f.picks); });
+    blocked([&] { e.transfer_full_prefix(incoming, true); });
+    CHECK(!pages[lane].pins && target_writes.empty());
+  }
+  e.kv_.bind(0);
+  const int uploads = sliding_uploads;
+  f.prefill(1, req);
+  CHECK(e.inactive_.size() == 1 && b.immutable_pos == 2304 && b.replay_anchor.aligned_pos == 2048);
+  auto result = f.finish(1);
+  CHECK(rewinds == 1 && result.escapes == 1 && result.cached_tokens == 2048);
+  CHECK(sliding_uploads == uploads + 2 && pages.shared_pages() == 8);
+  CHECK(a.resident == donor_ids && pages[0].map == donor_map);
+  int from_floor = 0;
+  for (auto [pos, count] : target_writes) {
+    CHECK(pos >= 2048 && count > 0);
+    if (pos == 2048) ++from_floor;
+  }
+  CHECK(from_floor == 2); // original prefill and recovery replay
+  CHECK(!b.immutable_pos); // token callback stopped the round
+  f.b->release(f.t[1]);
+  f.b->cancel(f.t[0]);
+  CHECK(!a.immutable_pos);
+  f.b->release(f.t[0]);
+}
+
+void reverse_cow() {
+  Owner f(true, true);
+  auto& pages = f.e.kv_.shared->pages;
+  auto& donor = f.b->slots[1];
+  auto& borrower = f.b->slots[0];
+  f.t[1] = f.grant(2);
+  f.b->release(f.t[0]);
+  auto r = f.req(2070, 2);
+  r.external = true;
+  f.prefill(1, r);
+  CHECK(!donor.draft.retains(2048, WIN, WIN+16));
+  const auto d = demand_for(r);
+  pages.pin(1);
+  CHECK(!f.b->matching_prefix(donor, d));
+  pages.unpin(1);
+  r.prompt_ids[0]++;
+  CHECK(!f.b->matching_prefix(donor, d));
+  r.prompt_ids[0]--;
+  // A target-only host snapshot needs permission to warm a fresh draft.
+  donor.checkpoint.draft_k.clear();
+  donor.checkpoint.draft_v.clear();
+  f.e.cfg_.strict_memory = true;
+  CHECK(!f.b->matching_prefix(donor, d));
+  f.e.cfg_.strict_memory = false;
+  f.t[0] = f.grant(3, d);
+  CHECK(!f.t[0].slot && pages.shared_pages() == 8 && borrower.target.end == donor.target.end);
+  CHECK(borrower.draft.end == 2048 + WIN + 16);
+  f.prefill(0, r);
+  CHECK(f.finish(0).cached_tokens == 2048);
+  f.b->release(f.t[0]);
+  CHECK(!pages.shared_pages() && f.finish(1).out_ids == IDs(2,1));
+  f.b->release(f.t[1]);
+}
+
+void paired_write_guard(int lane) {
+  Owner f(true, true);
+  auto r = f.req(261, 17);
+  r.external = true;
+  f.prefill(0, r);
+  f.t[1] = f.grant(2, demand_for(r));
+  f.prefill(1, r);
+  CHECK(f.e.kv_.shared->pages.shared_pages() == 1);
+  // Corrupt one prepared descriptor. Neither half may reach the adapter.
+  {
+    OwnerFiber owner;
+    for (auto& s : f.b->slots) {
+      f.b->resume(s, owner);
+      CHECK(s.phase == Phase::Proposal);
+      f.b->resume(s, owner);
+      CHECK(s.phase == Phase::Verify && s.width == 16);
+    }
+  }
+  f.b->slots[lane].position.pos = 255;
+  const int before = oracle.pairs;
+  auto failed = f.step(3, true);
+  CHECK(oracle.pairs == before && failed.completed.size() == 2);
+  for (const auto& c : failed.completed) {
+    CHECK(c.failure && !f.b->slots[c.ticket.slot].immutable_pos);
+    try { std::rethrow_exception(c.failure); }
+    catch (const std::logic_error& ex) { CHECK(std::string_view(ex.what()) == "shared KV write"); }
+  }
+}
 }
 int main() {
   try {
@@ -410,6 +685,13 @@ int main() {
     lifecycle();
     pressure_and_pins();
     rewind_and_parity();
+    live_cow(true);
+    live_cow(false);
+    std::puts("PASS CoW D2D/H2D rings, rollback, exact capacity, divergent retries, both retirement orders and B=1 parity");
+    shared_recovery();
+    reverse_cow();
+    for (int lane : {0,1}) paired_write_guard(lane);
+    std::puts("PASS CoW longest snapshot, write protection, cache isolation, wrapped cycle replay and cancellation");
     CHECK(simulated_planes.empty());
     std::puts("PASS 256 paired commits, mixed trees and reached RNG states, fault, pressure, pinned cancellation, fairness, cancellation, rewind, hot reuse, B=1 parity");
   } catch (const std::exception& ex) { std::fprintf(stderr,"FAIL %s\n",ex.what()); return 1; }

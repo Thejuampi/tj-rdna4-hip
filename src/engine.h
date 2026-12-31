@@ -37,6 +37,7 @@ struct EngineConfig {
   int context_cache_mib = 2304; // host memory for inactive text conversations, 0 disables
   std::string kv_cache_dir; // empty disables all persistent cache I/O
   int kv_cache_mib = 8192;
+  bool conditional_tree = true; // conditional Tree16 scoring in --spec-sample=reject
 };
 
 class Engine {

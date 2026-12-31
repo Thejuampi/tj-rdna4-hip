@@ -1,0 +1,195 @@
+#pragma once
+
+#include "sample_tree.h"
+#include "suffix_draft.h"
+
+namespace rdna4 {
+
+struct TreePolicyContext {
+  const SamplerParams& sampling;
+  const SuffixDraft* suffix;
+  int remaining; // draws left, including the miss or bonus
+};
+
+// Scores buy verification rows only. The sampler never sees these estimates.
+struct TreePolicy {
+  static auto query(const SuffixDraft* suffix) {
+    // Avoid walking an unbounded chain of suffix links on degenerate runs.
+    if (suffix && suffix->longest_match() > 512) suffix = nullptr;
+    return [suffix](std::span<const int> path) {
+      return suffix ? suffix->continuation_after(path, 1) : DraftProposal{};
+    };
+  }
+
+  static void build(SampleTree& out, const topk::Batch& draft, int anchor, int pos,
+                    const TreePolicyContext& ctx) {
+    expand<16>(out, draft, anchor, pos, ctx, query(ctx.suffix));
+  }
+
+  // The offline 32-node shape shares the frontier but has no nibble paths.
+  // A query is injectable so the standalone distribution test can run
+  // without linking the tokenizer or the suffix index.
+  template<int N, class Tree, class Query>
+  static void expand(Tree& out, const topk::Batch& draft, int anchor, int pos,
+                     const TreePolicyContext& ctx, Query continuation) {
+    static_assert(N == 16 || N == 32);
+    const auto& p = ctx.sampling;
+    if constexpr (N == 16) {
+      if (!(p.temp > 0 && p.temp <= 2 && p.top_p > 0 && p.top_p <= 1 &&
+            p.min_p >= 0 && p.min_p <= 1 && p.top_k >= 0 && p.top_k <= topk::width)
+          || p.has_penalties()) {
+        out.build(draft, anchor, pos, p.temp > 0 ? p.temp : 1);
+        return;
+      }
+    }
+    out = {};
+    out.layout.pos = pos;
+    out.token[0] = anchor;
+
+    // Estimate each parallel marginal once, lazily. Same normalization for
+    // both widths, so the first 15 expansions are directly comparable.
+    struct Choice { int id; double mass; };
+    struct Row { Choice choices[31]; int size; };
+    Row rows[15]{};
+    auto prepare = [&](int d) {
+      auto& row = rows[d];
+      const auto& src = draft.row[d+1];
+      // topk::key leaves eight low bits free. Carry the scatter index
+      // through selection instead of comparing floats repeatedly.
+      // A fixed tournament keeps selection branchless on shuffled rows.
+      constexpr int width = topk::width;
+      uint64_t keys[2*width];
+      for (int j = 0; j < topk::width; ++j) {
+        auto e = src.load(j);
+        keys[width+j] = (topk::key(e.raw, e.id) & ~uint64_t(255)) | j;
+      }
+      for (int i = width-1; i > 0; --i) keys[i] = std::max(keys[2*i], keys[2*i+1]);
+      const double peak = src.raw[keys[1] & 255];
+      double sum = 0;
+      for (int j = 0; j < 31; ++j) {
+        const int winner = keys[1] & 255;
+        auto e = src.load(winner);
+        keys[width+winner] = 0;
+        for (int i = (width+winner)/2; i; i /= 2) keys[i] = std::max(keys[2*i], keys[2*i+1]);
+        if (e.id >= VOCAB || !std::isfinite(e.raw) || !std::isfinite(peak)) continue;
+        const double w = std::exp((e.raw - peak) / (1.5 * p.temp)) / (1 + 0.035*j);
+        row.choices[row.size++] = {e.id, w};
+        sum += w;
+      }
+      // Soft cutoffs: rank disagreement with the target is possible.
+      double cumulative = 0, adjusted = 0;
+      for (int j = 0; j < row.size; ++j) {
+        auto& w = row.choices[j].mass;
+        const bool tail = (p.top_k && j >= p.top_k) || cumulative >= p.top_p * sum || w < p.min_p;
+        cumulative += w;
+        if (tail) w *= 0.16;
+        adjusted += w;
+      }
+      for (int j = 0; j < row.size; ++j) row.choices[j].mass /= adjusted;
+    };
+
+    // Each parent has two sorted sources: one unanimous SAM edge and
+    // the descending neural ranks. Fold overlapping evidence into one edge.
+    struct Frontier {
+      int age = 0, rank = 0, sam = -1, next = -1;
+      double reach = 0, neural = 0, bonus = 0, score = -1;
+    } f[N];
+    auto advance = [&](int node, int used) {
+      auto& b = f[node];
+      b.score = -1;
+      const int d = out.layout.depth[node];
+      if (ctx.remaining <= d+1 || is_stop_token(out.token[node])) return;
+      auto seen = [&](int id) {
+        for (int j = node+1; j < used; ++j)
+          if (out.parent[j] == node && out.token[j] == id) return true;
+        return false;
+      };
+      if (b.sam >= 0 && !seen(b.sam)) {
+        b.next = b.sam;
+        b.score = b.bonus;
+      }
+      if (d >= 15) return;
+      const auto& row = rows[d];
+      while (b.rank < row.size) {
+        const auto& c = row.choices[b.rank];
+        if (c.id == b.sam || is_stop_token(c.id) || seen(c.id)) { ++b.rank; continue; }
+        if (b.neural*c.mass > b.score) {
+          b.score = b.neural*c.mass;
+          b.next = c.id;
+        }
+        break;
+      }
+    };
+    auto start = [&](int node) {
+      const int d = out.layout.depth[node];
+      if (ctx.remaining <= d+1 || is_stop_token(out.token[node])) return;
+      if (d < 15 && !rows[d].size) prepare(d);
+      auto& b = f[node];
+      int path[N];
+      for (int j = node; j; j = out.parent[j]) path[out.layout.depth[j]-1] = out.token[j];
+      const auto tail = continuation(std::span<const int>(path, d));
+      // Priors, pending held-out calibration. A parallel row loses
+      // predictive power with every step since the first off-spine token.
+      constexpr double alignment[] = {1, 0.55, 0.34, 0.22, 0.14};
+      b.neural = b.reach * alignment[std::min(b.age, 4)] / (1 + 0.012*d);
+      if (tail.size && tail.ids[0] >= 0 && tail.ids[0] < VOCAB && !is_stop_token(tail.ids[0])) {
+        b.sam = tail.ids[0];
+        const double trust = tail.match >= 12 ? 0.86 : 0.70;
+        b.bonus = b.reach * trust;
+        b.neural *= 1 - trust;
+        if (d < 15) for (int j = 0; j < rows[d].size; ++j)
+          if (rows[d].choices[j].id == b.sam) {
+            b.bonus += b.neural * rows[d].choices[j].mass;
+            break;
+          }
+      }
+      advance(node, node+1);
+    };
+
+    f[0].reach = 1;
+    start(0);
+    int padding = 0;
+    for (int i = 1; i < N; ++i) {
+      int at = 0;
+      for (int j = 1; j < i; ++j) if (f[j].score > f[at].score) at = j;
+      const int d = out.layout.depth[at]+1;
+      out.parent[i] = at;
+      out.layout.depth[i] = d;
+      if constexpr (N == 16) out.layout.path[i] = out.layout.path[at] | (uint64_t(i) << (4*d));
+      if (f[at].score < 0) {
+        // Fixed-width verifier still needs valid, distinct input IDs.
+        for (int j = 1; j < i; ++j)
+          if (!out.parent[j] && out.token[j] == padding) { ++padding; j = 0; }
+        out.token[i] = padding++;
+        continue;
+      }
+      out.token[i] = f[at].next;
+      f[i].reach = f[at].score;
+      f[i].age = f[at].age ? f[at].age + 1 :
+          int(d > 15 || !rows[d-1].size || out.token[i] != rows[d-1].choices[0].id);
+      if (i+1 < N) {
+        advance(at, i+1);
+        start(i);
+      }
+    }
+  }
+};
+
+// Local little-endian shadow format. One segment ends at a stop, rewind
+// or request end. Header, prompt IDs, emitted IDs, then compact rounds.
+namespace tree_trace {
+inline constexpr uint32_t magic = 0x31525454; // TTR1
+struct Header {
+  uint32_t tag;
+  int prompt, emitted, rounds, top_k, conditional, max_new, truncated;
+  double temp, top_p, min_p;
+};
+struct Round {
+  int pos, remaining, route_tokens, committed;
+  double elapsed_ms;
+  topk::Batch draft;
+};
+static_assert(sizeof(Header) == 56 && sizeof(Round) == 24 + sizeof(topk::Batch));
+} // namespace tree_trace
+
+} // namespace rdna4

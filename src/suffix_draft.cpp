@@ -240,6 +240,47 @@ DraftProposal SuffixDraft::continuation(int v, int match, int limit) const {
   return out;
 }
 
+// A transition may enter a state whose longest string is longer than
+// the observed suffix. Only a suffix-link step resets the actual length.
+int SuffixDraft::follow(int v, std::span<const int> path, int& match) const {
+  match = states_[v].length;
+  for (int id : path) {
+    int e = find_edge(v, id);
+    while (e < 0 && v) {
+      v = states_[v].link;
+      match = states_[v].length;
+      e = find_edge(v, id);
+    }
+    if (e >= 0) {
+      v = edges_[e].to;
+      ++match;
+    }
+  }
+  return v;
+}
+
+DraftProposal SuffixDraft::continuation_after(std::span<const int> path, int limit) const {
+  if (!limit_ || !last_ || limit <= 0) return {};
+  int match;
+  int v = follow(path.empty() ? states_[last_].link : last_, path, match);
+  if (match < 8) return {};
+  DraftProposal out;
+  // Unanimity is structural even where online occurrence counts are
+  // approximate. Stop at the first fork or terminal, including in a tail.
+  while (out.size < std::min(limit, kMaxDraft) && states_[v].degree == 1) {
+    const auto& e = edges_[states_[v].head];
+    v = e.to;
+    if (!out.size) {
+      out.route = DraftRoute::Suffix;
+      out.match = match;
+      out.support = out.total = states_[v].count;
+    }
+    out.ids[out.size++] = e.token;
+  }
+  out.has_more = out.size > 15;
+  return out;
+}
+
 void SuffixDraft::extend_dflash(DraftProposal& draft) const {
   if (!limit_ || !generated_ || draft.route != DraftRoute::DFlash || draft.size != 15) return;
   constexpr int extra = kMaxDraft - 15;
@@ -260,19 +301,8 @@ void SuffixDraft::extend_dflash(DraftProposal& draft) const {
 
   // Match the longest suffix of the hypothetical 15 tokens in the live
   // SAM. Keep the actual match length, which can be shorter than state.len.
-  int v = 0, match = 0;
-  for (int i = 0; i < 15; ++i) {
-    int e = find_edge(v, draft.ids[i]);
-    while (e < 0 && v) {
-      v = states_[v].link;
-      match = states_[v].length;
-      e = find_edge(v, draft.ids[i]);
-    }
-    if (e >= 0) {
-      v = edges_[e].to;
-      ++match;
-    }
-  }
+  int match;
+  const int v = follow(0, std::span(draft.ids).first(15), match);
   if (match < 8) return;
   const auto tail = continuation(v, match, extra);
   if (!tail.size || tail.support != tail.total) return;

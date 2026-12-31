@@ -1,7 +1,7 @@
 // CPU only. Replay the two HIP selection passes, then use the engine's
 // target-first loop and sampler. The oracle always sees the whole vocabulary.
 #include "sampler.h"
-#include "sample_tree.h"
+#include "tree_policy.h"
 #include "suffix_draft.h"
 
 #include <algorithm>
@@ -293,13 +293,18 @@ void boundaries() {
   std::puts("PASS K boundaries, single penalties, avoid, late mask, signed zeros, saturation, infinities and NaN");
 }
 
-void tree_distribution() {
+void tree_distribution(bool conditional) {
   topk::Batch draft{};
   for (int d = 1; d <= 15; ++d)
     for (int j = 0; j < 128; ++j)
       draft.row[d].store(127-j, {-0.6f*j, j});
   SampleTree tree;
-  tree.build(draft, 999, 253, 0.7);
+  const auto sampling = params(0.7, 117);
+  if (conditional)
+    TreePolicy::expand<16>(tree, draft, 999, 253, {sampling, nullptr, 16},
+                           [](std::span<const int>) { return DraftProposal{}; });
+  else tree.build(draft, 999, 253, 0.7);
+  CHECK(!tree.layout.depth[0] && !tree.layout.path[0]);
   CHECK(tree.child(0, 0) > 0 && tree.child(0, 1) > 0 && tree.child(0, VOCAB-1) == -1);
   for (int i = 1; i < 16; ++i) {
     const int d = tree.layout.depth[i], parent = tree.parent[i];
@@ -335,14 +340,62 @@ void tree_distribution() {
     for (int x = 0; x < VOCAB; ++x)
       error = std::max(error, std::abs(mass[x] - p[(x + node) % VOCAB]));
   }
-  CHECK(error < 1e-12);
+  CHECK(error == 0.0);
+
+  // Also compare non-degenerate compact and full draws at every physical
+  // row. Reconstruct its own history, including all off-spine ancestors.
+  Sampler compact_sampler(sampling), full_sampler(sampling);
+  Floats logits(VOCAB), full_scores(VOCAB);
+  topk::Batch compact{};
+  for (int node = 0; node < 16; ++node) {
+    IDs history;
+    for (int d = 0; d <= tree.layout.depth[node]; ++d)
+      history.push_back(tree.token[(tree.layout.path[node] >> (4*d)) & 15]);
+    std::fill(logits.begin(), logits.end(), -40.f);
+    for (int j = 0; j < 160; ++j) logits[(node*137 + j*97) % VOCAB] = 24.f - 0.12f*j;
+    extract(logits.data(), compact, node);
+    reference_logits(logits.data(), full_scores.data());
+    const int expected = full_sampler.pick(full_scores.data(), VOCAB, history);
+    const int actual = compact_sampler.sample_row(&compact, node, history, nullptr, [](int) -> float* {
+      throw std::runtime_error("unexpected full read");
+    });
+    CHECK(actual == expected && compact_sampler.rng_state() == full_sampler.rng_state());
+  }
+
+  // Steer the target onto a non-spine child, then miss or cancel.
+  // Compare every draw to an independent full-vocabulary sampler.
+  for (bool cancel : {false, true}) {
+    Sampler live(sampling), oracle(sampling);
+    Floats raw(VOCAB), capped(VOCAB);
+    IDs history{999};
+    topk::Batch target{};
+    int draws = 0;
+    auto result = tree.walk([&](int row) {
+      CHECK(row == (draws ? tree.child(0, 1) : 0));
+      std::fill(raw.begin(), raw.end(), -80.f);
+      const int desired = draws ? VOCAB-1 : 1;
+      raw[desired] = 80;
+      for (int j = 0; j < 127; ++j) raw[500+j] = 1.f - j*0.1f;
+      extract(raw.data(), target, row);
+      reference_logits(raw.data(), capped.data());
+      int expected = oracle.pick(capped.data(), VOCAB, history);
+      int actual = live.sample_row(&target, row, history, nullptr, [&](int) -> float* {
+        throw std::runtime_error("unexpected full read");
+      });
+      CHECK(actual == desired && actual == expected && live.rng_state() == oracle.rng_state());
+      ++draws;
+      history.push_back(actual);
+      return actual;
+    }, [&](int) { return !cancel; });
+    CHECK(result.rows == draws && draws == (cancel ? 1 : 2) && result.final_match == cancel);
+  }
 
   // Joint law of two draws with different conditional distributions,
   // including second draws outside the tree after a root miss.
   constexpr int N = 200000, bins = 4;
   int counts[bins][bins]{};
   SamplerParams sp{.temp=0.7, .seed=117, .has_seed=true};
-  Sampler sampler(sp);
+  Sampler sampler(sp), oracle(sp);
   float scores[bins+1][bins]{};
   double prob[bins+1][bins]{};
   for (int r = 0; r <= bins; ++r) {
@@ -370,6 +423,9 @@ void tree_distribution() {
       ++misses;
       b = sampler.pick(scores[a+1],bins,{});
     }
+    CHECK(a == oracle.pick(scores[0], bins, {}));
+    CHECK(b == oracle.pick(scores[a+1], bins, {}));
+    CHECK(sampler.rng_state() == oracle.rng_state());
     ++counts[a][b];
   }
   CHECK(misses > 0 && misses < N);
@@ -379,14 +435,15 @@ void tree_distribution() {
     chi += std::pow(counts[a][b] - expected, 2) / expected;
   }
   CHECK(chi < 37.70); // 15 df, 0.1% upper tail
-  std::printf("PASS tree marginals 16 x %d max error %.3g, joint chi-square %.5f (15 df, N=%d, misses=%d)\n",
-              VOCAB, error, chi, N, misses);
+  std::printf("PASS %s marginals 16 x %d max error %.1f, joint chi-square %.5f (15 df, N=%d, misses=%d)\n",
+              conditional ? "conditional" : "v2", VOCAB, error, chi, N, misses);
 }
 } // namespace
 
 int main() {
   try {
-    tree_distribution();
+    tree_distribution(false);
+    tree_distribution(true);
     boundaries();
     compact_traces();
     penalty_traces();

@@ -1,6 +1,7 @@
 """Build and run the proposal arithmetic replay. No HIP headers, library or driver."""
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -34,6 +35,10 @@ code = '\n'.join([
     'template<bool Final> void reduce(Pick, Pick*, int*, float*); }',
     section(draft, 'namespace draft_fast {', '// All DFlash row counts'),
     section(draft, 'namespace draft_fast {\n// Proposal only', '// Injection above T16'),
+    'namespace draft_fast {',
+    section(draft, '__device__ __forceinline__ float sum(', '} // namespace draft_fast'),
+    '}',
+    section(draft, 'namespace draft_fast {\n// Both injection', 'extern "C" __global__ void draft_sum_rope'),
     section(draft, 'namespace draft_fast {\nusing Half4', '__device__ __forceinline__ __attribute__((convergent)) float reduce_dot'),
     'inline float reduce_dot(float v) { return cpu_dot(v); }',
     section(draft, '__device__ __forceinline__ void step(', '// Only tokens 1..15'),
@@ -42,7 +47,13 @@ code = '\n'.join([
 # GPU instruction scheduling directives do not apply to the serial WMMA shim.
 code = '\n'.join(line for line in code.splitlines() if not line.strip().startswith('#pragma unroll'))
 code = code.replace('Tile tile[2]', 'Tile tile[78]').replace('tile[sb & 1]', 'tile[sb]').replace('tile[sb&1]', 'tile[sb]')
-assert code.count('Tile tile[78]') == 2 and code.count('auto& bank = tile[sb]') == 2
+assert code.count('Tile tile[78]') == 3 and code.count('auto& bank = tile[sb]') == 3
+code = code.replace('asm volatile("" : "+v"(y));', '')
+# Replay both halves of the packed V multiply (rounded before addition).
+code, count = re.subn(r'asm\("v_fma_mix_f32 %0, %1, %2, neg\(0\) op_sel:\[0,([01]),0\] '
+                      r'op_sel_hi:\[0,1,0\]"\s*: "=v"\((lo|hi)\) : "v"\(b\), "v"\(word\)\);',
+                      r'\2 = b * float(__builtin_bit_cast(half2v, word)[\1]);', code)
+assert count == 2
 store = 'out[blockIdx.x*256 + threadIdx.x] = (_Float16)'
 assert code.count(store) == 1
 code = code.replace(store, store + '(merged[blockIdx.x*256 + threadIdx.x] = ') \

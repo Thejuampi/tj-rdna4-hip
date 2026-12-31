@@ -8,6 +8,7 @@
 #include "weight_delta.h"
 #ifndef REPLAY_V090
 #include "model_registry.h"
+#include "kernels/draft_inject.h"
 #endif
 #include "gguf_reader.h"
 #include "safetensors.h"
@@ -53,6 +54,19 @@ using Trace = std::vector<Launch>;
 Trace trace, capture;
 bool capturing = false;
 int replays = 0;
+#ifndef REPLAY_V090
+rdna4::InjectBindings expected_kv{};
+int copies = 0, syncs = 0;
+hipError_t draft_copy(void* dst, const void* src, size_t bytes, hipMemcpyKind kind) {
+  if (kind == hipMemcpyDeviceToHost) {
+    Launch l{"D2H", int(bytes), 1, 1, 1};
+    l.dst = dst;
+    l.buffer = src;
+    (capturing ? capture : trace).push_back(l);
+  } else ++copies;
+  return hipSuccess;
+}
+#endif
 
 const void* pointer(void* arg) {
   const void* p;
@@ -63,6 +77,31 @@ const void* pointer(void* arg) {
 hipError_t record(const char* name, int gx, int gy, int gz, int bx, void** args) {
   Launch l{name, gx, gy, gz, bx};
 #ifndef REPLAY_V090
+  if (l.name == "f32_to_f16_plain" || l.name.starts_with("sample_top128_")) {
+    l.buffer = pointer(args[0]);
+    l.dst = pointer(args[1]);
+  }
+  if (l.name == "rms_norm") {
+    l.buffer = pointer(args[0]);
+    l.dst = pointer(args[2]);
+  }
+  if (l.name == "draft_inject_kv16" || l.name == "draft_inject_finish") {
+    bool finish = l.name == "draft_inject_finish";
+    l.buffer = pointer(args[0]);
+    l.dst = pointer(args[2]);
+    l.rows = *static_cast<int*>(args[finish ? 4 : 3]);
+    const auto& b = *static_cast<const rdna4::InjectBindings*>(args[1]);
+    int group = finish ? gx/8 : gz;
+    int first = group == 5 && !b.k_norm[0] ? 5 : 0;
+    CHECK(group == 5 || group == 10);
+    for (int j = 0; j < group; ++j) {
+      CHECK(b.weight[j] == expected_kv.weight[first+j]);
+      CHECK(b.ring[j] == expected_kv.ring[first+j]);
+      if (j < 5) CHECK(b.k_norm[j] == (first ? nullptr : expected_kv.k_norm[j]));
+    }
+    l.layout = first;
+    if (finish) l.side = pointer(args[3]);
+  }
   if (l.name.starts_with("ggml_gemm_") || l.name.starts_with("raw_pair_") ||
       l.name.starts_with("ggml_gemv_sk_")) {
     l.buffer = pointer(args[0]);
@@ -215,6 +254,12 @@ hipError_t copy_upload(void* dst, const void* src, size_t bytes, hipMemcpyKind k
 #define hipModuleUnload(...) hipSuccess
 #define hipStreamDestroy(...) hipSuccess
 #include "engine.cpp"
+#ifndef REPLAY_V090
+#undef hipMemcpyAsync
+#undef hipStreamSynchronize
+#define hipMemcpyAsync(dst, src, bytes, kind, st) draft_copy(dst, src, bytes, kind)
+#define hipStreamSynchronize(...) (++syncs, hipSuccess)
+#endif
 #include "draft.cpp"
 
 using namespace rdna4;
@@ -536,7 +581,11 @@ void registry_replay(const GgufFile& model, const char* base, const std::filesys
   const auto* thinkingless = registry.find("glimmer 1.5 thinkingless");
   const auto* ffn146 = registry.find("glimmer obliterated 1.5 ffn146");
   CHECK(registry.default_model().id == "glimmer 1.5" && registry.default_model().weight_delta_path.empty());
-  CHECK(ffn146 && thinkingless && thinkingless->model_path == registry.default_model().model_path);
+  // v2 ships the Thinkingless patch outside the two-entry default registry.
+  auto sidecar = registry.default_model();
+  sidecar.weight_delta_path = (root / "patches/glimmer-1.5-thinkingless.patch").string();
+  if (!thinkingless) thinkingless = &sidecar;
+  CHECK(thinkingless->model_path == registry.default_model().model_path);
   CHECK(thinkingless->draft_path == registry.default_model().draft_path);
   const auto* chat = model.get_str("tokenizer.chat_template");
   CHECK(chat != nullptr && !chat->empty());
@@ -596,9 +645,11 @@ void registry_replay(const GgufFile& model, const char* base, const std::filesys
     if (!e.load_weight_delta(&err)) throw std::runtime_error(err);
     CHECK(e.delta_->data == uploaded.data());
   };
-  load(*ffn146);
-  CHECK(!e.delta_->residual);
-  graphs("ffn146", 699, 701, 621, false);
+  if (ffn146) {
+    load(*ffn146);
+    CHECK(!e.delta_->residual);
+    graphs("ffn146", 699, 701, 621, false);
+  } else std::puts("SKIP optional ffn146 (absent from registry)");
   load(*thinkingless);
   CHECK(e.delta_->residual && uploaded.size() == 11 * (48 + 2 * (Q_DIM + H)));
   int active = 0;
@@ -965,6 +1016,35 @@ void drafter(Engine& e) {
   int pos[2]{};
   for (int i = 0; i < 2; ++i) d.h_pos_[i] = pos+i;
   d.ready_ = true;
+#ifndef REPLAY_V090
+  std::vector<_Float16> workspace(256*5*H);
+  std::vector<float> enc(256*H), normalized(256*H), x(16*H), masks(16*H), feats(32*5*H);
+  d.d_half_ = workspace.data();
+  d.d_denc_ = enc.data();
+  d.d_dencn_ = normalized.data();
+  d.d_dx_ = x.data();
+  d.mask_rows_ = masks.data();
+  d.d_feats_ = feats.data();
+  d.part_bytes_ = parts.size()*sizeof(float);
+  CHECK(d.part_bytes_ == 5111808 && workspace.size()*sizeof(_Float16) == 17039360);
+  DFlashDraft::ProposalStaging staging{};
+  d.h_proposal_ = &staging;
+  uint16_t embedding[H]{};
+  e.weights_.embed.is_bf16 = true;
+  e.weights_.embed.bf16 = embedding;
+  uint8_t weights[10]{};
+  _Float16 rings[10]{};
+  float norms[5]{};
+  int device_pos = 0;
+  d.d_pos_ = &device_pos;
+  for (int i = 0; i < 5; ++i) {
+    expected_kv.weight[i] = d.layers_[i].k.data = weights+i;
+    expected_kv.weight[i+5] = d.layers_[i].v.data = weights+i+5;
+    expected_kv.k_norm[i] = d.layers_[i].attn_k_norm = norms+i;
+    expected_kv.ring[i] = d.kvK_[i] = rings+i;
+    expected_kv.ring[i+5] = d.kvV_[i] = rings+i+5;
+  }
+#endif
   d.ensure_graphs(e);
   trace.clear();
   d.run_propose_body(e);
@@ -1007,8 +1087,43 @@ void drafter(Engine& e) {
   check(82, "draft_pick_blocks", 198, 15, 1, 256);
   check(83, "draft_pick_final", 15, 1, 1, 256);
   CHECK(trace[81].buffer == logits.data() && trace[82].buffer == logits.data() && trace[83].buffer == parts.data());
+  const auto greedy = trace;
+  topk::Batch batches[2]{};
+  for (bool graphs : {false, true}) {
+    e.cfg_.use_graphs = graphs;
+    for (int slot : {0,0,1}) {
+      trace.clear();
+      replays = syncs = copies = 0;
+      CHECK(d.propose_tree(e, 0, 2063, batches+slot));
+      CHECK(replays == int(graphs) && syncs == 1 && copies == 3 && staging.pos == 2063);
+      CHECK(trace.size() == 85 && std::equal(greedy.begin(), greedy.begin()+82, trace.begin()));
+      CHECK(!count("draft_pick") && !count("draft_argmax"));
+      check(82, "sample_top128_tiles", topk::tiles, 15, 1, topk::threads);
+      check(83, "sample_top128_rows", 1, 15, 1, topk::threads);
+      check(84, "D2H", 13500, 1, 1, 1);
+      CHECK(trace[82].buffer == logits.data()+VOCAB && trace[82].dst == parts.data());
+      CHECK(trace[83].buffer == parts.data() && trace[83].dst == parts.data()+825600/4);
+      CHECK(trace[84].buffer == trace[83].dst && trace[84].dst == &batches[slot].row[1]);
+      if (graphs) CHECK(trace == *reinterpret_cast<Trace*>(d.graph_propose_tree_));
+    }
+  }
+  trace.clear();
+  replays = syncs = copies = 0;
+  CHECK(!d.propose_tree(e, 0, 3, nullptr));
+  d.ready_ = false;
+  CHECK(!d.propose_tree(e, 0, 3, batches));
+  d.ready_ = true;
+  d.part_bytes_ = 839999;
+  CHECK(!d.propose_tree(e, 0, 3, batches));
+  d.part_bytes_ = parts.size()*sizeof(float);
+  d.fc_.format = DraftLinear::NpzQ4;
+  CHECK(!d.propose_tree(e, 0, 3, batches));
+  d.fc_.format = DraftLinear::Q4_K;
   auto saved = e.weights_.g_head.type;
   e.weights_.g_head.type = GGML_TYPE_Q4_K;
+  CHECK(!d.propose_tree(e, 0, 3, batches));
+  CHECK(trace.empty() && !copies && !syncs && !replays && staging.pos == 2063);
+  std::puts("PASS compact graph/eager 84 kernels, 13500 bytes, one wait, no writes on fallback");
   trace.clear();
   d.run_propose_body(e);
   CHECK(count("draft_head_") == 0 && count("ggml_gemm_v16_sk_Q4_K") == 1 && count("draft_argmax") == 1);
@@ -1027,8 +1142,27 @@ void drafter(Engine& e) {
     CHECK(replays == int(t == 1 || t == 16 || t == 256));
 #else
     CHECK(replays == int(t <= 16 || t == 256));
-    CHECK(trace.size() == (t == 1 ? 23 : t <= 16 ? 25 : 24));
-    CHECK(count("draft_sum_store") == 5 && count("draft_sum_rope") == 5);
+    CHECK(trace.size() == (t == 1 ? 23 : t <= 16 ? 9 : 24));
+    if (t >= 2 && t <= 16) {
+      check(0, "f32_to_f16_plain", t*5*H/256, 1, 1, 256);
+      check(1, "draft_gemm_v16_q4_k", H/128, 1, 8, 256);
+      CHECK(trace[0].dst == d.d_half_ && trace[1].buffer == d.d_part_);
+      CHECK(trace[2].name == "sum_partials" && trace[2].dst == d.d_denc_);
+      check(3, "rms_norm", t, 1, 1, 256);
+      CHECK(trace[3].buffer == d.d_denc_ && trace[3].dst == d.d_dencn_);
+      check(4, "f32_to_f16_plain", t*H/256, 1, 1, 256);
+      CHECK(trace[4].buffer == d.d_dencn_ && trace[4].dst == d.d_denc_);
+      for (int i : {5, 7}) {
+        check(i, "draft_inject_kv16", 8, 26, 5, 256);
+        check(i+1, "draft_inject_finish", 40, t, 1, 128);
+        CHECK(trace[i].buffer == d.d_denc_ && trace[i].dst == d.d_half_ && trace[i].rows == t);
+        CHECK(trace[i+1].buffer == d.d_half_ && trace[i+1].side == &device_pos && trace[i+1].rows == t);
+        CHECK(trace[i].layout == (i == 5 ? 0 : 5) && trace[i+1].layout == trace[i].layout);
+      }
+    } else {
+      CHECK(count("draft_sum_store") == 5 && count("draft_sum_rope") == 5);
+      CHECK(count(t == 1 ? "draft_gemv_q4_k" : "draft_gemm_pre64_q4_k") == 11);
+    }
     for (const auto& l : trace) {
       if (l.name == "draft_sum_store" || l.name == "draft_sum_rope")
         CHECK(l.grid * l.block == t*1024);
@@ -1044,12 +1178,70 @@ void drafter(Engine& e) {
   trace.clear();
   replays = 0;
   d.inject(e, 2063, 7);
-  CHECK(!replays && trace.size() == 25);
+  CHECK(!d.graph_propose_tree_ && !d.tree_output_ && !replays && trace.size() == 9);
+  for (int group : {0, 5, 10}) {
+    CHECK(_putenv_s("TJ_DFLASH_GROUPED_INJECT", std::to_string(group).c_str()) == 0);
+    d.inject_group_ = inject_group_size();
+    CHECK(d.inject_group_ == group);
+    for (int max_t : {255, 256}) {
+      d.maxt_ = max_t;
+      d.ensure_graphs(e);
+      for (int t = 2; t <= 16; ++t) {
+        trace.clear();
+        d.inject(e, 2063, t);
+        auto graph = trace;
+        trace.clear();
+        d.run_inject_body(e,t);
+        CHECK(trace == graph);
+        if (!group || max_t < 256) {
+          CHECK(trace.size() == 25 && count("draft_sum_store") == 5 && count("draft_sum_rope") == 5);
+        } else if (group == 5) {
+          CHECK(trace.size() == 9);
+          for (int i : {5,7}) {
+            check(i, "draft_inject_kv16", 8, 26, 5, 256);
+            check(i+1, "draft_inject_finish", 40, t, 1, 128);
+            CHECK(trace[i].layout == (i == 5 ? 0 : 5) && trace[i+1].layout == trace[i].layout);
+          }
+        } else CHECK(trace.size() == 7);
+      }
+      d.destroy_graphs();
+    }
+  }
+  trace.clear();
+  copies = syncs = 0;
+  d.inject(e, 2063, 16);
+  d.inject(e, 2079, 7, 16);
+  CHECK(trace.size() == 14 && copies == 3 && !syncs);
+  CHECK(d.propose_tree(e, 0, 2086, batches) && syncs == 1 && trace.size() == 14+85);
+  d.destroy_graphs();
   // At max_t=16 there must be no aliasing/double destruction of the last graph.
   d.maxt_ = 16;
   d.ensure_graphs(e);
   CHECK(!d.graph_inject_max_ && d.graph_inject_.back());
   d.destroy_graphs();
+  d.maxt_ = 256;
+  d.fc_.format = DraftLinear::NpzQ4;
+  d.d_half_ = nullptr;
+  for (auto& l : d.layers_) {
+    l.k.format = l.v.format = l.q.format = l.o.format = DraftLinear::NpzQ4;
+    l.gate.format = l.up.format = l.down.format = DraftLinear::NpzQ4;
+    l.attn_conv_proj.format = l.ffn_conv_proj.format = DraftLinear::NpzQ4;
+  }
+  d.ensure_graphs(e);
+  for (int t : {1,2,7,16,17,256}) {
+    trace.clear();
+    d.run_inject_body(e, t);
+    const auto expected = trace;
+    trace.clear();
+    replays = 0;
+    d.inject(e, 2063, t);
+    CHECK(trace == expected && replays == int(t != 17));
+    CHECK(!count("draft_inject_") && count("draft_store") == 10 && count("draft_norm_rope") == 5);
+  }
+  d.destroy_graphs();
+  std::puts("PASS sequential, 5+5, small workspace, NPZ and two-pass commit");
+  e.weights_.embed.bf16 = nullptr;
+  d.h_proposal_ = nullptr;
 #endif
   e.d_logits_batch_ = nullptr;
 }

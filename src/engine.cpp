@@ -2,13 +2,14 @@
 #include "draft.h"
 #include "npz_reader.h"
 #include "sampler.h"
-#include "sample_tree.h"
+#include "tree_policy.h"
 #include "weight_delta.h"
 #include "kernels/prefill_wmma_layout.h"
 #include <algorithm>
 #include <climits>
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -2278,6 +2279,29 @@ GenResult Engine::generate(const GenRequest& req) {
   const bool sampled_spec = use_spec && cfg_.spec_sample != SpecSample::Off;
   const bool reject = sampled_spec && cfg_.spec_sample == SpecSample::Reject && req.sampler.temp > 0;
   const bool tree_mode = reject && weights_.is_gguf && !cfg_.draft_path.empty() && !req.sampler.has_penalties();
+  auto tree_option = [tree_mode](const char* name) {
+    char* value = nullptr;
+    if (tree_mode) _dupenv_s(&value, nullptr, name);
+    return std::unique_ptr<char, decltype(&std::free)>(value, std::free);
+  };
+  const auto policy = tree_option("RDNA4_TREE_POLICY");
+  const bool conditional = policy ? std::strcmp(policy.get(), "conditional") == 0 : cfg_.conditional_tree;
+  const auto trace_path = tree_option("RDNA4_TREE_TRACE");
+  std::vector<tree_trace::Round> trace;
+  auto flush_trace = [&](bool truncated = false) {
+    if (trace.empty()) return;
+    const auto& p = req.sampler;
+    tree_trace::Header header{tree_trace::magic, P, int(res.out_ids.size()), int(trace.size()),
+                              p.top_k, conditional, max_new, truncated, p.temp, p.top_p, p.min_p};
+    std::ofstream file(trace_path.get(), std::ios::binary | std::ios::app);
+    file.write(reinterpret_cast<const char*>(&header), sizeof(header));
+    file.write(reinterpret_cast<const char*>(prompt.data()), P * sizeof(int));
+    file.write(reinterpret_cast<const char*>(res.out_ids.data()), res.out_ids.size() * sizeof(int));
+    file.write(reinterpret_cast<const char*>(trace.data()), trace.size() * sizeof(trace.front()));
+    file.close();
+    if (!file) std::fprintf(stderr, "[TREE] failed to append trace to %s\n", trace_path.get());
+    trace.clear();
+  };
   // Tool requests first generate a constrained recipient header. Include it
   // in SAM history, but align edits and identifiers to the answer body.
   size_t route_tokens = 0, indexed = 0;
@@ -2379,6 +2403,7 @@ GenResult Engine::generate(const GenRequest& req) {
       const int new_pos = P + static_cast<int>(keep) - 1;
       const int rewound = pos_ - new_pos;
 
+      if (trace_path) flush_trace(); // never splice a continuation across a rewind
       res.out_ids.resize(keep);
       pos_ = new_pos;
       resident_ids_.resize(static_cast<size_t>(pos_));
@@ -2477,9 +2502,17 @@ GenResult Engine::generate(const GenRequest& req) {
         candidate.route = route;
         candidate.size = 15;
         const double start = now_ms();
-        draft_->propose(*this, anchor, pos_, candidate.ids.data());
-        if (use_tree) tree.build(*read_top128(), anchor, pos_, req.sampler.temp);
-        else if (allow_wide && indexed) {
+        if (use_tree) {
+          draft_->propose(*this, anchor, pos_, candidate.ids.data());
+          const auto& batch = *read_top128();
+          if (trace_path) trace.emplace_back(pos_, rem, int(route_tokens), 0, start, batch);
+          if (conditional)
+            TreePolicy::build(tree, batch, anchor, pos_, {req.sampler, indexed ? &suffix : nullptr, rem});
+          else tree.build(batch, anchor, pos_, req.sampler.temp);
+        } else {
+          draft_->propose(*this, anchor, pos_, candidate.ids.data());
+        }
+        if (allow_wide && indexed) {
           suffix.extend_dflash(candidate);
           // A suffix from a multimodal prompt may reach an image placeholder.
           auto end = std::find_if(candidate.ids.begin() + 15, candidate.ids.begin() + candidate.size,
@@ -2575,6 +2608,10 @@ GenResult Engine::generate(const GenRequest& req) {
           }
         }
         advance_decode(committed);
+        if (trace_path && use_tree) {
+          trace.back().committed = committed;
+          trace.back().elapsed_ms = now_ms() - trace.back().elapsed_ms;
+        }
         // A stop, callback or sampler boundary can end on a match, before
         // the bonus row. Preserve the existing greedy accounting.
         const int accepted = committed - 1 + int(final_match);
@@ -2587,6 +2624,7 @@ GenResult Engine::generate(const GenRequest& req) {
     }
 
     // Exact plain decode1 path (including unprofitable speculative steps).
+    if (trace_path) flush_trace(true); // raw GEMV is a different target
     const double t_st = now_ms();
     guard_decode_growth(1);
     if (mixed) append_history(anchor);
@@ -2620,6 +2658,7 @@ GenResult Engine::generate(const GenRequest& req) {
   }
 
   res.decode_ms = now_ms() - t_dec0;
+  if (trace_path) flush_trace();
   last_spec = spec;
   // Serving can retain a complete target while the draft window warms across turns.
   if (draft_on && (draft_disabled || (!live_cache && !draft_writes_.retains(pos_, WIN, draft_ring)))) reset();

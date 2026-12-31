@@ -299,7 +299,8 @@ void compare(Case test) {
     CHECK(replay.verifies == 1 && e.pos() == replay.prompt + 3);
     CHECK(e.target_writes_.end == replay.prompt + 16 && e.draft_writes_.end == replay.prompt + 16);
   }
-  if (!test.loop && !test.greedy && !test.penalty && !test.wrapped) {
+  if (!test.loop && !test.greedy && !test.penalty && !test.wrapped) for (bool conditional : {false,true}) {
+    e.cfg_.conditional_tree = conditional;
     const auto branched = run(true, true, baseline.out_ids, true);
     CHECK(branched.out_ids == baseline.out_ids);
     CHECK(replay.gathers > 0);
@@ -338,7 +339,7 @@ int main() {
     compare({.loop=true, .published=7});
     compare({.loop=true, .published=36});
     compare({.cancel=true, .wrapped=true});
-    std::puts("PASS 14 Engine::generate CPU cases including 6 tree replays, modes, masks, stops, mixed input, published rewind, KV and injection");
+    std::puts("PASS 14 Engine::generate CPU cases including 12 tree replays, modes, masks, stops, mixed input, published rewind, KV and injection");
     return 0;
   } catch (const std::exception& error) {
     std::fprintf(stderr, "FAIL %s\n", error.what());

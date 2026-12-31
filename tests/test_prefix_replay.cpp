@@ -115,6 +115,7 @@ std::vector<int> draft_rows(2064, -1);
 int draft_proposals = 0;
 std::vector<std::array<int,3>> injections;
 bool sequential_proposal = false;
+bool decline_proposal = false, interrupt_tail = false;
 namespace rdna4 {
 DFlashDraft::~DFlashDraft() = default;
 bool DFlashDraft::load(Engine&,const std::string& path,std::string*) {
@@ -125,6 +126,7 @@ bool DFlashDraft::load(Engine&,const std::string& path,std::string*) {
 }
 void DFlashDraft::inject(Engine&,int p,int n,int feature_row) {
   CHECK(feature_row == 0 || (feature_row == 16 && n <= 16));
+  if (interrupt_tail && feature_row) throw std::runtime_error("interrupted second injection");
   injections.push_back({p,n,feature_row});
   for (int i=p; i<p+n; ++i) draft_rows[i % 2064] = i;
 }
@@ -133,6 +135,7 @@ void DFlashDraft::propose(Engine&,int,int p,int ids[15]) {
   ++draft_proposals;
   for (int i=p; i<p+16; ++i) draft_rows[i % 2064] = -2;
   for (int i=0;i<15;++i) ids[i] = sequential_proposal ? i+2 : 2;
+  if (decline_proposal) ids[0] = STOP_EOS;
 }
 void DFlashDraft::save_kv_to_host(std::vector<std::vector<uint16_t>>& k,
                                     std::vector<std::vector<uint16_t>>& v) const {
@@ -167,6 +170,7 @@ struct Fixture {
     draft_proposals = 0;
     injections.clear();
     sequential_proposal = false;
+    decline_proposal = interrupt_tail = false;
     e.cfg_.use_graphs = e.cfg_.use_spec = false;
     e.cfg_.context_cache_mib = 0;
     e.kv_.max_pages = e.cfg_.max_ctx / PAGE_TOKENS;
@@ -270,7 +274,8 @@ struct CacheDir {
 
 int run_cases() {
   int passed=0, failed=0;
-  auto test = [&](const char* name, auto body) {
+  // Keep fixture stack frames separate under -O2 (Windows 1 MiB stack).
+  auto test = [&](const char* name, std::function<void()> body) {
     try { body(); ++passed; }
     catch (const std::exception& e) { ++failed; std::fprintf(stderr,"FAIL %s: %s\n",name,e.what()); }
   };
@@ -279,7 +284,7 @@ int run_cases() {
       Fixture f(true);
       f.wide();
       const bool snapshot = c == 24 || c == 25 || c == 32;
-      const int p = snapshot ? 4088 : 2056; // page crossing or draft ring wrap
+      const int p = snapshot || c == 1 ? 4088 : 2056; // page crossing or draft ring wrap
       if (snapshot) f.e.cfg_.context_cache_mib = 384;
       IDs prompt(p, 60);
       // The last 11 prompt IDs + anchor match a unique earlier 12-token suffix.
@@ -305,11 +310,50 @@ int run_cases() {
         CHECK(f.e.ckpt_.draft_k.empty() == (p+c > 4096+16));
       }
       CHECK(f.e.target_writes_.retains(p,WIN,WINP));
+      if (c == 1) {
+        // At 3840 a committed-only mark would wrongly accept the rewind.
+        CHECK(RingWrites{p+c}.retains(3840,WIN,WINP));
+        CHECK(!f.e.target_writes_.retains(3840,WIN,WINP));
+        CHECK(target_rows[(3840-WIN) % WINP] != 3840-WIN+1);
+      }
       CHECK(f.e.draft_writes_.retains(p,WIN,2064) == (c<=16));
       prompt.push_back(59);
       const auto rewind = f.run(prompt);
       CHECK(rewind.cached_tokens == (c<=16 || snapshot ? p : 0));
     }
+  });
+  test("declined DFlash still overwrites rewind slots", [] {
+    Fixture f(true);
+    f.e.cfg_.use_spec = true;
+    decline_proposal = true;
+    IDs prompt(4088, 3);
+    int emitted = 0;
+    f.run(prompt, false, 32, {}, [&](int) { return ++emitted < 2; });
+    CHECK(draft_proposals == 1 && f.e.target_writes_.end == 4089 && f.e.draft_writes_.end == 4104);
+    CHECK(draft_rows[4089 % 2064] == -2);
+    prompt.back() = 4;
+    CHECK(f.run(prompt).cached_tokens == 0);
+  });
+  test("second injection failure invalidates partial commit", [] {
+    Fixture f(true);
+    f.wide();
+    f.e.cfg_.context_cache_mib = 384;
+    sequential_proposal = interrupt_tail = true;
+    IDs prompt(4088,60);
+    for (int i=2;i<=32;++i) prompt[100+i] = i;
+    bool caught = false;
+    try {
+      f.run(prompt,true,33,{},[&](int) {
+        for (int i=0;i<32;++i) f.picks[i] = i+2;
+        return true;
+      });
+    } catch (const std::runtime_error& ex) {
+      caught = std::string_view(ex.what()) == "interrupted second injection";
+    }
+    CHECK(caught && (injections.back() == std::array<int,3>{4088,16,0}));
+    CHECK(!f.e.pos_ && f.e.resident_ids_.empty() && !f.e.ckpt_.aligned_pos && !f.e.replay_anchor_.aligned_pos);
+    CHECK(!f.e.target_writes_.end && !f.e.draft_writes_.end);
+    CHECK(f.run(prompt).cached_tokens == 0);
   });
   test("DFlash plus SAM commits 32 once", [] {
     Fixture f(true);

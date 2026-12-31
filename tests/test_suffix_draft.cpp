@@ -598,6 +598,9 @@ void extensions(const Tokenizer& tok) {
   sam.append(edit.front());
   const auto live = sam.propose();
   REQUIRE(live.route == DraftRoute::Edit && live.size == 31);
+  const auto hypothetical = sam.continuation_after(std::span(edit).subspan(1, 12), 3);
+  REQUIRE(hypothetical.size == 3 && hypothetical.ids[0] == edit[13]);
+  REQUIRE(sam.propose().ids == live.ids && sam.propose().route == DraftRoute::Edit);
   std::copy_n(edit.begin() + 1, 15, neural.ids.begin());
   neural.ids[0] = 9999; // rejoin the edit cursor after this substitution
   sam.extend_dflash(neural);
@@ -607,6 +610,53 @@ void extensions(const Tokenizer& tok) {
   sam.append(edit[1]);
   REQUIRE(sam.propose().ids[0] == edit[2]);
   std::puts("DFlash extensions: exact, partial, weak, ambiguous, short and edit resync OK");
+}
+
+void hypothetical_paths() {
+  SuffixDraft sam;
+  REQUIRE(!sam.continuation_after({}, 1).size);
+  IDs source(64);
+  for (int i = 0; i < 64; ++i) source[i] = 100+i;
+  sam.reset(source, 128);
+  for (int i = 0; i < 6; ++i) sam.append(source[i]);
+  SuffixDraft control = sam;
+  const auto path = std::span(source).subspan(6);
+  const auto allocations = meter::calls;
+  for (int i = 0; i < 100; ++i) {
+    REQUIRE(!sam.continuation_after(path.first(1), 1).size);
+    REQUIRE(!sam.continuation_after(path.first(2), -1).size);
+    REQUIRE(!sam.continuation_after(path.first(2), 0).size);
+    auto p = sam.continuation_after(path.first(2), 99);
+    REQUIRE(p.match == 8 && p.support == 1 && p.total == 1 && p.has_more);
+    REQUIRE(p.size == kMaxDraft && std::equal(p.ids.begin(), p.ids.end(), source.begin()+8));
+    REQUIRE(sam.continuation_after(path.first(2), 1).size == 1);
+    const int miss[] = {106, 107, 999};
+    REQUIRE(!sam.continuation_after(miss, 1).size);
+    const int rejoin[] = {999, 121,122,123,124,125,126,127,128};
+    p = sam.continuation_after(rejoin, 2);
+    REQUIRE(p.match == 8 && p.size == 2 && p.ids[0] == 129 && p.ids[1] == 130);
+    REQUIRE(!sam.continuation_after(std::span(rejoin).subspan(2), 1).size);
+  }
+  REQUIRE(meter::calls == allocations);
+  for (int i = 6; i < 64; ++i) {
+    REQUIRE(sam.longest_match() == control.longest_match());
+    auto a = sam.propose(), b = control.propose();
+    REQUIRE(a.ids == b.ids && a.size == b.size && a.support == b.support && a.total == b.total);
+    if (i == 8) REQUIRE(sam.continuation_after({}, 1).ids[0] == 108);
+    sam.append(source[i]);
+    control.append(source[i]);
+  }
+  sam.reset(IDs{1,2,3,4,5,6,7,8,9,0,1,2,3,4,5,6,7,8,9,10}, 1);
+  sam.append(11);
+  const IDs fork{1,2,3,4,5,6,7,8,9};
+  auto p = sam.continuation_after(std::span(fork).first(8), 31);
+  REQUIRE(p.size == 1 && p.support == 2 && p.total == 2 && p.ids[0] == 9);
+  REQUIRE(!sam.continuation_after(fork, 1).size);
+  const int terminal[] = {1,2,3,4,5,6,7,8,9,10,11};
+  REQUIRE(!sam.continuation_after(terminal, 1).size);
+  sam.append(12);
+  REQUIRE(!sam.continuation_after(std::span(fork).first(8), 1).size);
+  std::puts("SAM hypothetical paths: history, rejoin, support, limits, forks and state preservation OK");
 }
 
 void economics() {
@@ -771,6 +821,7 @@ int main(int argc, char** argv) {
     std::printf("CPU only, vocab=%d\n", tok.vocab_size());
     commit_boundaries();
     automaton();
+    hypothetical_paths();
     rewind(tok);
     economics();
     extensions(tok);

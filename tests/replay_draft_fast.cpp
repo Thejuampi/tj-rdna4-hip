@@ -1,6 +1,7 @@
 // CPU lane replay for the GGUF DFlash proposal. Host fmaf and libm model
 // the same ordered operations on both sides, not the hardware WMMA units.
 #include "gguf_reader.h"
+#include "kernels/draft_inject.h"
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -59,27 +60,40 @@ float cpu_dot(float v) {
 // K16 tile. Check *every* activation fragment against the plain input
 // before using its token-transposed copy for vectorized CPU fma.
 constexpr int max_k = 19968;
-alignas(32) half operands[128][max_k], activation[16*max_k];
+alignas(32) half operands[2][128][max_k], activation[16*max_k];
 float8 columns[max_k][2];
 int start_k, width;
-bool head;
+bool head, paired;
+int active_rows = 16;
 float8 cpu_wmma(half8 a, half8 b, float8 acc) {
   int t = threadIdx.x & 15, side = (threadIdx.x/16)&1, row = (threadIdx.x/32)*16 + t;
-  int k0 = start_k + 16*call++, k = k0 + side*8;
+  // The fused gate/up visits both weights for each K256.
+  int matrix = paired ? (call/16)&1 : 0;
+  int k0 = start_k + 16*(paired ? (call/32)*16 + call%16 : call), k = k0 + side*8;
+  ++call;
   CHECK(k0+16 <= width);
   if (!pass) {
-    std::memcpy(&operands[row][k], &b, sizeof b);
+    std::memcpy(&operands[matrix][row][k], &b, sizeof b);
     return acc;
   }
-  CHECK(!std::memcmp(&a, activation + (head ? max(1,t) : t)*width + k, sizeof a));
-  CHECK(!std::memcmp(&b, &operands[row][k], sizeof b));
+  CHECK(!std::memcmp(&a, activation + (head ? max(1,t) : min(t,active_rows-1))*width + k, sizeof a));
+  CHECK(!std::memcmp(&b, &operands[matrix][row][k], sizeof b));
   for (int i = k0; i < k0+16; ++i) {
-    float8 mul = float(operands[row][i]);
+    float8 mul = float(operands[matrix][row][i]);
     acc = __builtin_elementwise_fma(columns[i][side], mul, acc);
   }
   return acc;
 }
 
+namespace r6 { constexpr int ffn_dim = 19968; }
+float wave32_sum_xor(float v) {
+  static float lanes[32]{};
+  lanes[threadIdx.x%32] = v;
+  float a[32];
+  std::copy_n(lanes, 32, a);
+  for (int n = 16; n; n /= 2) for (int i = 0; i < n; ++i) a[i] += a[i+n];
+  return a[0];
+}
 namespace lc { void lds_barrier() {} }
 namespace r3 { float keep_f32(float v) { return v; } }
 #define __shared__ static
@@ -219,7 +233,7 @@ template<class Launch> void run_tile(int first, int end, Launch launch, bool pri
     for (threadIdx.x = 0; threadIdx.x < 256; ++threadIdx.x) {
       call = 0;
       launch();
-      CHECK(call == (end-first)*16);
+      CHECK(call == (end-first)*16*(paired ? 2 : 1));
     }
   }
 }
@@ -254,7 +268,7 @@ void decode_iq(const uint8_t* p, half* dst) {
   }
 }
 
-void check_tile(const GgufTensor& t, int row0, int first, int end, const float* actual) {
+void check_tile(const GgufTensor& t, int row0, int first, int end, const float* actual, int matrix = 0, float* expected = nullptr) {
   int rows = int(t.dims.at(1));
   half ref[max_k];
   int block_bytes = head ? 136 : 144;
@@ -264,14 +278,27 @@ void check_tile(const GgufTensor& t, int row0, int first, int end, const float* 
       if (head) decode_iq(p, ref+j*256);
       else decode_q4(p, ref+j*256);
     }
-    CHECK(!std::memcmp(ref+first*256, operands[r]+first*256, (end-first)*256*sizeof(half)));
+    CHECK(!std::memcmp(ref+first*256, operands[matrix][r]+first*256, (end-first)*256*sizeof(half)));
     float8 sum[2]{};
     for (int k = first*256; k < end*256; ++k) {
       float8 w = float(ref[k]);
       for (int s = 0; s < 2; ++s) sum[s] = __builtin_elementwise_fma(w, columns[k][s], sum[s]);
     }
-    for (int i = head ? 1 : 0; i < 16; ++i) same(actual[i*rows+row0+r], float(sum[i/8][i%8]));
+    for (int i = head ? 1 : 0; i < active_rows; ++i) {
+      int idx = i*rows+row0+r;
+      if (expected) expected[idx] = sum[i/8][i%8];
+      else same(actual[idx], float(sum[i/8][i%8]));
+    }
   }
+}
+
+std::vector<Group> repack(const GgufTensor& t) {
+  std::vector<Group> packed(t.nbytes/sizeof(Group));
+  int nsb = int(t.dims[0])/256;
+  for (blockIdx.x = 0; blockIdx.x < int(packed.size())/8; ++blockIdx.x)
+    for (threadIdx.x = 0; threadIdx.x < 256; ++threadIdx.x)
+      draft_repack_q4_k(reinterpret_cast<const vu4*>(t.data), packed.data(), nsb, int(packed.size()));
+  return packed;
 }
 
 void projections(const GgufFile& model, const Halves& x, int pos) {
@@ -296,13 +323,30 @@ void projections(const GgufFile& model, const Halves& x, int pos) {
     int rows = int(t.dims.at(1)), K = int(t.dims.at(0)), nsb = K/256;
     prepare(x, K);
     // Walk every row and K split, not just the two edges of a plane.
-    std::vector<Group> packed(t.nbytes/sizeof(Group));
-    for (int row0 = 0; row0 < rows; row0 += 128) {
-      for (int j = 0; j < nsb; ++j) {
-        blockIdx.x = row0/128*nsb+j;
-        for (threadIdx.x = 0; threadIdx.x < 256; ++threadIdx.x)
-          draft_repack_q4_k(reinterpret_cast<const vu4*>(t.data), packed.data(), nsb, rows/16*nsb);
+    if (m == 5) continue; // already checked alongside gate
+    auto packed = repack(t);
+    if (m == 4) {
+      const auto& u = model.require("blk." + std::to_string(l) + ".ffn_up.weight");
+      auto up = repack(u);
+      Halves act(16*rows);
+      paired = true;
+      for (int r = 0; r < rows; r += 128) {
+        blockIdx = {r/128, 0, 0};
+        run_tile(0, nsb, [&] { draft_gate_up16(input, packed.data(), up.data(), act.data()); });
+        for (int j = 0; j < 4; ++j) {
+          int first = (j%2)*13;
+          check_tile(j < 2 ? t : u, r, first, first+13, nullptr, j/2, parts.data()+j*16*rows);
+          ++planes;
+        }
       }
+      paired = false;
+      for (int i = 0, n = 16*rows; i < n; ++i) {
+        float g = parts[i]+parts[n+i], v = parts[2*n+i]+parts[3*n+i];
+        same(act[i], half((g/(1.f+expf(-g)))*v));
+      }
+      continue;
+    }
+    for (int row0 = 0; row0 < rows; row0 += 128) {
       for (int s = 0; s < splits[m]; ++s) {
         int first = s*nsb/splits[m], end = (s+1)*nsb/splits[m];
         auto dst = parts.data()+offset[m]+s*16*rows;
@@ -314,9 +358,6 @@ void projections(const GgufFile& model, const Halves& x, int pos) {
           run_tile(first, end, [&] {
             draft_qkv16(input, m == 0 ? w : nullptr, m == 1 ? w : nullptr, m == 2 ? w : nullptr, parts.data());
           });
-        } else if (m == 4 || m == 5) {
-          blockIdx.z += m == 4 ? 0 : 2;
-          run_tile(first, end, [&] { draft_gate_up16(input, m == 4 ? w : nullptr, m == 5 ? w : nullptr, parts.data()); });
         } else {
           run_tile(first, end, [&] { draft_out16(input, w, parts.data(), nsb); });
         }
@@ -327,6 +368,71 @@ void projections(const GgufFile& model, const Halves& x, int pos) {
     if (m == 6) std::printf("Checked all seven Q4_K matrices at layer %d, pos=%d\n", l, pos);
   }
   std::printf("PASS Q4_K pos=%d: 35 tensors, %d split tiles, 0 operand or FP32 differences\n", pos, planes);
+}
+
+void injection(const GgufFile& draft, const Halves& x) {
+  prepare(x, H_DIM);
+  InjectBindings b{};
+  std::vector<Group> weights[10];
+  const GgufTensor* tensors[10];
+  Floats norm(5*128), invf(64);
+  for (auto& v : norm) v = sample();
+  for (auto& v : invf) v = sample();
+  constexpr int ring = 2064*1024;
+  constexpr half sentinel = -5432;
+  Halves rings(10*ring, sentinel), expected(rings);
+  for (int m = 0; m < 10; ++m) {
+    tensors[m] = &draft.require("blk." + std::to_string(m%5) + (m < 5 ? ".attn_k.weight" : ".attn_v.weight"));
+    weights[m] = repack(*tensors[m]);
+    b.weight[m] = reinterpret_cast<const uint8_t*>(weights[m].data());
+    b.ring[m] = rings.data()+m*ring;
+    if (m < 5) b.k_norm[m] = norm.data()+m*128;
+  }
+  static_assert(10*26*nk*sizeof(float) == 17039360 && 16*H_DIM*sizeof(half) == 212992);
+  Floats parts(10*26*nk);
+  for (int T = 2; T <= 16; ++T) {
+    active_rows = T;
+    std::fill(parts.begin(), parts.end(), guard);
+    for (int m = 0; m < 10; ++m) for (int sk = 0; sk < 26; ++sk) {
+      float* dst = parts.data() + (m*26+sk)*nk;
+      for (int r = 0; r < 1024; r += 128) {
+        blockIdx = {r/128, sk, m};
+        run_tile(sk, sk+1, [&] { draft_inject_kv16(activation, b, parts.data(), T); });
+        check_tile(*tensors[m], r, sk, sk+1, dst);
+      }
+      for (int j = T*1024; j < nk; ++j) same(dst[j], guard);
+    }
+    for (int pos : {175, 2063, 294896}) {
+      std::fill(rings.begin(), rings.end(), sentinel);
+      std::fill(expected.begin(), expected.end(), sentinel);
+      for (int m = 0; m < 10; ++m) for (int t = 0; t < T; ++t) for (int h = 0; h < 8; ++h) {
+        blockIdx = {m*8+h, t, 0};
+        // Complete LDS squares, wave reduction and normalized rows before consuming RoPE.
+        for (int stage = 0; stage < 4; ++stage)
+          for (threadIdx.x = 0; threadIdx.x < 128; ++threadIdx.x)
+            draft_inject_finish(parts.data(), b, invf.data(), &pos, T);
+        float v[128], sq[128];
+        for (int i = 0; i < 128; ++i) {
+          int off = m*26*nk + t*1024 + h*128+i;
+          v[i] = parts[off];
+          for (int j = 1; j < 26; ++j) v[i] += parts[off+j*nk];
+          sq[i] = v[i]*v[i];
+        }
+        for (int n = 64; n; n /= 2) for (int i = 0; i < n; ++i) sq[i] += sq[i+n];
+        float inv = 1.f / sqrtf(sq[0]/128.f + 1e-5f);
+        if (m < 5) for (int i = 0; i < 128; ++i) v[i] = v[i]*inv*norm[m*128+i];
+        for (int i = 0; i < 128; ++i) {
+          float angle = float(pos+t)*invf[i%64];
+          float tap = v[i^64]*sinf(angle);
+          float y = m >= 5 ? v[i] : i >= 64 ? v[i]*cosf(angle)+tap : v[i]*cosf(angle)-tap;
+          expected[m*ring + ((pos+t)%2064)*1024 + h*128+i] = half(y);
+        }
+      }
+      CHECK(!std::memcmp(rings.data(), expected.data(), rings.size()*sizeof(half)));
+    }
+  }
+  active_rows = 16;
+  std::puts("PASS grouped injection T=2..16, 10 matrices x 26 splits, full rings including wrap and guards");
 }
 
 void pick(Floats& logits, bool edges) {
@@ -396,6 +502,7 @@ int main(int argc, char** argv) {
     CHECK(w.type == GGML_TYPE_IQ4_XS && w.dims.at(0) == H_DIM && w.dims.at(1) == draft_fast::vocab);
     for (int pos : {1,9,24,249,2032,2040,2063,16384,81920,145408}) attention(pos, 16);
     auto cold = attention(0), warm = attention(2048);
+    injection(draft, cold);
     projections(draft, cold, 0);
     projections(draft, warm, 2048);
     // No GPU loader. Transpose the on-disk IQ4_XS words to teacher r16.

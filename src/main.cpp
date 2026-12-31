@@ -528,7 +528,7 @@ bool check_verify32(rdna4::Engine& engine) {
     const bool picks = std::equal(a, a + 32, b);
     std::printf("[VERIFY32 pos=%d] picks=%s | FP32 bit differences=%d | max_abs=%.9g\n",
                 pos, picks ? "MATCH" : "FAIL", different, peak);
-    ok &= picks && peak < 1e-6f;
+    ok &= picks && different == 0;
     pos += 32;
   }
   engine.reset();

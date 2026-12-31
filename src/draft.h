@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine.h"
+#include "sample_topk.h"
 #include <array>
 #include <string>
 #include <vector>
@@ -44,6 +45,10 @@ public:
   // Uses a single HIP Graph for the entire 5-block draft + teacher lm_head + argmax!
   void propose(Engine& eng, int anchor_tok, int pos, int out15[15]);
 
+  // Borrow the caller's pinned batch. Only rows 1..15 are written. False
+  // means unsupported, before any staging, graph launch or ring write.
+  bool propose_tree(Engine& eng, int anchor_tok, int pos, topk::Batch* pinned_out);
+
   void save_kv_to_host(std::vector<std::vector<uint16_t>>& dk, std::vector<std::vector<uint16_t>>& dv) const;
   void restore_kv_from_host(const std::vector<std::vector<uint16_t>>& dk, const std::vector<std::vector<uint16_t>>& dv);
 
@@ -51,13 +56,15 @@ public:
   bool ready() const { return ready_; }
 
 private:
+  friend struct DraftSweep; // check_decode compares the sequential body on identical captures
   bool load_npz(const std::string& path, std::string* err);
   bool load_gguf(Engine& eng, const std::string& path, std::string* err);
   void upload_mask(const void* row);
   void ensure_graphs(Engine& eng);
   void destroy_graphs();
   void run_inject_body(Engine& eng, int T);
-  void run_propose_body(Engine& eng);
+  bool fast_head(Engine& eng) const;
+  void run_propose_body(Engine& eng, bool tree = false);
   void run_gguf_kv(Engine& eng, int layer, int T, float* input, bool prepared);
   void run_npz_gemm(Engine& eng, const DraftLinear& w, float* out, int T);
   // A null output leaves ordered split planes for the next consumer.
@@ -67,6 +74,7 @@ private:
 
   bool ready_ = false;
   int maxt_ = DEFAULT_MAXT;
+  int inject_group_ = 5; // fixed at load, before graph capture
   std::vector<void*> gpu_allocs_;
 
   DraftLinear fc_;
@@ -104,6 +112,7 @@ private:
   float* d_dknI_ = nullptr;
   float* d_dvraw_ = nullptr;
   float* d_part_ = nullptr; // reusable FP32 split-K partials
+  size_t part_bytes_ = 0;
   int* d_pos_ = nullptr;
   int* h_pos_[2] = {nullptr, nullptr};
   hipEvent_t ev_h2d_[2] = {nullptr, nullptr};
@@ -115,6 +124,8 @@ private:
   };
   ProposalStaging* h_proposal_ = nullptr;
   hipGraphExec_t graph_propose_ = nullptr;
+  hipGraphExec_t graph_propose_tree_ = nullptr;
+  topk::Batch* tree_output_ = nullptr; // borrowed D2H destination bound in the graph
   std::array<hipGraphExec_t, 16> graph_inject_{}; // exact width T at index T-1
   hipGraphExec_t graph_inject_max_ = nullptr;
 };

@@ -71,6 +71,8 @@ public:
   void reset(std::span<const int> prompt, int max_new, const Tokenizer* tokenizer = nullptr);
   void append(int token);
   DraftProposal propose() const;
+  // The pending anchor is already indexed. Only path is hypothetical.
+  DraftProposal continuation_after(std::span<const int> path, int limit) const;
   // Follow a hypothetical neural prefix without adding edges or moving the live cursor.
   void extend_dflash(DraftProposal& draft) const;
   size_t reserved_bytes() const;
@@ -90,6 +92,7 @@ private:
   size_t slot(int from, int token) const;
   int find_edge(int from, int token) const;
   DraftProposal continuation(int state, int match, int limit) const;
+  int follow(int state, std::span<const int> path, int& match) const;
   void add_edge(int from, int token, int to);
   void extend(int token, bool online);
   void count_prompt();

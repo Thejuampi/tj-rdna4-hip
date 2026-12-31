@@ -1,3 +1,5 @@
+#include "draft_inject.h"
+
 // GGUF DFlash only. A group covers 16 rows at one K256 position. Each
 // lane reads a shared row header and four contiguous 16-byte fragments.
 namespace draft_fast {
@@ -241,6 +243,32 @@ draft_out16(const half8* __restrict__ x, const draft_fast::Group* __restrict__ w
                      s*nsb/8, (s+1)*nsb/8);
 }
 
+// One K256 per split, exactly as in draft_gemm_v16_q4_k with splits=26.
+// Only the LDS swizzle differs. Repeat the last input for inactive lanes
+// and leave the corresponding rows of the fixed-stride planes untouched.
+extern "C" __global__ void draft_inject_kv16(const _Float16* __restrict__ x,
+                                             rdna4::InjectBindings bindings,
+                                             float* __restrict__ partial, int T) {
+  using namespace draft_fast;
+  __shared__ Tile bank;
+  int m = blockIdx.z, sk = blockIdx.y;
+  int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  int rb = blockIdx.x*8 + wave, c = lane & 15, h = lane >> 4;
+  auto* w = reinterpret_cast<const Group*>(bindings.weight[m]);
+  Fragments f(w[rb*26+sk], lane);
+  auto* p = reinterpret_cast<const half8*>(x + sk*256) + lane;
+  bank[wave][col(wave, lane)] = p[min(wave, T-1)*(H_DIM/8)];
+  bank[wave+8][col(wave+8, lane)] = p[min(wave+8, T-1)*(H_DIM/8)];
+  lc::lds_barrier();
+  float8 acc = {};
+  accumulate16(bank, f, c, h, acc);
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    int t = 8*h+i;
+    if (t < T) partial[(m*26+sk)*nk + t*1024 + rb*16 + c] = acc[i];
+  }
+}
+
 // Injection above T16: reuse each decoded K64 stripe across 256 tokens.
 // Same XOR swizzle and WMMA chains as ggml_gemm_pre64_impl.
 extern "C" __global__ void __launch_bounds__(256, 1)
@@ -407,6 +435,20 @@ __device__ __forceinline__ void rope(float v, int i, int t, const float* w, cons
   else q[i] = y;
 }
 } // namespace draft_fast
+
+extern "C" __global__ void draft_inject_finish(const float* __restrict__ partial,
+                                               rdna4::InjectBindings bindings,
+                                               const float* __restrict__ invf,
+                                               const int* __restrict__ pos, int T) {
+  int m = blockIdx.x / 8, t = blockIdx.y;
+  if (t >= T) return;
+  int i = t*1024 + (blockIdx.x & 7)*128 + threadIdx.x;
+  float v = draft_fast::sum(partial + m*26*draft_fast::nk + i, draft_fast::nk, 26);
+  auto* dst = bindings.ring[m];
+  auto* norm = m < 5 ? bindings.k_norm[m] : nullptr;
+  if (norm) draft_fast::rope(v, i, t, norm, invf, nullptr, dst, pos);
+  else dst[((*pos+t)%2064)*1024 + i%1024] = (_Float16)v;
+}
 
 extern "C" __global__ void draft_sum_rope(const float* __restrict__ part,
                                           const float* __restrict__ w, const float* __restrict__ invf,

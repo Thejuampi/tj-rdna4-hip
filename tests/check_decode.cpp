@@ -13,10 +13,27 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
+#include <numeric>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+namespace rdna4 {
+struct DraftSweep {
+  // Bypass the captured graph for an independent v2 sequential reference.
+  static void sequential(Engine& e, int pos, int n) {
+    auto& d = *e.draft();
+    CK_HIP(hipMemcpyAsync(d.d_pos_, &pos, sizeof(pos), hipMemcpyHostToDevice, e.stream()));
+    d.run_lin(e, d.fc_, d.d_feats_, d.d_denc_, n);
+    d.run_rms(e, d.d_denc_, d.enc_norm_, d.d_dencn_, n);
+    for (int i = 0; i < 5; ++i) d.run_gguf_kv(e, i, n, d.d_dencn_, i != 0);
+    CK_HIP(hipStreamSynchronize(e.stream()));
+  }
+  static bool supported(Engine& e) { return e.draft()->fast_head(e); }
+};
+} // namespace rdna4
 
 namespace {
 using namespace rdna4;
@@ -181,11 +198,76 @@ void trace_verify_sweep(Engine& engine, Trace& trace) {
   }
 }
 
+void check_compact(Engine& e, int pos, const int* ids, const std::vector<float>& logits,
+                   topk::Batch* batch) {
+  std::memset(&batch->row[0], 0xa5, sizeof(topk::Row));
+  auto guard = batch->row[0];
+  if (!e.draft()->propose_tree(e, ids[0], pos, batch) ||
+      std::memcmp(&guard, &batch->row[0], sizeof guard))
+    throw std::runtime_error("Compact proposal unavailable or overwrote row zero");
+  std::vector<float> raw(15*VOCAB);
+  CK_HIP(hipMemcpy(raw.data(), e.d_logits_batch()+VOCAB, raw.size()*sizeof(float), hipMemcpyDeviceToHost));
+  if (std::memcmp(raw.data(), logits.data()+VOCAB, raw.size()*sizeof(float)))
+    throw std::runtime_error("Compact proposal changed full logits at " + std::to_string(pos));
+  std::vector<int> order(VOCAB);
+  std::iota(order.begin(), order.end(), 0);
+  for (int r = 1; r <= 15; ++r) {
+    auto* scores = logits.data()+r*VOCAB;
+    std::partial_sort(order.begin(), order.begin()+topk::keep, order.end(), [&](int a, int b) {
+      return topk::key(scores[a], a) > topk::key(scores[b], b);
+    });
+    const auto& row = batch->row[r];
+    topk::Entry actual[topk::width];
+    for (int j = 0; j < topk::width; ++j) actual[j] = row.load(j);
+    std::sort(std::begin(actual), std::end(actual), [](auto a, auto b) {
+      return topk::key(a.raw, a.id) > topk::key(b.raw, b.id);
+    });
+    bool match = ids[r] == order[0] && !std::memcmp(&row.excluded, scores+order[topk::width], sizeof(float));
+    for (int j = 0; j < topk::width; ++j)
+      match &= actual[j].id == order[j] && !std::memcmp(&actual[j].raw, scores+order[j], sizeof(float));
+    if (!match) throw std::runtime_error("Compact top-128/rank-129 mismatch at " + std::to_string(pos+r));
+  }
+}
+
+// Compare every word, including uncommitted rows. Reset to the identical
+// pre-injection state before each run. Do the real commit last.
+void check_inject(Engine& e, int pos, int n) {
+  auto& d = *e.draft();
+  using Planes = std::vector<std::vector<uint16_t>>;
+  Planes k, v, ref_k, ref_v, got_k, got_v;
+  CK_HIP(hipStreamSynchronize(e.stream()));
+  d.save_kv_to_host(k,v);
+  for (int start : {0, 2063, 294896, pos}) {
+    d.restore_kv_from_host(k,v);
+    DraftSweep::sequential(e, start, n);
+    d.save_kv_to_host(ref_k,ref_v);
+    d.restore_kv_from_host(k,v);
+    d.inject(e, start, n);
+    CK_HIP(hipStreamSynchronize(e.stream()));
+    d.save_kv_to_host(got_k,got_v);
+    for (int layer = 0; layer < 5; ++layer) for (int slot = 0; slot < 2064; ++slot) {
+      bool written = (slot + 2064 - start%2064)%2064 < n;
+      auto equal = [&](const Planes& actual, const Planes& ref, const Planes& before) {
+        auto* row = actual[layer].data()+slot*1024;
+        return !std::memcmp(row, ref[layer].data()+slot*1024, 2048) &&
+               (written || !std::memcmp(row, before[layer].data()+slot*1024, 2048));
+      };
+      if (!equal(got_k,ref_k,k) || !equal(got_v,ref_v,v))
+        throw std::runtime_error("Draft KV mismatch T=" + std::to_string(n) + " pos=" + std::to_string(start) +
+                                 " layer=" + std::to_string(layer) + " slot=" + std::to_string(slot));
+    }
+  }
+}
+
 // Phase 2 only. Force every commit width, crossing the 2064-row ring in
 // the middle of a partial commit. Compare all 15 proposal rows before the
 // teacher reuses its logits buffer, then the teacher scores and final rings.
 void trace_draft(Engine& engine, Trace& trace) {
   auto& draft = *engine.draft();
+  topk::Batch* out = nullptr;
+  if (DraftSweep::supported(engine))
+    CK_HIP(hipHostMalloc(reinterpret_cast<void**>(&out), sizeof(*out), hipHostMallocDefault));
+  std::unique_ptr<topk::Batch, decltype(&hipHostFree)> pinned(out, hipHostFree);
   constexpr int start = WIN + 16 - 32;
   std::vector<int> prompt(start);
   for (int i = 0; i < start; ++i) prompt[i] = 256 + (7919 * i) % 100000;
@@ -202,9 +284,11 @@ void trace_draft(Engine& engine, Trace& trace) {
     draft.propose(engine, ids[0], pos, ids + 1);
     CK_HIP(hipMemcpy(logits.data(), engine.d_logits_batch(), logits.size() * sizeof(float), hipMemcpyDeviceToHost));
     for (int i = 1; i < 16; ++i) trace.step(pos+i, ids[i], {logits.data()+i*VOCAB, VOCAB});
+    if (out) check_compact(engine, pos, ids, logits, out);
     engine.verify16(ids, pos, picks, logits.data());
     for (int i = 0; i < 16; ++i) trace.step(pos+i, picks[i], {logits.data()+i*VOCAB, VOCAB});
-    draft.inject(engine, pos, n);
+    if (out) check_inject(engine, pos, n);
+    else draft.inject(engine, pos, n);
     ids[0] = picks[n-1];
     pos += n;
   }
@@ -213,6 +297,7 @@ void trace_draft(Engine& engine, Trace& trace) {
   draft.save_kv_to_host(keys, values);
   for (const auto& k : keys) trace.ring(k);
   for (const auto& v : values) trace.ring(v);
+  if (out) std::puts("[DRAFT] compact logits, IDs, rank 129 and sequential KV T=1..16 incl. wraps matched");
 }
 }  // namespace
 

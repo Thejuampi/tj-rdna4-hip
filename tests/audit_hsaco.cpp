@@ -374,13 +374,13 @@ void audit_isa(const Kernels& ks, const char* path, bool delta) {
     "ver16_norm_split4", "ver16_norm_delta", "f32_to_f16_plain", "ggml_sum_silu_f16",
     "r3_norm_pack256", "r3_add_norm_pack256", "r3_q8_kv256",
     "prefill_wmma_full_q8", "prefill_wmma_full_f16", "prefill_wmma_slide_q8", "prefill_wmma_slide_f16",
-    "sample_top128_tiles", "sample_top128_rows"
+    "sample_top128_tiles", "sample_top128_rows", "draft_inject_kv16", "draft_inject_finish"
   };
   // Check the launch bound in the object independently of the host grid in replay.
   constexpr struct { Bytes name; U vgpr, lds; } original[] = {
-    {"ggml_gemm_v16_full_IQ3_XXS", 70, 18048},
-    {"ggml_gemm_v16_full_IQ3_S",   80, 19072},
-    {"ggml_gemm_v16_full_IQ2_S",   69, 25216},
+    {"ggml_gemm_v16_full_IQ3_XXS", 72, 17920},
+    {"ggml_gemm_v16_full_IQ3_S",   64, 18944},
+    {"ggml_gemm_v16_full_IQ2_S",   70, 25088},
   };
   unsigned compact = 0, direct = 0, four = 0, fused = 0;
   unsigned found = 0, gemv = 0, pairs = 0, mix = 0, tiles = 0, draft = 0;
@@ -395,6 +395,11 @@ void audit_isa(const Kernels& ks, const char* path, bool delta) {
     auto body = disassembly(k, text);
     check(body.find("global_inv") == Bytes::npos, k, "unexpected global_inv");
     check(body.find("scratch_") == Bytes::npos, k, "unexpected scratch access");
+    if (n == "draft_inject_kv16") {
+      unsigned wmma = 0;
+      for (size_t i = 0; (i = body.find("v_wmma_f32_16x16x16_f16", i)) != Bytes::npos; ++i) ++wmma;
+      check(wmma == 16, k, "expected sixteen K16 WMMAs per injection split");
+    }
     for (const auto& ref : original) if (n == ref.name) {
       check(k.max_threads == 256 && k.vgpr == ref.vgpr && k.group == ref.lds,
             k, "verify16 workgroup size or VGPR/LDS mismatch");
@@ -441,7 +446,7 @@ void audit_isa(const Kernels& ks, const char* path, bool delta) {
     }
   }
   require(found == std::size(required) && gemv == 15 && pairs == 15 &&
-          mix == 14 && tiles == 15 && draft == 26 && compact == std::size(original) &&
+          mix == 14 && tiles == 15 && draft == 28 && compact == std::size(original) &&
           direct == 45 && four == 9 && fused == 6, "incomplete ISA coverage");
   std::printf("ISA: 0 global_inv in %u stages (decode, verify, prefill, sampling and fallbacks), "
               "%u GEMV, %u pairs, %u V16 full, %u direct (%u four-wave, %u fused) and %u draft kernels. "
@@ -455,9 +460,20 @@ unsigned audit(const char* path, const char* isa = nullptr, bool delta = false) 
   auto ks = Elf(image(file)).audit();
   if (isa) audit_isa(ks, isa, delta);
   U vg = 0, sg = 0;
+  unsigned drafts = 0, inject = 0;
   for (auto& k : ks) {
+    drafts += k.name.starts_with("draft_");
+    if (k.name == "draft_inject_kv16" || k.name == "draft_inject_finish") {
+      ++inject;
+      std::printf("%.*s: VGPR %llu, SGPR %llu, LDS %llu B, spills 0/0, private 0 B\n",
+                  int(k.name.size()), k.name.data(), k.vgpr, k.sgpr, k.group);
+    }
     if (k.vgpr > vg) vg = k.vgpr;
     if (k.sgpr > sg) sg = k.sgpr;
+  }
+  if (ks.size() != 1 || ks[0].name != "weight_delta") {
+    require(ks.size() == 347 && drafts == 28, "unexpected main or draft kernel count");
+    require(inject == 2, "missing mandatory draft injection kernel");
   }
   U hash = 14695981039346656037ull;
   for (unsigned char c : file) hash = (hash ^ c) * 1099511628211ull;

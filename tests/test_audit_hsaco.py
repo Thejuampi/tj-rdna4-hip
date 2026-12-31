@@ -79,6 +79,18 @@ main_isa = build / 'rdna4_kernels.isa'
 delta_isa = build / 'weight_delta.isa'
 main_hsaco = build / 'rdna4_kernels.hsaco'
 delta_hsaco = build / 'weight_delta.hsaco'
+module = main_hsaco.read_bytes()
+with tempfile.TemporaryDirectory(dir=build) as tmp:
+    path = Path(tmp) / 'main.hsaco'
+    for symbol in (b'draft_inject_kv16', b'draft_inject_finish'):
+        # Rename every reference together so the ELF remains internally valid.
+        path.write_bytes(module.replace(symbol, symbol[:-1] + b'X'))
+        result = subprocess.run([auditor, path], capture_output=True)
+        assert result.returncode == 1 and b'missing mandatory draft injection kernel' in result.stderr
+    path.write_bytes(module.replace(b'draft_inject_kv16', b'other_inject_kv16'))
+    result = subprocess.run([auditor, path], capture_output=True)
+    assert result.returncode == 1 and b'unexpected main or draft kernel count' in result.stderr
+print('PASS mandatory injection symbols and exact draft kernel count')
 if main_isa.exists() or delta_isa.exists():
     main = main_isa.read_bytes()
     delta = delta_isa.read_bytes()
@@ -97,12 +109,15 @@ if main_isa.exists() or delta_isa.exists():
                b'ver16_qk_write_q8', b'lc_attn_ver16_q8',
                b'lc_attn_ver16_slide', b'ggml_gemm_v16_full_IQ4_XS', b'ggml_gemm_v16_full_IQ3_XXS',
                b'ver16_kv_q8_0', b'raw_pick_final', b'prefill_wmma_full_q8', b'draft_qkv16',
-               b'ggml_gemm_pre64_direct_silu_IQ3_S', b'sample_top128_tiles', b'sample_top128_rows')
+               b'ggml_gemm_pre64_direct_silu_IQ3_S', b'sample_top128_tiles', b'sample_top128_rows',
+               b'draft_inject_kv16', b'draft_inject_finish')
         for symbol in (*hot, b'weight_delta'):
             src = delta if symbol == b'weight_delta' else main
             start = src.index(b'<' + symbol + b'>:')
             pos = src.index(b'\n', start) + 1
             reject(b'unexpected global_inv', src, src[:pos] + b'global_inv ' + src[pos:])
+        pos = main.index(b'v_wmma_f32_16x16x16_f16', main.index(b'<draft_inject_kv16>:'))
+        reject(b'expected sixteen K16 WMMAs', main, main[:pos] + b'x' + main[pos+1:])
         pos = main.index(b'v_wmma_f32_16x16x16_f16', main.index(b'<prefill_wmma_full_q8>:'))
         reject(b'missing QK or PV', main, main[:pos] + b'x' + main[pos+1:])
         pos = delta.index(b': ', delta.index(b'// ')) + 2
@@ -116,4 +131,4 @@ if main_isa.exists() or delta_isa.exists():
         result = subprocess.run([auditor, '--isa', delta_isa, '--delta-isa', delta_isa,
                                  delta_hsaco, delta_hsaco], capture_output=True)
         assert result.returncode == 1 and b'wrong ISA module' in result.stderr
-    print(f'PASS {len(hot) + 7} rejected ISA cases, including stale words, missing MIX and wrong module')
+    print(f'PASS {len(hot) + 8} rejected ISA cases, including stale words, missing MIX and wrong module')

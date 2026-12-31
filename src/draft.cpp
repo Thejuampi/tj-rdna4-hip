@@ -1,7 +1,9 @@
 #include "draft.h"
+#include "kernels/draft_inject.h"
 #include "npz_reader.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <utility>
@@ -9,6 +11,39 @@
 namespace rdna4 {
 
 namespace {
+template<class F>
+hipGraphExec_t capture_draft(hipStream_t st, F fn) {
+  hipGraph_t g = nullptr;
+  hipGraphExec_t exec = nullptr;
+  CK_HIP(hipStreamBeginCapture(st, hipStreamCaptureModeRelaxed));
+  try {
+    fn();
+  } catch (...) {
+    if (hipStreamEndCapture(st, &g) == hipSuccess && g) (void)hipGraphDestroy(g);
+    throw;
+  }
+  CK_HIP(hipStreamEndCapture(st, &g));
+  const auto status = hipGraphInstantiate(&exec, g, nullptr, nullptr, 0);
+  (void)hipGraphDestroy(g);
+  CK_HIP(status);
+  return exec;
+}
+
+int inject_group_size() {
+  char mode[16]{};
+  size_t size = 0;
+  if (!getenv_s(&size, mode, sizeof mode, "TJ_DFLASH_GROUPED_INJECT")) {
+    if (!std::strcmp(mode, "0")) return 0;
+    if (!std::strcmp(mode, "5")) return 5;
+    if (!std::strcmp(mode, "10")) return 10;
+  }
+  return 5;
+}
+
+topk::Batch* compact_output(float* part) {
+  return reinterpret_cast<topk::Batch*>(reinterpret_cast<topk::Entry*>(part) + topk::partials);
+}
+
 int k_slot(int K) {
   if (K == 4096) return 0;
   if (K == 6656) return 1;
@@ -245,6 +280,7 @@ bool DFlashDraft::load(Engine& eng, const std::string& path, std::string* err) {
   free_all();
   double t0 = now_ms();
   maxt_ = eng.config().max_t;
+  inject_group_ = inject_group_size();
   char magic[4];
   if (!std::ifstream(path, std::ios::binary).read(magic, sizeof(magic))) {
     if (err) *err = "Cannot read draft header: " + path;
@@ -292,7 +328,8 @@ bool DFlashDraft::load(Engine& eng, const std::string& path, std::string* err) {
   }
   // Encoder K/V use 26 splits at T<=16, else 4.
   static_assert(4 * INTER >= 8 * H && 4 * INTER >= 26 * 1024);
-  d_part_ = gguf ? fb(std::max(4 * 16 * INTER, 4 * maxt_ * 1024), 1) : fb(39 * 16, H);
+  part_bytes_ = (gguf ? std::max(4 * 16 * INTER, 4 * maxt_ * 1024) : 39 * 16 * H) * sizeof(float);
+  d_part_ = static_cast<float*>(galloc(part_bytes_, gpu_allocs_));
   d_pos_ = static_cast<int*>(galloc(16, gpu_allocs_));
 
   for (int s = 0; s < 2; s++) {
@@ -319,6 +356,8 @@ void DFlashDraft::destroy_graphs() {
     if (exec) (void)hipGraphExecDestroy(std::exchange(exec, nullptr));
   };
   destroy(graph_propose_);
+  destroy(graph_propose_tree_);
+  tree_output_ = nullptr;
   for (auto& exec : graph_inject_) destroy(exec);
   destroy(graph_inject_max_);
 }
@@ -334,6 +373,8 @@ void DFlashDraft::free_all() {
   if (h_proposal_) { (void)hipHostFree(h_proposal_); h_proposal_ = nullptr; }
   d_feats_ = nullptr;
   d_half_ = nullptr;
+  d_part_ = nullptr;
+  part_bytes_ = 0;
   ready_ = false;
 }
 
@@ -445,6 +486,33 @@ void DFlashDraft::run_gguf_kv(Engine& eng, int i, int T, float* input, bool prep
 void DFlashDraft::run_inject_body(Engine& eng, int T) {
   run_lin(eng, fc_, d_feats_, d_denc_, T);
   run_rms(eng, d_denc_, enc_norm_, d_dencn_, T);
+  constexpr size_t partial_bytes = 10 * 26 * 16 * 1024 * sizeof(float);
+  static_assert(partial_bytes == 256 * 5 * H * sizeof(_Float16) && partial_bytes == 17039360);
+  if (fc_.format == DraftLinear::Q4_K && T >= 2 && T <= 16 && inject_group_ &&
+      size_t(maxt_) * 5 * H * sizeof(_Float16) >= partial_bytes) {
+    // RMS has consumed d_denc_. FC has consumed d_half_. The same stream
+    // retires each finish before the next group or proposal reuses its planes.
+    auto* input = reinterpret_cast<_Float16*>(d_denc_);
+    auto* partial = reinterpret_cast<float*>(d_half_);
+    int n = T * H;
+    void* prep[] = {&d_dencn_, &input, &n};
+    eng.launch_kernel("f32_to_f16_plain", n / 256, 1, 1, 256, prep);
+    for (int first = 0; first < 10; first += inject_group_) {
+      InjectBindings b{};
+      for (int j = 0; j < inject_group_; ++j) {
+        int m = first+j, layer = m%5;
+        auto& l = layers_[layer];
+        b.weight[j] = m < 5 ? l.k.data : l.v.data;
+        b.ring[j] = m < 5 ? kvK_[layer] : kvV_[layer];
+        if (m < 5) b.k_norm[j] = l.attn_k_norm;
+      }
+      void* project[] = {&input, &b, &partial, &T};
+      eng.launch_kernel("draft_inject_kv16", 8, 26, inject_group_, 256, project);
+      void* finish[] = {&partial, &b, &invf_, &d_pos_, &T};
+      eng.launch_kernel("draft_inject_finish", 8 * inject_group_, T, 1, 128, finish);
+    }
+    return;
+  }
   // All ten K/V projections share one prepared encoder input. GEMV reads FP32 directly.
   for (int i = 0; i < 5; i++) {
     if (fc_.format == DraftLinear::Q4_K) {
@@ -464,7 +532,13 @@ void DFlashDraft::run_inject_body(Engine& eng, int T) {
   }
 }
 
-void DFlashDraft::run_propose_body(Engine& eng) {
+bool DFlashDraft::fast_head(Engine& eng) const {
+  const auto& head = eng.weights().g_head;
+  return fc_.format == DraftLinear::Q4_K && eng.weights().is_gguf &&
+         head.type == GGML_TYPE_IQ4_XS && head.rows == VOCAB && head.K == H;
+}
+
+void DFlashDraft::run_propose_body(Engine& eng, bool tree) {
   const bool gguf = fc_.format == DraftLinear::Q4_K;
   // The teacher's 16-row logits arena is idle until the proposal head.
   // Borrow it for Q8/K26/V26 planes without growing the draft workspace.
@@ -557,13 +631,23 @@ void DFlashDraft::run_propose_body(Engine& eng) {
   int* d_pids = eng.d_pick_ids();
   float* d_pvals = eng.d_pick_vals();
   const auto& head = eng.weights().g_head;
-  if (gguf && eng.weights().is_gguf && head.type == GGML_TYPE_IQ4_XS && head.rows == VOCAB && head.K == H) {
+  if (fast_head(eng)) {
     float eps = RMS_EPS;
     void* an[] = {&d_dx_, &output_norm_, &d_half_, &eps};
     eng.launch_kernel("draft_head_rms", 15, 1, 1, 256, an);
     auto* data = head.data;
     void* ah[] = {&d_half_, &data, &logits};
     eng.launch_kernel("draft_head_iq4_xs", (VOCAB+127)/128, 1, 1, 256, ah);
+    if (tree) {
+      auto* raw = logits + VOCAB;
+      auto* parts = reinterpret_cast<topk::Entry*>(d_part_);
+      auto* out = compact_output(d_part_);
+      void* tiles[] = {&raw, &parts};
+      eng.launch_kernel("sample_top128_tiles", topk::tiles, 15, 1, topk::threads, tiles);
+      void* rows[] = {&parts, &out};
+      eng.launch_kernel("sample_top128_rows", 1, 15, 1, topk::threads, rows);
+      return;
+    }
     // Preserve logits[1..15] for --draft-sweep. The final down planes are dead.
     void* ab[] = {&logits, &d_part_};
     eng.launch_kernel("draft_pick_blocks", (VOCAB+1023)/1024, 15, 1, 256, ab);
@@ -587,22 +671,6 @@ void DFlashDraft::ensure_graphs(Engine& eng) {
   CK_HIP(hipStreamSynchronize(st));
 
   // All draft launches use the engine's current non-default stream.
-  auto capture = [&](auto fn) -> hipGraphExec_t {
-    hipGraph_t g = nullptr;
-    hipGraphExec_t exec = nullptr;
-    CK_HIP(hipStreamBeginCapture(st, hipStreamCaptureModeRelaxed));
-    try {
-      fn();
-    } catch (...) {
-      if (hipStreamEndCapture(st, &g) == hipSuccess && g) (void)hipGraphDestroy(g);
-      throw;
-    }
-    CK_HIP(hipStreamEndCapture(st, &g));
-    const auto status = hipGraphInstantiate(&exec, g, nullptr, nullptr, 0);
-    (void)hipGraphDestroy(g);
-    CK_HIP(status);
-    return exec;
-  };
   // Widths 2..15 share the 16-row GGUF handles. NPZ uses its prefill
   // GEMM for these widths, so prime it even when max_t == 16.
   run_inject_body(eng, 1);
@@ -614,9 +682,9 @@ void DFlashDraft::ensure_graphs(Engine& eng) {
 
   // Ring stores must stop exactly at the committed prefix, including wraps.
   for (int t = 1; t <= 16; ++t)
-    graph_inject_[t - 1] = capture([&, t]() { run_inject_body(eng, t); });
-  if (maxt_ > 16) graph_inject_max_ = capture([&]() { run_inject_body(eng, maxt_); });
-  graph_propose_ = capture([&]() { run_propose_body(eng); });
+    graph_inject_[t - 1] = capture_draft(st, [&, t]() { run_inject_body(eng, t); });
+  if (maxt_ > 16) graph_inject_max_ = capture_draft(st, [&]() { run_inject_body(eng, maxt_); });
+  graph_propose_ = capture_draft(st, [&]() { run_propose_body(eng); });
 }
 
 void DFlashDraft::inject(Engine& eng, int p0, int T, int feature_row) {
@@ -654,6 +722,36 @@ void DFlashDraft::propose(Engine& eng, int anchor_tok, int pos, int out15[15]) {
   CK_HIP(hipMemcpyAsync(h_proposal_->picks, eng.d_pick_ids() + 1, 15 * sizeof(int), hipMemcpyDeviceToHost, st));
   CK_HIP(hipStreamSynchronize(st));
   std::memcpy(out15, h_proposal_->picks, 15 * sizeof(int));
+}
+
+bool DFlashDraft::propose_tree(Engine& eng, int anchor_tok, int pos, topk::Batch* pinned_out) {
+  constexpr size_t required = topk::partials * sizeof(topk::Entry) + sizeof(topk::Batch);
+  static_assert(required == 840000 && 15 * sizeof(topk::Row) == 13500);
+  if (!ready_ || !pinned_out || !fast_head(eng) || !d_part_ || part_bytes_ < required ||
+      !eng.d_logits_batch()) return false;
+
+  hipStream_t st = eng.stream();
+  auto body = [&] {
+    run_propose_body(eng, true);
+    CK_HIP(hipMemcpyAsync(&pinned_out->row[1], compact_output(d_part_), 15 * sizeof(topk::Row),
+                          hipMemcpyDeviceToHost, st));
+  };
+  // The engine allocates its pinned batch lazily. Bind the D2H node only
+  // once its address is known and recapture if the caller changes it.
+  if (eng.config().use_graphs && (!graph_propose_tree_ || tree_output_ != pinned_out)) {
+    if (graph_propose_tree_) CK_HIP(hipGraphExecDestroy(std::exchange(graph_propose_tree_, nullptr)));
+    graph_propose_tree_ = capture_draft(st, body);
+    tree_output_ = pinned_out;
+  }
+  eng.weights().embed.embed_rows(&anchor_tok, 1, h_proposal_->anchor);
+  h_proposal_->pos = pos;
+  CK_HIP(hipMemcpyAsync(d_pos_, &h_proposal_->pos, sizeof(int), hipMemcpyHostToDevice, st));
+  CK_HIP(hipMemcpyAsync(d_dx_, h_proposal_->anchor, H * sizeof(float), hipMemcpyHostToDevice, st));
+  CK_HIP(hipMemcpyAsync(d_dx_ + H, mask_rows_ + H, 15 * H * sizeof(float), hipMemcpyDeviceToDevice, st));
+  if (eng.config().use_graphs) CK_HIP(hipGraphLaunch(graph_propose_tree_, st));
+  else body();
+  CK_HIP(hipStreamSynchronize(st));
+  return true;
 }
 
 void DFlashDraft::save_kv_to_host(std::vector<std::vector<uint16_t>>& dk, std::vector<std::vector<uint16_t>>& dv) const {

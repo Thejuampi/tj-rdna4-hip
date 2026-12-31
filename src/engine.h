@@ -88,6 +88,7 @@ public:
   void clear_prefix_ckpt();
   DFlashDraft* draft() const { return draft_.get(); }
   bool has_draft() const { return draft_ != nullptr; }
+  void prepare_bench_prefix(int target_pos, bool with_draft);
   void bench_draft(int pos0);
 
   // Helpers used by Draft / Benchmarks

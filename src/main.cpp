@@ -512,7 +512,7 @@ struct CommandLine {
   bool verify_spec_exact = false;
   bool serve_mode = false;
   rdna4::SamplerParams cli_sampler;
-  int bench_pos = 0;
+  std::vector<int> bench_positions = {0};
   bool quality_gate = false;
   bool gate_no_basic = false;
   bool gate_no_tools = false;
@@ -610,7 +610,10 @@ std::optional<int> CommandLine::parse(int argc, char** argv) {
     else if (a == "--bench-draft") bench_draft_mode = true;
     else if (a == "--profile") profile_mode = true;
     else if (a == "--verify-spec-exact") verify_spec_exact = true;
-    else if (a == "--bench-pos") bench_pos = std::atoi(next());
+    else if (a == "--bench-pos") {
+      bench_positions = parse_ints(next());
+      if (bench_positions.empty()) bench_positions.push_back(0);
+    }
     else if (a == "--quality-gate") quality_gate = true;
     else if (a == "--needles") needles_str = next();
     else if (a == "--no-basic") gate_no_basic = true;
@@ -656,7 +659,7 @@ std::optional<int> CommandLine::parse(int argc, char** argv) {
                   "  --quality-gate        (run math/code/tools/needle quality gates)\n"
                   "  --needles 16,80,160,256 (needle depths in K tokens; empty for none)\n"
                   "  --bench               (run raw prefill/decode bench)\n"
-                  "  --bench-pos N         (advance KV to N before bench)\n",
+                  "  --bench-pos N[,N...]  (advance KV to N before bench; comma list reuses one process)\n",
                   cfg.model_dir.c_str(), cfg.max_ctx);
       return 0;
     } else {
@@ -820,11 +823,11 @@ int CommandLine::run() {
     }
 
     if (profile_mode) {
-      eng.profile_at(bench_pos);
+      for (int bp : bench_positions) eng.profile_at(bp);
     }
 
     if (bench_draft_mode) {
-      eng.bench_draft(bench_pos);
+      for (int bp : bench_positions) eng.bench_draft(bp);
     }
 
     if (verify_spec_exact) {
@@ -875,40 +878,36 @@ int CommandLine::run() {
   auto run_benchmark = [&](EngineSession& session) {
     auto& eng = session.engine;
     const auto& config = eng.config();
-    eng.kv().ensure_tokens(bench_pos + 512);
-    if (config.use_graphs) eng.ensure_graphs();
     std::vector<int> dummy(config.max_t, 954);
-    int pos = 0;
-    while (pos < bench_pos) {
-      int seg = std::min(config.max_t, bench_pos - pos);
-      eng.forward_tokens(dummy.data(), seg, pos);
-      pos += seg;
+    for (int target_pos : bench_positions) {
+      eng.prepare_bench_prefix(target_pos, false);
+      int pos = eng.pos();
+      rdna4::print_mem_stats("bench-at-pos");
+      // Prefill T=256 (graphed)
+      eng.forward_tokens(dummy.data(), 256, pos);
+      CK_HIP(hipStreamSynchronize(eng.stream()));
+      double t0 = rdna4::now_ms();
+      int npre = 5;
+      for (int i = 0; i < npre; i++) eng.forward_tokens(dummy.data(), 256, pos);
+      CK_HIP(hipStreamSynchronize(eng.stream()));
+      double pre_ms = (rdna4::now_ms() - t0) / npre;
+      // Verify T=16 (graphed, lossless FP16-WMMA)
+      int picks[16];
+      eng.verify16(dummy.data(), pos, picks);
+      t0 = rdna4::now_ms();
+      int nver = 8;
+      for (int i = 0; i < nver; i++) eng.verify16(dummy.data(), pos, picks);
+      double ver_ms = (rdna4::now_ms() - t0) / nver;
+      // Decode T=1 (graphed)
+      eng.decode1(954, pos);
+      t0 = rdna4::now_ms();
+      int ndec = 10;
+      for (int i = 0; i < ndec; i++) eng.decode1(954, pos);
+      double dec_ms = (rdna4::now_ms() - t0) / ndec;
+      std::printf("[BENCH pos=%6d] prefill256=%.2fms (%.0f tok/s) | verify16=%.2fms | decode1=%.2fms (%.2f tok/s)\n",
+                  pos, pre_ms, 256000.0 / pre_ms, ver_ms, dec_ms, 1000.0 / dec_ms);
+      std::fflush(stdout);
     }
-    CK_HIP(hipStreamSynchronize(eng.stream()));
-    rdna4::print_mem_stats("bench-at-pos");
-    // Prefill T=256 (graphed)
-    eng.forward_tokens(dummy.data(), 256, pos);
-    CK_HIP(hipStreamSynchronize(eng.stream()));
-    double t0 = rdna4::now_ms();
-    int npre = 5;
-    for (int i = 0; i < npre; i++) eng.forward_tokens(dummy.data(), 256, pos);
-    CK_HIP(hipStreamSynchronize(eng.stream()));
-    double pre_ms = (rdna4::now_ms() - t0) / npre;
-    // Verify T=16 (graphed, lossless FP16-WMMA)
-    int picks[16];
-    eng.verify16(dummy.data(), pos, picks);
-    t0 = rdna4::now_ms();
-    int nver = 8;
-    for (int i = 0; i < nver; i++) eng.verify16(dummy.data(), pos, picks);
-    double ver_ms = (rdna4::now_ms() - t0) / nver;
-    // Decode T=1 (graphed)
-    eng.decode1(954, pos);
-    t0 = rdna4::now_ms();
-    int ndec = 10;
-    for (int i = 0; i < ndec; i++) eng.decode1(954, pos);
-    double dec_ms = (rdna4::now_ms() - t0) / ndec;
-    std::printf("[BENCH pos=%6d] prefill256=%.2fms (%.0f tok/s) | verify16=%.2fms | decode1=%.2fms (%.2f tok/s)\n",
-                pos, pre_ms, 256000.0 / pre_ms, ver_ms, dec_ms, 1000.0 / dec_ms);
   };
 
   auto& registry = app.registry;

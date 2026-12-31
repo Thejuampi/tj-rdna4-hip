@@ -30,7 +30,18 @@ struct DraftProposal {
   int match = 0;     // length of the longest previously seen token suffix
   int support = 0;   // occurrences of the winning next token
   int total = 0;     // occurrences with a continuation
+  bool has_more = false; // local source has a 16th ID beyond the 15 proposed
 };
+
+// Snapshot of the last Engine::generate on this thread. Keep diagnostics
+// out of the wire result and count actual work even across a rewind.
+struct SpeculationStats {
+  int rounds = 0;
+  int local_16 = 0;        // available before routing, including declined proposals
+  int accepted_15 = 0;     // all routes
+  int local_16_hits = 0;   // verified that local path and accepted all 15
+};
+SpeculationStats last_speculation_stats();
 
 // Row i is valid only if all earlier input hypotheses matched. This loop is
 // shared by the engine and CPU replay. Always emit the TARGET pick, including
@@ -78,13 +89,16 @@ private:
 
   const Tokenizer* tokenizer_ = nullptr;  // borrowed from the active session
   std::vector<int> edit_;
+  int edit_pos_ = 0, edit_gap_ = 0;
+  std::array<int, 3> edit_anchor_{};
+  void advance_edit(int token);
   std::string identifiers_, prefix_;
   std::array<int, 8> prefix_ids_{};
   void prepare_text(std::span<const int> prompt);
   DraftProposal aligned() const;
 };
 
-// Latencies in ms. Priors come from the archived 0K/142K timings and are
+// Latencies in ms. Priors come from v1.2.0 0K/80K/142K timings and are
 // updated from this request's synchronized calls. No extra device events.
 class SpeculationGate {
 public:
@@ -100,7 +114,7 @@ private:
   static Band band(const DraftProposal& draft);
   static constexpr std::array<double, Bands> prior_ = {0.52, 0.84, 0.90, 0.97, 0.68};
   std::array<double, Bands> acceptance_ = prior_;
-  double decode_ms_, verify_ms_, draft_ms_ = 5.0;
+  double decode_ms_, verify_ms_, draft_ms_;
 };
 
 } // namespace rdna4

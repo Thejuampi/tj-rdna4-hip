@@ -898,7 +898,7 @@ __device__ __forceinline__ half8 iq_half8_r16(IqHalfScale d, uint32_t g0, uint32
   return __builtin_bit_cast(half8, pairs);
 }
 
-// Exact half2 factors for WMMA. Insert 0x64 as the high byte of each half
+// Exact half2 factors. Insert 0x64 as the high byte of each half
 // so the low byte x represents 1024+x. Apply the block scale only at the end.
 __device__ __forceinline__ half2v magic_pair(uint32_t bytes, int pair) {
   uint32_t bits = __builtin_amdgcn_perm(0x64u, bytes, pair ? 0x04030402u : 0x04010400u);
@@ -999,6 +999,14 @@ __device__ __forceinline__ float mix_factor(uint32_t pair, float d) {
   return w;
 }
 
+// The two subgroups share one pair of exact integer scale factors.
+template<int Bias>
+__device__ __forceinline__ float mix_scale(uint32_t bytes, int pair, int sub, float d) {
+  half2v sc = magic_pair(bytes, pair) - (half2v){1024 + Bias, 1024 + Bias};
+  uint32_t bits = __builtin_bit_cast(uint32_t, sc);
+  return sub ? mix_factor<1>(bits, d) : mix_factor<0>(bits, d);
+}
+
 template<class Fn>
 __device__ __forceinline__ void emit_factors(int u, half8 factors, float d, Fn&& fn) {
   vu4 pairs = __builtin_bit_cast(vu4, factors);
@@ -1074,7 +1082,7 @@ __device__ __forceinline__ LaneBlock load_lane_r16(const uint16_t* g, int h, int
 }
 
 template <int QT, bool Packed, bool Stream = false, bool PerLane = false,
-          bool ScaleLut = false, typename Fn>
+          bool ScaleLut = false, bool Gemv = false, typename Fn>
 __device__ __forceinline__ void lane_ib_r16(const uint16_t* g, const LaneBlock& b, int j,
                                             int z, int h, int c, const uint32_t* grid,
                                             Fn&& fn, bool valid, uint2 lane_masks = {},
@@ -1103,7 +1111,38 @@ __device__ __forceinline__ void lane_ib_r16(const uint16_t* g, const LaneBlock& 
         codes[k] = (q[i] >> shift) & 0x03030303u;
         if constexpr (QT == 11) codes[k] |= ((b.mask[i] >> ib) & 0x01010101u) << 2;
       }
-      if constexpr (QT == 11) {
+      if constexpr (QT == 11 && Gemv && !Packed) {
+        // Assemble four six-bit scales in byte positions. Stripe z selects
+        // the adjacent pair for this ib, with the original FP32 multiplier.
+        uint32_t low = b.pairs[j & 1] >> (4 * (j >> 1));
+        uint32_t high = b.high >> (2 * j);
+        uint32_t scales = (low & 0x0f0f0f0fu) | ((high & 0x03030303u) << 4);
+        float dl = mix_scale<32>(scales, z, sub, (float)__builtin_bit_cast(_Float16, b.bd));
+        // Each byte is q + 4. Only the exact integers pass through FP16.
+        vu4 factors;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          half2v values = magic_pair(codes[k / 2], k & 1) - (half2v){1028, 1028};
+          factors[k] = __builtin_bit_cast(uint32_t, values);
+        }
+        emit_factors(u, __builtin_bit_cast(half8, factors), dl, fn);
+      } else if constexpr (QT == 10 && Gemv && !Packed) {
+        half2v dd = __builtin_bit_cast(half2v, b.scales);
+        uint32_t sc = b.pairs[j >> 1];
+        float dl = mix_scale<0>(sc & 0x0f0f0f0fu, j & 1, sub, (float)dd[0]);
+        float ml = mix_scale<0>((sc >> 4) & 0x0f0f0f0fu, j & 1, sub, (float)dd[1]);
+        float w[8];
+        #pragma unroll
+        for (int k = 0; k < 2; ++k) {
+          uint32_t bytes = codes[k];
+          // Keep the shared byte mask intact for four V_CVT_F32_UBYTEs.
+          asm("" : "+v"(bytes));
+          #pragma unroll
+          for (int i = 0; i < 4; ++i)
+            w[4 * k + i] = dl * (float)(uint8_t)(bytes >> (8 * i)) - ml;
+        }
+        fn(u, w);
+      } else if constexpr (QT == 11) {
         int pos = 8 * (2 * z + sub);
         uint32_t low = b.pairs[j & 1] >> (pos + 4 * (j >> 1));
         uint32_t high = b.high >> (pos + 2 * j);
@@ -1215,10 +1254,10 @@ __device__ __forceinline__ void for_each_u_r16(const uint16_t* __restrict__ sb_u
     LaneBlock odd  = load_lane_r16<QT, stream>(sb_u16, h, c, 1);
     #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      lane_ib_r16<QT, Packed, stream, PerLane, ScaleLut>(
+      lane_ib_r16<QT, Packed, stream, PerLane, ScaleLut, Gemv>(
           sb_u16, even, j, 0, h, c, grid_lds, fn, valid, lane_masks, lane_scale_ab);
       if constexpr (!Gemv && (Packed || !GemvGridLds<QT>::expand)) __builtin_amdgcn_sched_barrier(0);
-      lane_ib_r16<QT, Packed, stream, PerLane, ScaleLut>(
+      lane_ib_r16<QT, Packed, stream, PerLane, ScaleLut, Gemv>(
           sb_u16, odd, j, 1, h, c, grid_lds, fn, valid, lane_masks, lane_scale_ab);
       if (!wide || (j & 1)) __builtin_amdgcn_sched_barrier(0);
     }
@@ -2493,9 +2532,129 @@ __device__ __forceinline__ void ggml_gemm_pre64_direct_impl(const _Float16* __re
   }
 }
 
+// Split the last eight row tiles into quarters (O/down) or halves (gate/up).
+// All waves still produce A. Only eight-wave quarters split the consumer rows.
+template <int QT, bool Half, Pre64Out Mode = Pre64Out::Plain, typename Out>
+__device__ __forceinline__ void pre64_tail(const _Float16* xh, const uint8_t* w, Out* y,
+                                          int K, const float* other = nullptr) {
+  static_assert(H_DIM == 6656);
+  constexpr int rows = Half ? 3 * H_DIM : H_DIM, slices = Half ? 2 : 4;
+  constexpr int first = rows / 64 - 8, group_words = 16 * (sb256_bytes<QT>() / 2);
+  int nsb = Half ? H_DIM / 256 : K >> 8;
+  constexpr bool four = pre64_four_wave<QT>;
+  constexpr int fragments = four || Half ? 4 : 2, cols = four && Half ? 2 : 1;
+  int tail = blockIdx.x - first, row_block = first + tail / slices;
+  int tid = threadIdx.x, lane = tid & 31, c = lane & 15, h = lane >> 4;
+  int wv = __builtin_amdgcn_readfirstlane(tid >> 5);
+  int group = Half ? 8 * (tail & 1) + cols * wv : 4 * (tail & 3) + (wv & 3);
+  int r = 16 * (wv & 3) + c, row = Half ? c : 32 * (wv >> 2) + c;
+  const half8* wave_b = reinterpret_cast<const half8*>(xh) + group * 32 + lane;
+  const uint16_t* wrb = reinterpret_cast<const uint16_t*>(w) +
+                        (4 * row_block + (wv & 3)) * nsb * group_words;
+  auto& ash = pre64_direct_ash<QT>();
+  auto& grid = pre64_direct_grid<QT>();
+  if constexpr (IqGridLds<QT>::WORDS > 1) {
+    IqGridLds<QT>::load(grid, tid);
+    if constexpr (four) IqGridLds<QT>::load(grid, tid + 128);
+    pre64_lds_barrier();
+  }
+  constexpr bool per_lane = four || QT == 16 || QT == 17;
+  const uint2 masks = per_lane ? nibble_mask(c) : uint2{};
+  const _Float16 alpha = (_Float16)((2 * c + 1) * (float)iq_scale_unit<QT>);
+  const half2v ab = {alpha, (_Float16)(-1024.0f * alpha)};
+  float8 acc[fragments][cols] = {};
+  #pragma unroll 1
+  for (int s = 0; s < nsb; ++s) {
+    const uint16_t* sb = wrb + s * group_words;
+    LaneBlock stripe = load_lane_r16<QT>(sb, h, c, wv >> 2);
+    LaneBlock odd = {};
+    if constexpr (four) odd = load_lane_r16<QT>(sb, h, c, 1);
+    // Q3_K needs constant stripe indices to keep LaneBlock out of scratch.
+    constexpr int tiles = QT == 11 || (!Half && lane_r16<QT>) ? 4 : 1;
+    #pragma unroll tiles
+    for (int j = 0; j < 4; ++j) {
+      half8 B[4][cols];
+      #pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        #pragma unroll
+        for (int b = 0; b < cols; ++b)
+          B[u][b] = wave_b[(16 * s + 4 * j + u) * 16 * 32 + b * 32];
+      }
+      __builtin_amdgcn_sched_barrier(0);
+      auto store_a = [&](int u, auto values) {
+        int k8 = ((u - 4 * j) << 1) | h;
+        *reinterpret_cast<half8*>(&ash[j & 1][r * 64 + ((k8 ^ (r & 7)) << 3)]) =
+            wmma_half8_r16(true, values);
+      };
+      if constexpr (four) {
+        #pragma unroll
+        for (int z = 0; z < 2; ++z) {
+          lane_ib_r16<QT, true, false, true, true>(sb, z ? odd : stripe, j, z, h, c, grid,
+                                                   store_a, true, masks, __builtin_bit_cast(uint32_t, ab));
+          __builtin_amdgcn_sched_barrier(0);
+        }
+      } else if constexpr (lane_r16<QT>) {
+        lane_ib_r16<QT, packed_wmma_r16<QT>>(sb, stripe, j, wv >> 2, h, c, grid, store_a, true);
+      } else {
+        int ib = 2 * j + (wv >> 2);
+        for_each_u_r16<QT, packed_wmma_r16<QT>, QT == 42 && Mode != Pre64Out::SiluPack, false, false, per_lane>(
+            sb, 2 * ib, 2 * (ib + 1), h, c, grid, store_a, true, masks);
+      }
+      // Publish this bank and retire all reads of the other bank.
+      pre64_lds_barrier();
+      #pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        int swz = (((u << 1) | h) ^ (c & 7)) << 3;
+        #pragma unroll
+        for (int m = 0; m < fragments; ++m) {
+          half8 a = *reinterpret_cast<const half8*>(&ash[j & 1][(row + 16 * m) * 64 + swz]);
+          #pragma unroll
+          for (int b = 0; b < cols; ++b)
+            acc[m][b] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(B[u][b], a, acc[m][b]);
+        }
+        __builtin_amdgcn_sched_barrier(0);
+      }
+    }
+  }
+  if constexpr (Mode == Pre64Out::SiluPack) pre64_lds_barrier();
+  #pragma unroll
+  for (int m = 0; m < fragments; ++m) {
+    #pragma unroll
+    for (int b = 0; b < cols; ++b) {
+      int base = (16 * (group + b) + 8 * h) * rows + 64 * row_block + row + 16 * m;
+      if constexpr (Mode == Pre64Out::Plain) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) y[base + i * rows] = acc[m][b][i];
+      } else {
+        static_assert(Half && Mode == Pre64Out::SiluPack);
+        // Reuse A for a wave-local transpose. The two halves address disjoint
+        // groups 0..7 and 8..15 within every packed 16-row block.
+        _Float16* tile = &ash[0][wv * 256];
+        #pragma unroll 2
+        for (int i = 0; i < 8; ++i) {
+          int dst_lane = 16 * (c >> 3) + 8 * h + i;
+          tile[8 * dst_lane + (c & 7)] = pre64_gate<Mode>(other[base + i * rows], acc[m][b][i]);
+        }
+        __syncwarp();
+        int dst = ((4 * row_block + m) * 16 + group + b) * 32 + lane;
+        reinterpret_cast<half8*>(y)[dst] = reinterpret_cast<const half8*>(tile)[lane];
+        __syncwarp();
+        __builtin_amdgcn_sched_barrier(0);
+      }
+    }
+  }
+}
+
 template <int QT, Pre64Out Mode>
 __device__ __forceinline__ void ggml_gemm_pre64_fused(const _Float16* xh, const uint8_t* w, _Float16* y,
                                                      int rows, int K, const float* other) {
+  if constexpr (Mode == Pre64Out::SiluPack && pre64_pipeline<QT>) {
+    if (gridDim.x == 320 && blockIdx.x >= 304 && rows == 3 * H_DIM && K == H_DIM) {
+      pre64_tail<QT, true, Mode>(xh, w, y, K, other);
+      __builtin_amdgcn_endpgm();
+      return;
+    }
+  }
   if constexpr (pre64_four_wave<QT>)
     ggml_gemm_pre64_four_wave<QT, Mode>(xh, w, y, rows, K, other);
   else
@@ -2507,6 +2666,26 @@ __device__ __forceinline__ void ggml_gemm_pre64_fused(const _Float16* xh, const 
 template <int QT>
 __device__ __forceinline__ void ggml_gemm_pre64_plain(const _Float16* xh, const uint8_t* w,
                                                      float* y, int rows, int K) {
+  if constexpr (pre64_pipeline<QT>) {
+    // Predicate order matters for gfx1201 scheduling. Broadcast only for
+    // IQ4_XS to preserve both full-tile loops' instruction sequences.
+    const bool output = rows == H_DIM && (K == Q_DIM || K == 3 * H_DIM);
+    const bool tail = QT == 23
+        ? __builtin_amdgcn_readfirstlane(blockIdx.x >= 96 && gridDim.x == 128 && output)
+        : gridDim.x == 128 && blockIdx.x >= 96 && output;
+    if (tail) {
+      pre64_tail<QT, false>(xh, w, y, K);
+      // The predicate is uniform across the workgroup. Give the tail its
+      // own exit so LLVM need not keep its inputs live across the full loop.
+      __builtin_amdgcn_endpgm();
+      return;
+    }
+    if (gridDim.x == 320 && blockIdx.x >= 304 && rows == 3 * H_DIM && K == H_DIM) {
+      pre64_tail<QT, true>(xh, w, y, K);
+      __builtin_amdgcn_endpgm();
+      return;
+    }
+  }
   if constexpr (pre64_four_wave<QT>) {
     ggml_gemm_pre64_four_wave<QT>(xh, w, y, rows, K);
     return;

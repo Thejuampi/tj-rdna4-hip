@@ -137,13 +137,46 @@ void SuffixDraft::reset(std::span<const int> prompt, int max_new, const Tokenize
   peak_bytes_ = std::max(peak_bytes_, reserved_bytes());
 }
 
+void SuffixDraft::advance_edit(int token) {
+  if (!edit_gap_ && edit_[edit_pos_] == token) {
+    ++edit_pos_;
+    return;
+  }
+
+  // Freeze the source cursor while SAM/DFlash/decode supplies more target
+  // tokens. Include the mismatch itself (it may start a deletion anchor)
+  // and search from the cursor itself (the insertion case).
+  constexpr int window = 64;
+  constexpr int width = 3;
+  const int end = std::min(edit_pos_ + window, static_cast<int>(edit_.size()));
+  edit_anchor_ = {edit_anchor_[1], edit_anchor_[2], token};
+  if (++edit_gap_ >= width) {
+    int resume = -1;
+    for (int i = edit_pos_ + width; i <= end; ++i) {
+      if (edit_[i-1] != token || edit_[i-2] != edit_anchor_[1] || edit_[i-3] != edit_anchor_[0])
+        continue;
+      if (resume >= 0) { // repeated context: wait for a distinguishing token
+        resume = -1;
+        break;
+      }
+      resume = i;
+    }
+    if (resume >= 0) {
+      edit_pos_ = resume;
+      edit_gap_ = 0;
+      return;
+    }
+  }
+  if (edit_gap_ == window || end - edit_pos_ < width) edit_.clear();
+}
+
 void SuffixDraft::append(int token) {
   if (!limit_ || states_[last_].length >= limit_) {
     limit_ = 0;
     return;
   }
   extend(token, true);
-  if (generated_ < static_cast<int>(edit_.size()) && edit_[generated_] != token) edit_.clear();
+  if (edit_pos_ < static_cast<int>(edit_.size())) advance_edit(token);
   if (!identifiers_.empty() && generated_ < int(prefix_ids_.size())) {
     prefix_ids_[generated_] = token;
     auto piece = tokenizer_->decode_token(token);
@@ -162,10 +195,12 @@ int SuffixDraft::longest_match() const {
 DraftProposal SuffixDraft::propose() const {
   if (!limit_ || !generated_) return {};
   DraftProposal out;
-  if (generated_ < static_cast<int>(edit_.size())) {
+  if (!edit_gap_ && edit_pos_ < static_cast<int>(edit_.size())) {
     out.route = DraftRoute::Edit;
-    out.size = std::min(15, static_cast<int>(edit_.size()) - generated_);
-    std::copy_n(edit_.begin() + generated_, out.size, out.ids.begin());
+    const int available = static_cast<int>(edit_.size()) - edit_pos_;
+    out.has_more = available > 15;
+    out.size = std::min(15, available);
+    std::copy_n(edit_.begin() + edit_pos_, out.size, out.ids.begin());
     return out;
   }
   if (!identifiers_.empty() && generated_ <= int(prefix_ids_.size())) {
@@ -181,20 +216,22 @@ DraftProposal SuffixDraft::propose() const {
   out.match = match;
   int v = states_[last_].link;
   while (out.size < 15) {
-    int best = -1;
-    for (int i = states_[v].head; i >= 0; i = edges_[i].next) {
+    int best = states_[v].head;
+    if (best < 0) break;
+    if (!out.size) out.total = states_[edges_[best].to].count;
+    for (int i = edges_[best].next; i >= 0; i = edges_[i].next) {
       const State& x = states_[edges_[i].to];
       if (!out.size) out.total += x.count;
-      if (best < 0 || x.count > states_[edges_[best].to].count ||
+      if (x.count > states_[edges_[best].to].count ||
           (x.count == states_[edges_[best].to].count && x.end > states_[edges_[best].to].end))
         best = i;
     }
-    if (best < 0) break;
     v = edges_[best].to;
     if (!out.size) out.support = states_[v].count;
     out.ids[out.size++] = edges_[best].token;
   }
   if (out.size) out.route = DraftRoute::Suffix;
+  out.has_more = out.size == 15 && states_[v].head >= 0;
   return out;
 }
 
@@ -371,8 +408,9 @@ void SuffixDraft::prepare_text(std::span<const int> prompt) {
       while (length && (word[length - 1] == '-' || word[length - 1] == '.')) --length;
       if (length >= 6 && letters >= 2 && (number || capitals >= 3 || (separator && capitals)) &&
           identifiers_.size() + length + 1 <= max_identifier_bytes) {
+        // Length prefix (6..96) avoids a strlen per word on each lookup.
+        identifiers_.push_back(static_cast<char>(length));
         identifiers_.append(word, length);
-        identifiers_.push_back('\0');
       }
     }
     length = letters = capitals = 0;
@@ -411,8 +449,8 @@ DraftProposal SuffixDraft::aligned() const {
   const char* p = identifiers_.data();
   const char* end = p + identifiers_.size();
   while (p < end) {
-    View word(p);
-    p += word.size() + 1;
+    const View word(p + 1, static_cast<unsigned char>(*p));
+    p += 1 + word.size();
     if (!word.starts_with(key)) continue;
     if ((!found.empty() && found != word) || ++hits > 4) return {};
     found = word;
@@ -431,15 +469,22 @@ DraftProposal SuffixDraft::aligned() const {
   if (int(ids.size()) <= offset) return {};
   DraftProposal out;
   out.route = DraftRoute::Bytes;
+  out.has_more = int(ids.size()) - offset > 15;
   out.size = std::min(15, static_cast<int>(ids.size()) - offset);
   std::copy_n(ids.begin() + offset, out.size, out.ids.begin());
   return out;
 }
 
 SpeculationGate::SpeculationGate(int context) {
-  const double depth = std::clamp(context / 145408.0, 0.0, 2.0);
-  decode_ms_ = 21.75 + 2.15 * depth;
-  verify_ms_ = 28.42 + 8.58 * depth;
+  // v1.2.0 paired timings. Keep the previous 2x depth cap beyond 142K.
+  const double k = std::clamp(context / 1024.0, 0.0, 284.0);
+  auto prior = [k](double start, double middle, double end) {
+    return k <= 80 ? start + (middle - start) * (k / 80)
+                   : middle + (end - middle) * ((k - 80) / 62);
+  };
+  decode_ms_ = prior(21.16, 22.54, 23.25);
+  verify_ms_ = prior(22.95, 26.26, 28.23);
+  draft_ms_ = prior(4.48, 5.19, 5.21);
 }
 
 SpeculationGate::Band SpeculationGate::band(const DraftProposal& draft) {

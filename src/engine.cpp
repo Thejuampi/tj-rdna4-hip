@@ -913,8 +913,17 @@ static constexpr GgufPre64 gguf_pre64(const GgufWeight& w, int T, int max_t) {
   return {gx, gy, nsk, direct};
 }
 
-// Plain and fused direct kernels have the same launch bound. Call only for
-// packed, unsplit, full 64x256 tiles selected by gguf_pre64.
+// Packed T=256 only. Match pre64_pipeline and pre64_tail in ggml_kernels.hip.
+// Keep the first full tiles and divide the final eight along the token axis.
+static constexpr int gguf_pre64_direct_grid(const GgufWeight& w) {
+  if (w.type != GGML_TYPE_Q8_0 && w.type != GGML_TYPE_Q5_K && w.type != GGML_TYPE_Q6_K) {
+    if (w.rows == H && (w.K == Q_DIM || w.K == INTER)) return 96 + 8 * 4; // O, down
+    if (w.rows == INTER && w.K == H) return 304 + 8 * 2; // gate, up
+  }
+  return w.rows / 64;
+}
+
+// Plain and fused direct kernels have the same launch bound.
 static constexpr int gguf_pre64_direct_threads(uint32_t type) {
   return type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ2_S ? 128 : 256;
 }
@@ -991,6 +1000,7 @@ void Engine::run_gguf_linear(const GgufWeight& w, float* xin, float* out, int T,
   // Prefill T > 16: cooperative 64x256 WMMA (1x weight read & 1x dequant across all 256 tokens!)
   auto [gx, gy, nsk, direct] = gguf_pre64(w, T, cfg_.max_t);
   bool use_packed = direct && packed256;
+  if (use_packed) gx = gguf_pre64_direct_grid(w);
   const _Float16* xh = use_packed ? packed256 : d_zh_;
   std::snprintf(kname, sizeof(kname), use_packed ? "ggml_gemm_pre64_direct_%s" : "ggml_gemm_pre64_%s", suf);
   float* dst = (nsk > 1) ? d_part_ : out;
@@ -1118,7 +1128,7 @@ void Engine::run_forward_impl(int T, bool with_head) {
     char name[64];
     std::snprintf(name, sizeof(name), "ggml_gemm_pre64_direct_%s_%s", op, ggml_kernel_suffix(w.type));
     void* args[] = {&input, const_cast<uint8_t**>(&w.data), &other, &out, &rows, &K};
-    launch_timed(2, name, rows / 64, 1, 1, gguf_pre64_direct_threads(w.type), args);
+    launch_timed(2, name, gguf_pre64_direct_grid(w), 1, 1, gguf_pre64_direct_threads(w.type), args);
     return out;
   };
   auto add_norm_pack = [&](float* src, const float* post, const float* pre,
@@ -1733,22 +1743,64 @@ int Engine::argmax_last(int T) {
   return h_pick_ids_[0];
 }
 
+void Engine::prepare_bench_prefix(int target_pos, bool with_draft) {
+  if (target_pos <= 0) {
+    kv_.ensure_tokens(512);
+    if (cfg_.use_graphs) ensure_graphs();
+    pos_ = 0;
+    return;
+  }
+  const bool draft_ok = with_draft && draft_ && draft_->ready();
+  kv_.ensure_tokens(target_pos + 512);
+  if (cfg_.use_graphs) ensure_graphs();
+  if (pos_ > target_pos) pos_ = 0;
+
+  if (disk_cache_ && pos_ < target_pos && target_pos >= PAGE_TOKENS) {
+    std::vector<int> ids(static_cast<size_t>(target_pos) + 1, 954);
+    uint64_t disk_bytes = 0;
+    const double t0 = now_ms();
+    auto disk = disk_cache_->load(ids, pos_, draft_ok, &disk_bytes, false);
+    if (disk.full && disk.aligned_pos > pos_ && transfer_full_prefix(disk, true)) {
+      CK_HIP(hipStreamSynchronize(stream_));
+      kv_.restore_sliding_from_host(disk.slide_k, disk.slide_v);
+      if (draft_ok && !disk.draft_k.empty()) draft_->restore_kv_from_host(disk.draft_k, disk.draft_v);
+      pos_ = disk.aligned_pos;
+      std::fprintf(stderr, "[KV-DISK] bench hit aligned=%d pages=%d read=%.1f MiB in %.1f ms\n",
+                   pos_, pos_ / PAGE_TOKENS, disk_bytes / 1048576.0, now_ms() - t0);
+    }
+  }
+
+  const bool prefilled = pos_ < target_pos;
+  std::vector<int> dummy(cfg_.max_t, 954);
+  while (pos_ < target_pos) {
+    int seg = std::min(cfg_.max_t, target_pos - pos_);
+    forward_tokens(dummy.data(), seg, pos_);
+    if (draft_ok) draft_->inject(*this, pos_, seg);
+    pos_ += seg;
+  }
+  CK_HIP(hipStreamSynchronize(stream_));
+
+  if (prefilled && disk_cache_ && target_pos > 0 && target_pos % PAGE_TOKENS == 0) {
+    PrefixSnapshot snap;
+    snap.aligned_pos = target_pos;
+    snap.replayable = true;
+    snap.prefix_ids.assign(static_cast<size_t>(target_pos), 954);
+    kv_.save_sliding_to_host(snap.slide_k, snap.slide_v);
+    if (draft_ok) draft_->save_kv_to_host(snap.draft_k, snap.draft_v);
+    if (snap.valid_windows() && disk_cache_->fits(snap)) {
+      snap.full = std::make_unique_for_overwrite<uint8_t[]>(snap.full_bytes());
+      if (transfer_full_prefix(snap, false)) disk_cache_->save(snap);
+    }
+  }
+}
+
 void Engine::bench_draft(int pos0) {
   if (!draft_ || !draft_->ready()) {
     std::printf("[BENCH-DRAFT] no draft loaded\n");
     return;
   }
-  kv_.ensure_tokens(pos0 + 64);
-  if (cfg_.use_graphs) ensure_graphs();
-  std::vector<int> dummy(cfg_.max_t, 954);
-  int p = 0;
-  while (p < pos0) {
-    int seg = std::min(cfg_.max_t, pos0 - p);
-    forward_tokens(dummy.data(), seg, p);
-    draft_->inject(*this, p, seg);
-    p += seg;
-  }
-  CK_HIP(hipStreamSynchronize(stream_));
+  prepare_bench_prefix(pos0, true);
+  int p = pos_;
   int cand[15];
   draft_->propose(*this, 954, p, cand);
   double t0 = now_ms();
@@ -1861,7 +1913,12 @@ void Engine::prepare_kv(int needed_tokens, bool allow_reload) {
   ensure_graphs();  // Generation-checked, after both KV and draft pointers have settled.
 }
 
+static thread_local SpeculationStats last_spec;
+SpeculationStats last_speculation_stats() { return last_spec; }
+
 GenResult Engine::generate(const GenRequest& req) {
+  last_spec = {}; // includes empty requests and cancelled prefills
+  SpeculationStats spec;
   GenResult res;
   const std::vector<int>& prompt = req.prompt_ids;
   if (prompt.size() > static_cast<size_t>(cfg_.max_ctx))
@@ -2318,6 +2375,7 @@ GenResult Engine::generate(const GenRequest& req) {
 
     if (can_spec) {
       DraftProposal candidate = propose_local();
+      spec.local_16 += candidate.has_more;
       const bool draft_ready = draft_on && !draft_disabled && draft_writes_.retains(pos_, WIN, draft_ring);
       auto route = gate.choose(candidate, draft_ready, rem);
       double proposal_ms = 0;
@@ -2392,7 +2450,11 @@ GenResult Engine::generate(const GenRequest& req) {
         // A stop, callback or sampler boundary can end on a match, before
         // the bonus row. Preserve the existing greedy accounting.
         const bool final_match = sampling && committed <= candidate.size && tok == candidate.ids[committed-1];
-        res.spec_accepted += committed - 1 + int(final_match);
+        const int accepted = committed - 1 + int(final_match);
+        res.spec_accepted += accepted;
+        ++spec.rounds;
+        spec.accepted_15 += accepted == 15;
+        spec.local_16_hits += candidate.has_more && accepted == 15;
         continue;
       }
     }
@@ -2431,6 +2493,7 @@ GenResult Engine::generate(const GenRequest& req) {
   }
 
   res.decode_ms = now_ms() - t_dec0;
+  last_spec = spec;
   // Serving can retain a complete target while the draft window warms across turns.
   if (draft_on && (draft_disabled || (!live_cache && !draft_writes_.retains(pos_, WIN, draft_ring)))) reset();
   return res;
@@ -2447,6 +2510,7 @@ std::vector<int> Engine::generate_greedy(const std::vector<int>& prompt, int max
     stats->prompt_tokens = r.prompt_tokens;
     stats->gen_tokens = static_cast<int>(r.out_ids.size());
     stats->spec_accepted = r.spec_accepted;
+    stats->spec_rounds = last_spec.rounds;
     stats->prefill_ms = r.prefill_ms;
     stats->decode_ms = r.decode_ms;
   }

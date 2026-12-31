@@ -287,9 +287,65 @@ bool e2(uint32_t qt) {
   return qt == GGML_TYPE_IQ3_XXS || qt == GGML_TYPE_IQ3_S || qt == GGML_TYPE_IQ2_S;
 }
 
+// Trace each WMMA output through its FP32 slot and, for up, through the
+// wave-local transpose into the half8 layout consumed by down. Use the
+// logical element index as a unique tag, independent of floating-point math.
+void check_pre64_tiles(int rows, int waves) {
+  const bool half = rows == INTER;
+  const int first = rows / 64 - 8, slices = half ? 2 : 4;
+  std::vector<uint8_t> writers(256 * rows);
+  std::vector<int> packed(half ? 256 * rows : 0, -1);
+  for (int wg = 0; wg < first + 8 * slices; ++wg) {
+    const int tail = wg - first;
+    const int rb = tail < 0 ? wg : first + tail / slices;
+    const int cols = tail < 0 ? 16 / waves : half ? 8 / waves : 1;
+    const bool split_rows = tail >= 0 && !half && waves == 8;
+    for (int w = 0; w < waves; ++w) {
+      const int group = tail < 0 ? cols * w :
+                        half ? 8 * (tail & 1) + cols * w : 4 * (tail & 3) + (w & 3);
+      for (int m = 0; m < (split_rows ? 2 : 4); ++m)
+      for (int b = 0; b < cols; ++b) {
+        int tile[256];
+        for (int lane = 0; lane < 32; ++lane) {
+          const int c = lane & 15, h = lane >> 4;
+          const int row = rb * 64 + (split_rows ? 32 * (w >> 2) : 0) + m * 16 + c;
+          for (int i = 0; i < 8; ++i) {
+            const int tok = 16 * (group + b) + 8 * h + i;
+            const int idx = tok * rows + row;
+            CHECK(row < rows && tok < 256 && writers.at(idx)++ == 0);
+            tile[8 * (16 * (c >> 3) + 8 * h + i) + (c & 7)] = idx;
+          }
+        }
+        if (half) {
+          const int dst = ((4 * rb + m) * 16 + group + b) * 256;
+          for (int j = 0; j < 256; ++j) {
+            CHECK(packed.at(dst + j) == -1);
+            packed[dst + j] = tile[j];
+          }
+        }
+      }
+    }
+  }
+  for (int t = 0; t < 256; ++t)
+  for (int r = 0; r < rows; ++r) {
+    CHECK(writers[t * rows + r] == 1);
+    if (half) {
+      // Down reads K16-major B, with eight adjacent K values per lane.
+      const int lane = (r & 8) * 2 + (t & 15);
+      const int vec = (r / 16 * 16 + t / 16) * 32 + lane;
+      CHECK(packed[8 * vec + (r & 7)] == t * rows + r);
+    }
+  }
+}
+
 // Compare the actual graph against the GGUF's projection order and check the
 // FP32 side operands and packed intermediates on both sides of each fusion.
 void prefill_gemm(Engine& e, WeightDeltaFile& patch) {
+  for (int waves : {4, 8}) {
+    check_pre64_tiles(H, waves);
+    check_pre64_tiles(INTER, waves);
+  }
+  std::puts("PASS T=256 four/eight-wave FP32 coverage and SiLU half8 mapping");
   std::vector<_Float16> packed(256 * INTER);
   std::vector<float> parts(8 * 16 * INTER);
   float slots[4]{};
@@ -327,7 +383,8 @@ void prefill_gemm(Engine& e, WeightDeltaFile& patch) {
                      const void* side = nullptr, const void* out = nullptr) {
       const auto& l = direct.at(n++);
       CHECK(l.name == std::string(prefix) + op + ggml_kernel_suffix(w.type));
-      CHECK(l.rows == w.rows && l.k == w.K && l.grid * 64 == w.rows && l.gy == 1 && l.gz == 1);
+      CHECK(l.rows == w.rows && l.k == w.K && l.gy == 1 && l.gz == 1);
+      CHECK(l.grid == (w.rows == H ? 128 : w.rows == INTER ? 320 : w.rows / 64));
       CHECK(l.buffer == in && l.side == side);
       if (side) CHECK(l.dst == out);
       bool small = e2(w.type);
@@ -380,6 +437,12 @@ void prefill_gemm(Engine& e, WeightDeltaFile& patch) {
     bool full = pack && t == 256 && rows % 64 == 0 && k % 256 == 0 && (rows > 512 || k == 256);
     CHECK(trace.at(0).name.starts_with(prefix) == full);
     CHECK(trace.at(0).block == (full && e2(qt) ? 128 : 256));
+    int grid = ((rows + 63) / 64) * ((t + 255) / 256);
+    if (full && qt != 8 && qt != 13 && qt != 14) {
+      if (rows == H && (k == Q_DIM || k == INTER)) grid = 128;
+      if (rows == INTER && k == H) grid = 320;
+    }
+    CHECK(trace.at(0).grid == grid);
     ++cases;
   }
   std::printf("PASS graph capture, T=17..255, mixed chain and %d packed/plain dispatch cases\n", cases);
@@ -443,6 +506,7 @@ void check_thinkingless(Engine& e, int t, bool grouped) {
     }
     const auto& o = trace.at(cursor++);
     CHECK(o.weight == layer.g_o.data && o.buffer == gated);
+    if (packed) CHECK(o.grid == 128 && o.dst == e.d_obuf_);
     if (li <= 39 && li % 4 == 3) {
       if (t <= 16) {
         const auto& sum = trace.at(cursor++);

@@ -2,6 +2,10 @@
 #include <type_traits>
 #include "verify16_layout.h"
 
+namespace prefill_wmma {
+__device__ __forceinline__ bool safe_differences(float8 da, float8 db, float m);
+}
+
 // Defined below the prefill kernel. Preserve its pairwise XOR reduction order.
 template<bool Max>
 __device__ __forceinline__ float r3_attn_reduce(float8 a, float8 b);
@@ -170,7 +174,11 @@ __device__ __forceinline__ void split_k(
   __shared__ half8 Ksh[Shared16 ? 2 : 1][512], Vsh[Shared16 ? 2 : 1][512];
   __shared__ alignas(32) float factors[2][32];
   PackedTile packed;
-  int next_page;
+  int next_page, lookahead = 0;
+  auto peek_page = [&](int kb) {
+    const int pg = kb >> PAGE_SHIFT;
+    if (pg < ((tiles.limit - 1) >> PAGE_SHIFT)) lookahead = ptable[pg + 1];
+  };
   auto prefetch = [&](int kb, int page) {
     next_page = page;
     if constexpr (SharedQ8) load_tile(packed, tid, kb, page, kv, Kb, Vtp, Ks, Vs);
@@ -215,8 +223,13 @@ __device__ __forceinline__ void split_k(
     }
     if constexpr (Interior && SharedQ8) {
       const int next = kb + 32;
-      if (next < tiles.limit)
-        prefetch(next, (next & PAGE_MASK) ? page : ptable[next >> PAGE_SHIFT]);
+      if (next < tiles.limit) {
+        if (!(next & PAGE_MASK)) {
+          page = __builtin_amdgcn_readfirstlane(lookahead);
+          peek_page(next);
+        }
+        prefetch(next, page);
+      }
     }
     // Even empty waves have staged their share before this wave-uniform branch.
     const bool active = !Verify || Interior || (kb < end && kb + 32 > lo && lo < end);
@@ -307,20 +320,40 @@ __device__ __forceinline__ void split_k(
         }
         __builtin_amdgcn_sched_barrier(0);
       }
-      const float peak = r3_attn_reduce<true>(a, b);
-      const float nm = fmaxf(m, peak);
       if constexpr (Interior || Decode) {
-        const float sf = Decode ? decode_exp(a, b, m, nm) : verify_exp(a, b, m, nm);
-        if constexpr (Decode) {
-          // Match attention_vt_sk[_q8] for a degenerate tile.
-          if (!(peak > -1e29f)) a = b = float8{};
+        bool reuse = false;
+        if constexpr (SharedQ8 && Interior) {
+          // Keep the rounded scores intact until the whole wave agrees
+          // that m is unchanged and all exponents are safe.
+          const float8 da = m - a, db = m - b;
+          reuse = prefill_wmma::safe_differences(da, db, m);
+          if (reuse) [[likely]] {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+              a[i] = __builtin_amdgcn_exp2f(da[i] * -LOG2E);
+              b[i] = __builtin_amdgcn_exp2f(db[i] * -LOG2E);
+            }
+          }
         }
-        if (!__all(sf == 1.f)) [[unlikely]] {
-          #pragma unroll
-          for (int d = 0; d < 8; ++d) O[d] *= sf;
+        float sf = 1.f;
+        if (!reuse) {
+          const float peak = r3_attn_reduce<true>(a, b);
+          const float nm = fmaxf(m, peak);
+          sf = Decode ? decode_exp(a, b, m, nm) : verify_exp(a, b, m, nm);
+          if constexpr (Decode) {
+            // Match attention_vt_sk[_q8] for a degenerate tile.
+            if (!(peak > -1e29f)) a = b = float8{};
+          }
+          if (!__all(sf == 1.f)) [[unlikely]] {
+            #pragma unroll
+            for (int d = 0; d < 8; ++d) O[d] *= sf;
+          }
+          m = nm;
         }
         l = fmaf(l, sf, r3_attn_reduce<false>(a, b));
       } else {
+        const float peak = r3_attn_reduce<true>(a, b);
+        const float nm = fmaxf(m, peak);
         const float sf = m > -1e29f ? exp2f((m - nm) * LOG2E) : 0.f;
         l *= sf;
         #pragma unroll
@@ -332,8 +365,8 @@ __device__ __forceinline__ void split_k(
           if (i & 1) __builtin_amdgcn_sched_barrier(0);
         }
         l += r3_attn_reduce<false>(a, b);
+        m = nm;
       }
-      m = nm;
       const half8 p0 = __builtin_convertvector(a, half8);
       const half8 p1 = __builtin_convertvector(b, half8);
       vu4 keep0, keep1;
@@ -390,6 +423,8 @@ __device__ __forceinline__ void split_k(
       tile.template operator()<false>(kb, ptable[kb >> PAGE_SHIFT]);
     if (kb < tiles.limit) {
       prefetch(kb, ptable[kb >> PAGE_SHIFT]);
+      // Carry the next mapping in a VGPR, including on a partial first page.
+      peek_page(kb);
       do {
         tile.template operator()<true>(kb, next_page);
         kb += 32;

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -20,7 +21,7 @@
 // requests while indexing, including tokenizer scratch, in the high water mark.
 namespace meter {
 struct alignas(std::max_align_t) Header { size_t size; };
-size_t live = 0, peak = 0;
+size_t live = 0, peak = 0, calls = 0;
 }
 void* operator new(size_t n) {
   if (n > SIZE_MAX - sizeof(meter::Header)) throw std::bad_alloc();
@@ -28,6 +29,7 @@ void* operator new(size_t n) {
   if (!h) throw std::bad_alloc();
   h->size = n + sizeof(*h);
   meter::live += h->size;
+  ++meter::calls;
   meter::peak = std::max(meter::peak, meter::live);
   return h + 1;
 }
@@ -111,7 +113,7 @@ Stats replay(const Tokenizer& tok, const IDs& prompt, const IDs& target, int max
       REQUIRE(output.size() < target.size());
       more = emit(target[output.size()]);
       ++stats.singles;
-      if (!old) gate.observe_decode(21.75);
+      if (!old) gate.observe_decode(prompt.size() < 16384 ? 21.16 : prompt.size() < 100000 ? 22.54 : 23.25);
       continue;
     }
     REQUIRE(p.size > 0 && p.size <= 15);
@@ -125,7 +127,7 @@ Stats replay(const Tokenizer& tok, const IDs& prompt, const IDs& target, int max
     ++stats.rounds;
     stats.accepted += n - 1;
     stats.misses += n == 1;
-    if (!old) gate.observe_verify(p, n, prompt.size() < 16384 ? 28.42 : 37.0);
+    if (!old) gate.observe_verify(p, n, prompt.size() < 16384 ? 22.95 : prompt.size() < 100000 ? 26.26 : 28.23);
   }
   REQUIRE(output == target);
   REQUIRE(1 + stats.singles + stats.rounds + stats.accepted == int(target.size()));
@@ -200,6 +202,117 @@ void edits(const Tokenizer& tok) {
   }
 }
 
+void rename_replay(const Tokenizer& tok) {
+  // An unexpected timeout change precedes the requested renames. SAM
+  // alone sees the old function name at each call site in the prompt.
+  std::string source = "timeout=30\n\ndef refresh(cache):\n";
+  std::string target = "timeout=60\n\ndef refresh(cache):\n";
+  for (int i = 0; i < 20; ++i) {
+    const auto dest = "    cache[" + std::to_string(i) + "] = ";
+    const auto args = "(client, path_" + std::to_string(i) + ", timeout)\n";
+    source += dest + "fetch" + args;
+    target += dest + "load" + args;
+  }
+  target.pop_back();
+  const auto prompt = plain(tok, "Replace all 'fetch' with 'load':\n\n" + source);
+  const auto ids = tok.encode(target + "<|eot|>");
+  const auto s = replay(tok, prompt, ids, int(ids.size()), false);
+  std::printf("rename replay: %zu IDs, fnv=%016llx, %d singles, %d verifies, %d accepted, exact\n",
+              ids.size(), (unsigned long long)fingerprint(ids), s.singles, s.rounds, s.accepted);
+  REQUIRE(s.first == DraftRoute::Edit && s.accepted > int(ids.size()) * 9 / 10);
+}
+
+void realignment(const Tokenizer& tok) {
+  // Use a verbatim request so the grammar cannot pre-apply any of these edits.
+  std::string text = "timeout=30, retries=4, backoff=2\n";
+  for (int n = 100; n < 200; ++n) text += " " + std::to_string(n);
+  const auto source = tok.encode(text);
+  const auto prompt = plain(tok, "Copy verbatim:\n" + text);
+  const auto before = tok.encode("timeout=30"), after = tok.encode("timeout=60");
+  REQUIRE(source.size() > 160);
+  REQUIRE(before.size() == after.size() && before.back() != after.back());
+  REQUIRE(std::equal(before.begin(), before.end(), source.begin()));
+  REQUIRE(std::equal(before.begin(), before.end()-1, after.begin()));
+  SuffixDraft index;
+  index.reset(prompt, 512, &tok);
+  IDs output;
+  output.reserve(512);
+  size_t pos = 0;
+  auto append = [&](int id) {
+    output.push_back(id);
+    index.append(id);
+  };
+  auto copy_to = [&](size_t end) {
+    while (pos < end) append(source[pos++]);
+  };
+  auto check_tail = [&] {
+    const auto p = index.propose();
+    REQUIRE(p.route == DraftRoute::Edit && p.size == std::min(15, int(source.size()-pos)));
+    REQUIRE(p.has_more == (source.size()-pos >= 16));
+    REQUIRE(std::equal(p.ids.begin(), p.ids.begin()+p.size, source.begin()+pos));
+  };
+  auto change = [&](int removed, std::initializer_list<int> added) {
+    check_tail();
+    pos += removed;
+    for (int id : added) {
+      append(id);
+      REQUIRE(index.propose().route != DraftRoute::Edit);
+    }
+    copy_to(pos + 2);
+    REQUIRE(index.propose().route != DraftRoute::Edit);
+    copy_to(pos + 1);
+    check_tail();
+  };
+  const auto allocations = meter::calls;
+  copy_to(before.size()-1);
+  change(1, {after.back()});
+  copy_to(24);
+  change(0, {7001,7002,7003,7004}); // no source consumed
+  copy_to(40);
+  change(8, {});                    // mismatch starts the anchor
+  copy_to(60);
+  change(1, {7005,7006,7007});
+  copy_to(80);
+  change(61, {});                   // anchor ends at the last position in the window
+  copy_to(source.size()-16);
+  check_tail();
+  copy_to(source.size()-15);
+  check_tail();
+  copy_to(source.size());
+  REQUIRE(index.propose().route != DraftRoute::Edit);
+  REQUIRE(meter::calls == allocations);
+  output.push_back(200008);
+  const auto stats = replay(tok, prompt, output, int(output.size()), false);
+  REQUIRE(stats.first == DraftRoute::Edit && stats.accepted > int(output.size()) / 2);
+
+  // No jump beyond the source window or late resurrection after 64 new IDs.
+  for (bool expire : {false,true}) {
+    index.reset(prompt, 128, &tok);
+    for (int i = 0; i < 24; ++i) index.append(source[i]);
+    if (expire) for (int i = 0; i < 64; ++i) {
+      index.append(8000+i);
+      REQUIRE(index.propose().route != DraftRoute::Edit);
+    }
+    const int at = expire ? 24 : 24 + 62;
+    for (int i = at; i < at + 8; ++i) {
+      index.append(source[i]);
+      REQUIRE(index.propose().route != DraftRoute::Edit);
+    }
+    REQUIRE(index.propose().route == DraftRoute::Suffix);
+  }
+  // Repeated three-token anchors cannot choose between two different tails.
+  const std::string line = "begin old one two three red one two three blue end";
+  const auto repeated = tok.encode(line);
+  index.reset(plain(tok, "Copy verbatim:\n" + line), 32, &tok);
+  REQUIRE(repeated.size() == 11);
+  index.append(repeated[0]);
+  for (int i = 6; i <= 8; ++i) index.append(repeated[i]);
+  REQUIRE(index.propose().route != DraftRoute::Edit);
+  index.append(repeated[9]);
+  REQUIRE(index.propose().route == DraftRoute::Edit && index.propose().ids[0] == repeated[10]);
+  std::puts("edit: replacement, insertion, deletion, repeated edits, ambiguity and expiry OK");
+}
+
 // Native src/quality_gate.cpp sensor archive. The synthetic performance run
 // below trims some late filler for a precise 142 * 1024 input length.
 IDs archive(const Tokenizer& tok, int count) {
@@ -258,9 +371,17 @@ void byte_boundaries(const Tokenizer& tok) {
     index.reset(plain(tok, "Find the label [" + id + "] and give it back."), 64, &tok);
     index.append(ids.front());
     p = index.propose();
-    REQUIRE(p.route == DraftRoute::Bytes && p.size == int(ids.size())-1);
+    REQUIRE(p.route == DraftRoute::Bytes && p.size == int(ids.size())-1 && !p.has_more);
     REQUIRE(std::equal(ids.begin()+1, ids.end(), p.ids.begin()));
   }
+  const std::string label = "ORB-123-456-789-012-345-678-901-234-567-890";
+  const auto ids = tok.encode(label);
+  REQUIRE(ids.size() > 16);
+  index.reset(plain(tok, "Find the label [" + label + "]."), 64, &tok);
+  index.append(ids[0]);
+  p = index.propose();
+  REQUIRE(p.route == DraftRoute::Bytes && p.size == 15 && p.has_more);
+  REQUIRE(std::equal(p.ids.begin(), p.ids.end(), ids.begin()+1));
   std::puts("bytes: ambiguity, noncanonical split, alternate identifiers and punctuation OK");
 }
 
@@ -337,6 +458,13 @@ void automaton() {
   for (int i = 0; i < 73; ++i) sam.append(i);
   p = sam.propose();
   REQUIRE(p.match == 73 && p.size == 15 && p.ids[0] == 73 && p.ids[14] == 87);
+  REQUIRE(p.has_more);
+  for (int n : {15,16}) {
+    sam.reset(std::span<const int>(long_copy).first(n), 3);
+    for (int i = 0; i < 3; ++i) sam.append(i);
+    p = sam.propose();
+    REQUIRE(p.size == 15 && p.has_more == (n == 16));
+  }
 
   std::mt19937 rng(0x2051);
   int tested = 0;
@@ -427,14 +555,33 @@ void economics() {
   DraftProposal neural;
   neural.route = DraftRoute::DFlash;
   neural.size = 15;
+  auto check_priors = [&](int k, double decode, double verify, double propose) {
+    SpeculationGate fresh(k * 1024);
+    REQUIRE(std::abs(fresh.expected_tps({}, 2) - 1000 / decode) < 1e-9);
+    REQUIRE(std::abs(fresh.expected_tps(neural, 2, true) - 1680 / verify) < 1e-9);
+    REQUIRE(std::abs(fresh.expected_tps(neural, 2) - 1680 / (verify + propose)) < 1e-9);
+  };
+  check_priors(0, 21.16, 22.95, 4.48);
+  check_priors(40, 21.85, 24.605, 4.835);
+  check_priors(80, 22.54, 26.26, 5.19);
+  check_priors(142, 23.25, 28.23, 5.21);
+  DraftProposal weak;
+  weak.route = DraftRoute::Suffix;
+  weak.size = 1;
+  weak.match = 3;
+  weak.support = 1;
+  weak.total = 4;
+  REQUIRE(gate.choose(weak, false, 2) == DraftRoute::Suffix);
+  REQUIRE(gate.choose(weak, true, 2) == DraftRoute::DFlash);
+  REQUIRE(SpeculationGate(80*1024).choose(weak, false, 2) == DraftRoute::None);
   REQUIRE(gate.choose({}, true, 16) == DraftRoute::DFlash);
   REQUIRE(gate.expected_tps(neural, 16, true) > gate.expected_tps(neural, 16));
   int trials = 0;
   for (int i = 0; i < 128; ++i) {
     if (gate.choose({}, true, 16) == DraftRoute::DFlash) {
-      gate.observe_verify(neural, 1, 28.42, 5.0);
+      gate.observe_verify(neural, 1, 22.95, 4.48);
       ++trials;
-    } else gate.observe_decode(21.75);
+    } else gate.observe_decode(21.16);
   }
   REQUIRE(trials > 1 && trials < 32);
   DraftProposal strong;
@@ -444,9 +591,9 @@ void economics() {
   strong.support = strong.total = 1;
   REQUIRE(gate.choose(strong, true, 32) == DraftRoute::Suffix);
   REQUIRE(gate.choose(strong, true, 1) == DraftRoute::None);
-  for (int i = 0; i < 64; ++i) gate.observe_decode(21.75);
+  for (int i = 0; i < 64; ++i) gate.observe_decode(21.16);
   REQUIRE(gate.choose({}, true, 16) == DraftRoute::DFlash);
-  for (int i = 0; i < 8; ++i) gate.observe_verify(neural, 12, 28.42, 5.0);
+  for (int i = 0; i < 8; ++i) gate.observe_verify(neural, 12, 22.95, 4.48);
   REQUIRE(gate.expected_tps(neural, 16) > 120);
   SpeculationGate expensive(145408);
   for (int i = 0; i < 25; ++i) expensive.observe_verify(neural, 3, 60, 40);
@@ -487,6 +634,25 @@ void benchmarks(const Tokenizer& tok, IDs logs) {
   if (logs.size() > n) logs.erase(logs.begin() + cut - (logs.size() - n), logs.begin() + cut);
   else logs.insert(logs.begin() + cut, n - logs.size(), 100);
   REQUIRE(logs.size() == n);
+  auto proposals = [&](const char* name, const IDs& prompt, const IDs& prefix,
+                       const Tokenizer* tokenizer, DraftRoute route) {
+    SuffixDraft index;
+    index.reset(prompt, 256, tokenizer);
+    for (int id : prefix) index.append(id);
+    const auto first = index.propose();
+    REQUIRE(first.route == route && first.size);
+    constexpr int runs = 4096;
+    int64_t sum = 0;
+    const auto start = std::chrono::steady_clock::now();
+    for (int i = 0; i < runs; ++i) sum += index.propose().ids[0];
+    const double us = std::chrono::duration<double,std::micro>(
+        std::chrono::steady_clock::now() - start).count() / runs;
+    REQUIRE(sum == int64_t(runs) * first.ids[0]);
+    std::printf("%-18s %d proposals, mean %.3f us\n", name, runs, us);
+  };
+  proposals("edit", plain(tok, native_edit), tok.encode("class"), &tok, DraftRoute::Edit);
+  proposals("142K SAM", logs, IDs(logs.begin(), logs.begin()+32), nullptr, DraftRoute::Suffix);
+  proposals("142K bytes", logs, tok.encode("OR"), &tok, DraftRoute::Bytes);
   measure("142K SAM", logs, 1024, nullptr, 11);
   measure("142K SAM + bytes", logs, 1024, &tok, 11);
   std::mt19937 rng(4719);
@@ -520,6 +686,8 @@ int main(int argc, char** argv) {
     rewind(tok);
     economics();
     edits(tok);
+    rename_replay(tok);
+    realignment(tok);
     byte_boundaries(tok);
     retrieval(tok, archive(tok, 80*1024), "80K ORBITAL");
     auto logs = archive(tok, 142*1024);

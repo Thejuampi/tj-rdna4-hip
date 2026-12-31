@@ -245,6 +245,35 @@ int run_cases() {
     try { body(); ++passed; }
     catch (const std::exception& e) { ++failed; std::fprintf(stderr,"FAIL %s: %s\n",name,e.what()); }
   };
+  test("speculation rounds and verify32 opportunities", [] {
+    Fixture f;
+    f.e.set_use_spec(true);
+    Engine::GenStats stats;
+    // The pending 1 completes the unique suffix 4,5,1. The earlier
+    // occurrence continues through the final 4,5 in the prompt.
+    IDs prompt{4,5,1};
+    prompt.insert(prompt.end(),16,1);
+    prompt.insert(prompt.end(),{4,5});
+    CHECK(f.e.generate_greedy(prompt,17,&stats) == IDs(17,1));
+    auto s = rdna4::last_speculation_stats();
+    CHECK(stats.spec_rounds == 1 && stats.spec_accepted == 15);
+    CHECK(s.rounds == 1 && s.local_16 == 1 && s.accepted_15 == 1 && s.local_16_hits == 1);
+    f.e.generate_greedy(prompt,5,&stats);
+    s = rdna4::last_speculation_stats();
+    CHECK(stats.spec_rounds == 1 && s.local_16 == 1 && !s.accepted_15 && !s.local_16_hits);
+    f.e.generate_greedy({},1,&stats);
+    CHECK(!stats.spec_rounds && !rdna4::last_speculation_stats().local_16);
+  });
+  test("DFlash ceiling without a local continuation", [] {
+    Fixture f(true);
+    f.e.set_use_spec(true);
+    std::fill_n(f.picks,16,2);
+    Engine::GenStats stats;
+    CHECK(f.e.generate_greedy(IDs(32,3),17,&stats) == IDs(17,2));
+    const auto s = rdna4::last_speculation_stats();
+    CHECK(stats.spec_rounds == 1 && stats.spec_accepted == 15);
+    CHECK(s.accepted_15 == 1 && !s.local_16 && !s.local_16_hits);
+  });
   for (bool draft : {false,true}) {
     test("hot decode growth, RAM eviction and disk restart", [=] {
       CacheDir dir;

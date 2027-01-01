@@ -45,15 +45,15 @@
 }
 ```
 
-`server.enabled` starts the OpenAI-compatible HTTP server without requiring `--serve`. It defaults to `false` for backward compatibility. `server.lazy_load` controls whether the default model is loaded on the first request. `server.max_slots` accepts 1 or 2.
+`server.enabled` starts the OpenAI-compatible HTTP server without requiring `--serve`. It defaults to `false` for backward compatibility, and diagnostic CLI modes take priority over enabling the HTTP server. `server.lazy_load` controls whether the default model is loaded on the first request. `server.max_slots` accepts 1 or 2.
 
-`models[].initial_kv_tokens` controls the initial KV allocation for that model and must be between 1 and `max_ctx`. `models[].fp32_scales` controls FP32 quantization scales for that model. Both are optional and retain their engine defaults when omitted.
+`models[].initial_kv_tokens` controls the initial KV allocation for that model and must be between 1 and `max_ctx`. `models[].fp32_scales` controls FP32 quantization scales for that model. Both are optional. If `initial_kv_tokens` is omitted, its default is clamped to `min(16384, max_ctx)`; an explicitly supplied value must be within `[1, max_ctx]`.
 
 ## Validation and precedence
 
-Run `tj-rdna4-hip.exe --validate-config` to parse, validate and resolve the discovered `models.config.json` without initializing HIP or loading model weights. Pass `--models-config PATH` to validate a specific file. A successful validation prints the effective server and model settings; invalid or unknown fields return a non-zero exit code.
+Run `tj-rdna4-hip.exe --validate-config` to parse, validate and resolve the discovered `models.config.json` without initializing HIP or loading model weights. A real configuration file is required: specify `--models-config PATH` or place `models.config.json` beside the executable for auto-discovery. A successful validation prints the effective server and model settings; invalid or unknown fields return a non-zero exit code.
 
-Configuration precedence is: engine defaults, global JSON settings, per-model JSON settings, then explicit CLI overrides. CLI `--init-kv`, `--fp32-scales` / `--no-fp32-scales`, `--lazy-load` / `--no-lazy-load`, and global sampling options override corresponding JSON settings. `--serve` explicitly enables server mode; `server.enabled: true` enables it without the flag.
+Sampling precedence: engine defaults < global JSON < global CLI `--default-*` < per-model `sampling_defaults` < HTTP request. Explicit model/runtime flags (`--init-kv`, `--fp32-scales` / `--no-fp32-scales`, `--lazy-load` / `--no-lazy-load`) override JSON. `--serve` explicitly enables server mode; `server.enabled: true` enables it without the flag.
 
 Unknown fields are rejected at the root, server, cache, model, projector and sampling-default levels to catch misspellings early.
 

@@ -133,8 +133,6 @@ public:
 private:
   // Requires session_mutex_. Publish the new entry only after a successful load.
   bool activate(const ModelEntryConfig& entry, std::string& error);
-  // Requires session_mutex_. Publishes a lock-free diagnostic snapshot for /status.
-  void publish_dflash_state() noexcept;
 
   const ModelRegistryConfig registry_;
   Loader load_;
@@ -142,10 +140,6 @@ private:
   std::unique_ptr<ModelSession> session_;
   uint64_t epoch_ = 0;
   std::atomic<const ModelEntryConfig*> active_{nullptr};
-  enum class DFlashStatus : int { Idle, Active, Off, Unavailable, Unknown };
-  std::atomic<DFlashStatus> dflash_state_{DFlashStatus::Idle};
-  std::mutex dflash_metrics_mutex_;
-  json::Value dflash_metrics_ = json::Value::object();
 };
 
 } // namespace rdna4

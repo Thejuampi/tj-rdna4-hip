@@ -8,7 +8,6 @@
 #include "weights.h"
 #include "kernels/verify_tree.h"
 #include <array>
-#include <atomic>
 #include <functional>
 #include <initializer_list>
 #include <list>
@@ -104,13 +103,6 @@ public:
   DFlashDraft* draft() const { return draft_.get(); }
   bool has_draft() const { return draft_ != nullptr; }
   void prepare_bench_prefix(int target_pos, bool with_draft);
-  std::string dflash_state() const;
-  unsigned dflash_drop_count() const { return dflash_drop_count_.load(); }
-  unsigned dflash_reload_count() const { return dflash_reload_count_.load(); }
-  unsigned dflash_verify_count() const { return dflash_verify_count_.load(); }
-  uint64_t dflash_proposed_tokens() const { return dflash_proposed_tokens_.load(); }
-  uint64_t dflash_accepted_tokens() const { return dflash_accepted_tokens_.load(); }
-  const char* dflash_reason() const { return dflash_reason_.load(); }
   void bench_draft(int pos0);
 
   // Helpers used by Draft / Benchmarks
@@ -279,12 +271,9 @@ private:
 
   void prepare_kv(int needed_tokens, bool allow_reload);
   void check_vram_pressure(int needed_tokens);
-  void shed_draft(const char* reason);
+  void shed_draft();
   void maybe_reload_draft();
   double draft_reload_after_ms_ = 0;
-  std::atomic<unsigned> dflash_drop_count_{0}, dflash_reload_count_{0}, dflash_verify_count_{0};
-  std::atomic<uint64_t> dflash_proposed_tokens_{0}, dflash_accepted_tokens_{0};
-  std::atomic<const char*> dflash_reason_{nullptr};
 
   int pos_ = 0;
   std::vector<int> resident_ids_;

@@ -353,9 +353,7 @@ struct RoundContext {
     if (stream.on_delta) request.published_tokens = [this] { return published; };
     request.on_rewind = [this](size_t keep) {
       if (keep > observed.size() || keep < published) throw std::runtime_error("Invalid stream rewind");
-      const size_t removed = observed.size() - keep;
       observed.resize(keep);
-      if (removed && stream.on_rewind) stream.on_rewind(removed);
       selected = match(observed);
       pending.clear();
       invalid_utf8 = false;
@@ -367,7 +365,6 @@ struct RoundContext {
     request.on_token = [this](int token) {
       if (disconnected()) return false;
       observed.push_back(token);
-      if (stream.on_token) stream.on_token();
       if (!selected) {
         selected = match(observed);
         return true;

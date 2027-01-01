@@ -169,6 +169,35 @@ void precedence(const Fixture& f) {
   CHECK(single.registry.default_model().sampling_defaults.temp == 0.5);
 }
 
+void native_config_additions(const Fixture& f) {
+  auto root = json::parse(legacy);
+  root.set("server", json::parse(R"({"enabled":true,"lazy_load":true})"));
+  root.get("models")->as_array().at(0).set("max_ctx", 512);
+  auto app = resolve_app_config({}, {}, &root, f.dir);
+  CHECK(app.server.enabled && app.server.lazy_load);
+  CHECK(app.registry.find("a")->initial_kv_tokens == 512);
+  CHECK(app.registry.find("b")->initial_kv_tokens == 16384);
+
+  auto explicit_kv = root;
+  explicit_kv.get("models")->as_array().at(0).set("initial_kv_tokens", 1024);
+  rejects("initial_kv_tokens", [&] { resolve_app_config({}, {}, &explicit_kv, f.dir); });
+
+  auto cli = flags({"--init-kv", "256", "--no-lazy-load", "--fp32-scales"});
+  auto overridden = resolve_app_config({}, cli, &root, f.dir);
+  CHECK(!overridden.server.lazy_load);
+  CHECK(overridden.registry.find("a")->initial_kv_tokens == 256);
+  CHECK(overridden.registry.find("a")->fp32_scales);
+  auto no_fp32 = resolve_app_config({}, flags({"--no-fp32-scales"}), &root, f.dir);
+  CHECK(!no_fp32.registry.find("a")->fp32_scales);
+
+  auto sampling = json::parse(full);
+  auto precedence_cli = flags({"--default-temp", "0.25", "--default-top-k", "19"});
+  auto precedence = resolve_app_config({}, precedence_cli, &sampling, f.dir);
+  CHECK(precedence.registry.find("plain")->sampling_defaults.temp == 0.25);
+  CHECK(precedence.registry.find("custom")->sampling_defaults.temp == 0.9);
+  CHECK(precedence.registry.find("custom")->sampling_defaults.top_k == 7);
+  CHECK(precedence.registry.find("custom")->sampling_defaults.top_p == 0.85);
+}
 void cache_and_paths(const Fixture& f) {
   auto root = json::parse(legacy);
   auto cache = [&](std::string_view section, const AppCliOverrides& cli = {}) {
@@ -301,6 +330,7 @@ int main() {
     Fixture f;
     discovery_and_legacy(f);
     precedence(f);
+    native_config_additions(f);
     cache_and_paths(f);
     invalid_json(f);
     invalid_flags();

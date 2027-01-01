@@ -70,6 +70,25 @@ def main() -> int:
     bad_cli_range = run(exe, base, "--init-kv", "65536")
     assert bad_cli_range.returncode != 0 and "initial_kv_tokens" in bad_cli_range.stderr, bad_cli_range.stdout + bad_cli_range.stderr
 
+    small = json.loads(json.dumps(base))
+    small["models"][0]["max_ctx"] = 4096
+    del small["models"][0]["initial_kv_tokens"]
+    result = run(exe, small)
+    assert result.returncode == 0 and "initial_kv_tokens=4096" in result.stdout, result.stdout + result.stderr
+
+    result = run(exe, base, "--serve")
+    assert result.returncode == 0 and "server.enabled=true" in result.stdout, result.stdout + result.stderr
+    no_server = json.loads(json.dumps(base))
+    no_server["server"]["enabled"] = False
+    result = run(exe, no_server, "--serve")
+    assert result.returncode == 0 and "server.enabled=true" in result.stdout, result.stdout + result.stderr
+
+    import shutil
+    with tempfile.TemporaryDirectory(prefix="tj-rdna4-no-config-") as temp:
+        sandbox_exe = Path(temp) / exe.name
+        shutil.copyfile(exe, sandbox_exe)
+        result = subprocess.run([str(sandbox_exe), "--validate-config"], capture_output=True, text=True, timeout=30)
+        assert result.returncode != 0 and "requires --models-config" in result.stderr, result.stdout + result.stderr
     print("PASS: valid config, CLI precedence, strict model/sampling keys, and KV bounds")
     return 0
 

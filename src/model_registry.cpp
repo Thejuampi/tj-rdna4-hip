@@ -235,7 +235,9 @@ ModelEntryConfig read_model(const json::Value& model, const std::filesystem::pat
   entry.max_output_tokens = integer_field(model, "max_output_tokens", defaults.max_output_tokens);
   entry.use_spec = bool_field(model, "use_spec", defaults.use_spec);
   entry.use_graphs = bool_field(model, "use_graphs", defaults.use_graphs);
-  entry.initial_kv_tokens = integer_field(model, "initial_kv_tokens", defaults.initial_kv_tokens, 1, entry.context_length);
+  entry.initial_kv_tokens = model.contains("initial_kv_tokens")
+      ? integer_field(model, "initial_kv_tokens", defaults.initial_kv_tokens, 1, entry.context_length)
+      : std::min(defaults.initial_kv_tokens, entry.context_length);
   entry.fp32_scales = bool_field(model, "fp32_scales", defaults.fp32_scales);
   // A projector belongs to one registry entry. Never inherit a CLI projector.
   entry.projector.reset();
@@ -427,10 +429,9 @@ AppConfig resolve_app_config(ModelEntryConfig defaults, const AppCliOverrides& c
   for (const auto& model : models->as_array()) {
     try {
       auto entry = read_model(model, directory, defaults);
-      // Explicit CLI overrides have the highest priority, including over per-model JSON.
+      // Explicit CLI model/runtime flags override JSON. Sampling retains per-model priority.
       if (cli.initial_kv_tokens) entry.initial_kv_tokens = *cli.initial_kv_tokens;
       if (cli.fp32_scales) entry.fp32_scales = *cli.fp32_scales;
-      if (!cli.sampling.empty()) entry.sampling_defaults = SamplerParams::from_json(cli.sampling, entry.sampling_defaults);
       entries.push_back(std::move(entry));
     } catch (const std::invalid_argument& e) {
       throw std::invalid_argument("models[" + std::to_string(entries.size()) + "]: " + e.what());
@@ -465,34 +466,13 @@ ModelRegistryConfig load_models_config(const std::string& path, const ModelEntry
   return load_app_config(path, defaults).registry;
 }
 
-void ModelManager::publish_dflash_state() noexcept {
-  DFlashStatus state = DFlashStatus::Idle;
-  if (session_) {
-    try {
-      const auto value = session_->dflash_state();
-      if (value == "active") state = DFlashStatus::Active;
-      else if (value == "off") state = DFlashStatus::Off;
-      else if (value == "unavailable") state = DFlashStatus::Unavailable;
-      else if (value != "idle") state = DFlashStatus::Unknown;
-    } catch (...) {
-      state = DFlashStatus::Unknown;
-    }
-  }
-  try {
-    std::lock_guard lock(dflash_metrics_mutex_);
-    dflash_metrics_ = session_ ? session_->dflash_metrics() : json::Value::object();
-  } catch (...) {}
-  dflash_state_.store(state, std::memory_order_release);
-}
-
 ModelManager::ModelManager(ModelRegistryConfig registry, Loader load)
     : registry_(std::move(registry)), load_(std::move(load)) {}
 
 bool ModelManager::activate(const ModelEntryConfig& entry, std::string& error) {
   if (active_.load() == &entry) return true;
 
-  active_.store(nullptr, std::memory_order_release);
-  dflash_state_.store(DFlashStatus::Idle, std::memory_order_release);
+  active_.store(nullptr);
   session_.reset();
   std::string load_error;
   session_ = load_(entry, load_error);
@@ -501,8 +481,7 @@ bool ModelManager::activate(const ModelEntryConfig& entry, std::string& error) {
     return false;
   }
   ++epoch_;
-  publish_dflash_state();
-  active_.store(&entry, std::memory_order_release);
+  active_.store(&entry);
   return true;
 }
 
@@ -540,13 +519,7 @@ bool ModelManager::with_model(std::string_view id, const std::function<void(Mode
 
   std::lock_guard lock(session_mutex_);
   if (!activate(*entry, error)) return false;
-  try {
-    use(*session_);
-  } catch (...) {
-    publish_dflash_state();
-    throw;
-  }
-  publish_dflash_state();
+  use(*session_);
   return true;
 }
 
@@ -573,26 +546,6 @@ ServerCallbacks ModelManager::server_callbacks() {
   callbacks.active_model = [this] {
     const auto* entry = active_.load();
     return entry ? entry->id : std::string{};
-  };
-  callbacks.dflash_status = [this] {
-    json::Value result;
-    { std::lock_guard lock(dflash_metrics_mutex_); result = dflash_metrics_; }
-    const auto* entry = active_.load(std::memory_order_acquire);
-    result.set("model", entry ? json::Value(entry->id) : json::Value());
-    const auto state = dflash_state_.load(std::memory_order_acquire);
-    if (!entry) result = json::Value::object();
-    result.set("model", entry ? json::Value(entry->id) : json::Value());
-    result.set("enabled", entry && entry->use_spec && !entry->draft_path.empty());
-    result.set("loaded", state == DFlashStatus::Active);
-    result.set("snapshot", "last_completed_request_or_load");
-    switch (state) {
-      case DFlashStatus::Active: result.set("state", "active"); break;
-      case DFlashStatus::Off: result.set("state", "off"); break;
-      case DFlashStatus::Unavailable: result.set("state", "unavailable"); break;
-      case DFlashStatus::Unknown: result.set("state", "unknown"); break;
-      case DFlashStatus::Idle: default: result.set("state", "idle"); break;
-    }
-    return result;
   };
   return callbacks;
 }

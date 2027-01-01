@@ -6,11 +6,29 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
-$rocm = if ($env:ROCM_PATH) { $env:ROCM_PATH } elseif ($env:HIP_PATH) { $env:HIP_PATH } else { "C:\Program Files\AMD\ROCm" }
-$hipcc = Join-Path $rocm "bin\hipcc.exe"
-$clangxx = Join-Path $rocm "lib\llvm\bin\clang++.exe"
-if (-not (Test-Path -LiteralPath $hipcc)) { throw "ROCm HIP compiler not found: $hipcc. Set ROCM_PATH or HIP_PATH." }
-if (-not (Test-Path -LiteralPath $clangxx)) { throw "ROCm Clang not found: $clangxx. Set ROCM_PATH or HIP_PATH." }
+$pythonRocm = @(
+  "$env:LOCALAPPDATA\Programs\Python",
+  "$env:APPDATA\Python"
+)
+$rocm = $null
+if ($env:ROCM_PATH) { $rocm = $env:ROCM_PATH }
+elseif ($env:HIP_PATH) { $rocm = $env:HIP_PATH }
+else {
+  foreach ($pythonRoot in $pythonRocm) {
+    if (-not (Test-Path -LiteralPath $pythonRoot)) { continue }
+    $sdk = Get-ChildItem -LiteralPath $pythonRoot -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+      Join-Path $_.FullName 'Lib\site-packages\_rocm_sdk_core'
+    } | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if ($sdk) { $rocm = $sdk; break }
+  }
+  if (-not $rocm) {
+    $rocm = 'C:\Program Files\AMD\ROCm'
+  }
+}
+$hipcc = Join-Path $rocm 'bin\hipcc.exe'
+$clangxx = if ($env:RDNA4_HOST_CXX) { $env:RDNA4_HOST_CXX } else { Join-Path $rocm 'lib\llvm\bin\clang++.exe' }
+if (-not $HostOnly -and -not (Test-Path -LiteralPath $hipcc)) { throw "ROCm HIP compiler not found: $hipcc. Set ROCM_PATH or HIP_PATH." }
+if (-not $KernelsOnly -and -not (Test-Path -LiteralPath $clangxx)) { throw "Host C++ compiler not found: $clangxx. Set RDNA4_HOST_CXX or ROCM_PATH." }
 $buildDir = Join-Path $root $OutDir
 New-Item -ItemType Directory -Force $buildDir | Out-Null
 
@@ -33,7 +51,6 @@ if (-not $HostOnly) {
 
 # 2. Compile host C++20 engine with clang++.exe (pure host pass, ~3s builds!)
 if (-not $KernelsOnly) {
-  if ($env:RDNA4_HOST_CXX) { $clangxx = $env:RDNA4_HOST_CXX }
   $sources = @(
     "src\common.cpp",
     "src\safetensors.cpp",

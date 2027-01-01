@@ -34,6 +34,10 @@ public:
               int rows,
               int first_feature_row = 0);
 
+  void propose_async(const SlotDeviceView& slot,
+                     int anchor,
+                     int pos);
+
   void propose(const SlotDeviceView& slot,
                int anchor,
                int pos,

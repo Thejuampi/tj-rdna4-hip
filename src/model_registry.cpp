@@ -169,6 +169,14 @@ ProjectorConfig read_projector(const json::Value& obj, const std::filesystem::pa
       field = static_cast<T>(value.as_int());
     };
     if (key == "on_demand") p.on_demand = bool_field(obj, "on_demand", false);
+    else if (key == "vulkan_fp16") p.vulkan_fp16 = bool_field(obj, "vulkan_fp16", false);
+    else if (key == "media_marker") {
+      if (!value.is_string() || value.as_string().empty())
+        throw std::invalid_argument("projector.media_marker must be a non-empty string");
+      if (value.as_string().find('\0') != std::string::npos)
+        throw std::invalid_argument("projector.media_marker contains a NUL character");
+      p.media_marker = value.as_string();
+    }
     else if (key == "image_min_tokens") positive(p.image_min_tokens);
     else if (key == "image_max_tokens") positive(p.image_max_tokens);
     else if (key == "threads") positive(p.threads);
@@ -185,6 +193,9 @@ void validate_projector(const ProjectorConfig& p, const std::string& label) {
   if (p.path.empty() || p.path.find('\0') != std::string::npos) {
     throw std::invalid_argument(label + ".path must be non-empty and contain no NUL characters");
   }
+  if (!p.media_marker.empty() && p.media_marker.find('\0') != std::string::npos) {
+    throw std::invalid_argument(label + ".media_marker must not contain NUL characters");
+  }
   if (p.device != ProjectorDevice::CPU && p.device != ProjectorDevice::GPU) {
     throw std::invalid_argument(label + ".device must be CPU or GPU");
   }
@@ -194,7 +205,7 @@ void validate_projector(const ProjectorConfig& p, const std::string& label) {
   if (p.threads < 1 || p.threads > 512) {
     throw std::invalid_argument(label + ".threads must be in [1, 512]");
   }
-  if (p.max_images < 1 || p.max_images > 1024) {
+  if (p.max_images < 1 || (!p.on_demand && p.max_images > 1024)) {
     throw std::invalid_argument(label + ".max_images must be in [1, 1024]");
   }
 
@@ -207,7 +218,7 @@ void validate_projector(const ProjectorConfig& p, const std::string& label) {
     throw std::invalid_argument(label + ".max_image_bytes must be in [1, INT_MAX]");
   }
   auto tokens = [&](int n, const char* name) {
-    if (n != -1 && (n <= 0 || n > max_int / p.max_images)) {
+    if (n != -1 && (n <= 0 || (!p.on_demand && n > max_int / p.max_images))) {
       throw std::invalid_argument(label + "." + name + " must be positive and fit an int across max_images");
     }
   };
@@ -242,6 +253,10 @@ ModelEntryConfig read_model(const json::Value& model, const std::filesystem::pat
   entry.projector.reset();
   if (const auto* p = model.get("projector"); p && !p->is_null()) {
     entry.projector = read_projector(*p, directory);
+    // Every image needs at least one prompt position. The lazy encoder calls
+    // the DLL once per image and validates actual rows against the context.
+    if (entry.projector->on_demand && !p->contains("max_images"))
+      entry.projector->max_images = entry.context_length;
   }
   if (const auto* sampling = model.get("sampling_defaults")) {
     if (!sampling->is_object()) throw std::invalid_argument("sampling_defaults must be an object");

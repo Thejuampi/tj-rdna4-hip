@@ -64,6 +64,13 @@ struct Mock final : ModelSession, BatchBackend {
   }
   BatchBackend* batch_backend() noexcept override { return this; }
   bool has_projector() const override { return model == "vision"; }
+  bool prepare_multimodal(const RenderedPrompt&, const std::vector<MultimodalImageInput>&,
+                          EncodedPrompt&, std::string& error, bool& client, const VisionReporter& report) override {
+    CHECK(report && report({VisionProgress::Encode, 1, 1}));
+    client = true;
+    error = "bad image after progress";
+    return false;
+  }
   std::vector<int> encode(const std::string& text, bool) const override {
     if (text == " to=self<|message|>") return {301};
     if (text == " to=user<|message|>") return {302};
@@ -366,6 +373,22 @@ void channel_limits() {
   CHECK(channel.failed() && std::holds_alternative<std::exception_ptr>(channel.pop()));
 }
 
+void vision_progress() {
+  Fixture f;
+  RegisteredModelInfo info;
+  info.id = "vision";
+  info.has_projector = true;
+  info.context_length = 8192;
+  auto req = json::parse(R"({"stream":true,"vision_progress":true,"messages":[{"role":"user","content":[{"type":"image"}]}]})");
+  auto ch = f.scheduler.submit({info, std::move(req), {MultimodalImageInput{}}, 4, {}});
+  CHECK(WaitForSingleObject(ch->ready(), 8000) == WAIT_OBJECT_0);
+  auto event = ch->pop();
+  auto* p = std::get_if<VisionProgress>(&event);
+  CHECK(p && p->phase == VisionProgress::Encode && p->image == 1 && p->total == 1);
+  try { read(ch); CHECK(false); }
+  catch (const std::invalid_argument& e) { CHECK(std::string_view(e.what()) == "bad image after progress"); }
+}
+
 void shutdown() {
   Fixture f;
   std::vector<Channel> clients;
@@ -388,6 +411,7 @@ int main() {
     channel_limits();
     fifo_and_continuation();
     admission();
+    vision_progress();
     shutdown();
     std::puts("PASS scheduler: idle reuse, scoped callback, step/release failure, disconnect, backpressure, continuation, FIFO, admission, vision, shutdown");
     test_batch_http();

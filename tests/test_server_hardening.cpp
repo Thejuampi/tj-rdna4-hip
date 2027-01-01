@@ -91,10 +91,14 @@ struct LoopbackModel final : ModelSession {
   std::vector<int> encode(const std::string& s,bool bos) const override { return tok.encode(s,bos); }
   std::string decode(const std::vector<int>& ids,bool skip) const override { return tok.decode(ids,skip); }
   bool prepare_multimodal(const RenderedPrompt&, const std::vector<MultimodalImageInput>& images,
-                          EncodedPrompt& out, std::string& error, bool& client_error) override {
-    // One-byte fixtures select a bad image, a projector failure or a full context.
-    CHECK(images.size()==1 && images.front().bytes.size()==1);
-    const auto fixture=images.front().bytes.front();
+                          EncodedPrompt& out, std::string& error, bool& client_error, const VisionReporter& report) override {
+    // 9-byte PNG-magic fixtures select a bad image (0), projector failure (1), or full context (2).
+    CHECK(images.size()==1 && images.front().bytes.size()==9);
+    const auto fixture=images.front().bytes.back();
+    if (report) {
+      CHECK(report({VisionProgress::Load}));
+      CHECK(report({VisionProgress::Encode, 1, 1}));
+    }
     if (fixture==2) {
       out.ids.resize(kContextLength);
       return true;
@@ -505,14 +509,32 @@ void test_server_hardening(const rdna4::Tokenizer& tok) {
     return std::string(R"({"stream":true,"messages":[{"role":"user","content":[{"type":"image_url",)")+
         R"("image_url":"data:image/png;base64,)"+std::string(bytes)+R"("}]}]})";
   };
+  // Malformed PNG magic must return HTTP 400 JSON before opening SSE, even with vision_progress.
+  test([&] {
+    auto payload=image_payload("AA==");
+    payload.insert(1,R"("vision_progress":true,)");
+    check_error(json_body(request(framed(payload)),400),"invalid_request_error",
+                "image data does not match declared MIME type");
+  });
+  // Valid PNG header still reaches prepare_multimodal and emits vision_progress before mid-encode error.
+  test([&] {
+    auto payload=image_payload("iVBORw0KGgoA");
+    payload.insert(1,R"("vision_progress":true,)");
+    const auto frames=sse_frames(request(framed(payload)),false);
+    CHECK(frames.size()==3);
+    CHECK(field(frames[0],"vision_progress").get_str("phase")=="load");
+    const auto& encode=field(frames[1],"vision_progress");
+    CHECK(encode.get_str("phase")=="encode" && encode.get_int("image")==1 && encode.get_int("total")==1);
+    check_error(frames[2],"invalid_request_error","invalid image");
+  });
   struct Failure { std::string payload; int status; const char* message; };
   for (const auto& [payload,status,message] : std::vector<Failure>{
       {stream_body.substr(0,stream_body.size()-1)+R"(,"stop":5})",400,
        "Expected a nonempty stop string of at most 65536 bytes"},
       {empty_messages,400,"Expected at least one message"},
-      {image_payload("AA=="),400,"invalid image"},
-      {image_payload("AQ=="),500,"projector failure"},
-      {image_payload("Ag=="),400,"context full"}}) test([&] {
+      {image_payload("iVBORw0KGgoA"),400,"invalid image"},
+      {image_payload("iVBORw0KGgoB"),500,"projector failure"},
+      {image_payload("iVBORw0KGgoC"),400,"context full"}}) test([&] {
     const auto type=status==400 ? "invalid_request_error" : "server_error";
     check_error(json_body(request(framed(payload)),status),type,message);
     Client queued(port);

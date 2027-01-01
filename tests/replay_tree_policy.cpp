@@ -66,15 +66,34 @@ struct Totals {
     ms[2] += base + 0.03 + wide - narrow + 0.5;
     for (int i = 0; i < 3; ++i) tokens[i] += n[i];
   }
-  void report(const char* label) const {
+  void report(const char* label, const char* const names[3] = nullptr) const {
+    static const char* const default_names[3] = {"v2", "conditional", "shadow32"};
+    const char* const* labels = names ? names : default_names;
     std::printf("%s, %d paired rounds, %d censored before raw decode\n", label, rounds, censored);
     CHECK(rounds > 0);
-    const char* names[] = {"v2", "conditional", "shadow32"};
     for (int i = 0; i < 3; ++i)
       std::printf("  %-12s %.5f emitted/round, %.3f ms/round, %.2f projected tok/s\n",
-                  names[i], tokens[i]/rounds, ms[i]/rounds, tokens[i]*1000/ms[i]);
+                  labels[i], tokens[i]/rounds, ms[i]/rounds, tokens[i]*1000/ms[i]);
   }
 };
+
+int linear_coverage(const topk::Batch& batch, std::span<const int> target, int rem, bool truncated) {
+  int n = 0;
+  for (int id : target) {
+    ++n;
+    if (n == rem || is_stop_token(id) || n > 15) return n;
+    const auto& row = batch.row[n];
+    auto best = row.load(0);
+    uint64_t best_key = topk::key(best.raw, best.id);
+    for (int j = 1; j < topk::width; ++j) {
+      const auto e = row.load(j);
+      const uint64_t k = topk::key(e.raw, e.id);
+      if (k > best_key) { best = e; best_key = k; }
+    }
+    if (id != best.id) return n;
+  }
+  return truncated ? 0 : n;
+}
 
 std::array<int,3> evaluate(const topk::Batch& batch, int anchor, int pos,
                            TreePolicyContext ctx, std::span<const int> target, bool truncated = false) {
@@ -95,12 +114,20 @@ void replay(const char* path) {
   std::ifstream file(path, std::ios::binary);
   CHECK(file);
   Totals totals;
+  Totals greedy_totals;
+  constexpr double temps[] = {0.35, 0.50, 0.65, 0.80, 1.00};
+  double sweep_tokens[5]{};
+  double sweep_ms[5]{};
+  int sweep_rounds = 0;
+  bool saw_greedy = false;
   while (file.peek() != EOF) {
     Header h;
     CHECK(file.read(reinterpret_cast<char*>(&h), sizeof(h)));
     CHECK(h.tag == magic && h.prompt > 0 && h.max_new > 0 && h.prompt <= SuffixDraft::max_tokens &&
           h.max_new <= SuffixDraft::max_tokens - h.prompt && h.emitted <= h.max_new &&
-          h.rounds > 0 && h.rounds < h.emitted && h.temp > 0 && h.temp <= 10);
+          h.rounds > 0 && h.rounds < h.emitted && h.temp >= 0 && h.temp <= 10);
+    const bool greedy = (h.temp == 0.0);
+    if (greedy) saw_greedy = true;
     IDs ids(h.prompt+h.emitted);
     CHECK(file.read(reinterpret_cast<char*>(ids.data()), ids.size()*sizeof(int)));
     SamplerParams p{.temp=h.temp, .top_p=h.top_p, .min_p=h.min_p, .top_k=h.top_k};
@@ -120,16 +147,48 @@ void replay(const char* path) {
         suffix.reset(std::span(ids).first(context), h.max_new-r.route_tokens);
       }
       while (indexed <= r.pos) suffix.append(ids[indexed++]);
-      const auto n = evaluate(r.draft, ids[r.pos], r.pos,
-                              {p, context <= r.pos ? &suffix : nullptr, r.remaining},
-                              std::span(ids).subspan(r.pos+1), h.truncated);
-      // A mismatch here indicates a broken trace or policy drift.
-      CHECK(n[!!h.conditional] == r.committed);
-      totals.add(n, r.pos, r.elapsed_ms, h.conditional);
+      const auto target = std::span(ids).subspan(r.pos+1);
+      const TreePolicyContext ctx{p, context <= r.pos ? &suffix : nullptr, r.remaining};
+      if (greedy) {
+        SampleTree v2, candidate;
+        v2.build(r.draft, ids[r.pos], r.pos, 1.0);
+        TreePolicy::build(candidate, r.draft, ids[r.pos], r.pos, ctx);
+        validate(v2, r.pos, ids[r.pos]);
+        validate(candidate, r.pos, ids[r.pos]);
+        const int lin = linear_coverage(r.draft, target, r.remaining, h.truncated);
+        const int old_v2 = coverage(v2, target, r.remaining, h.truncated);
+        const int cand = coverage(candidate, target, r.remaining, h.truncated);
+        CHECK((h.conditional ? cand : old_v2) == r.committed);
+        greedy_totals.add({lin, old_v2, cand}, r.pos, r.elapsed_ms, h.conditional);
+        if (lin && old_v2 && cand) {
+          ++sweep_rounds;
+          for (int k = 0; k < 5; ++k) {
+            SampleTree sw;
+            TreePolicy::build(sw, r.draft, ids[r.pos], r.pos, {p, ctx.suffix, r.remaining, temps[k]});
+            sweep_tokens[k] += coverage(sw, target, r.remaining, h.truncated);
+            sweep_ms[k] += r.elapsed_ms > 0 ? r.elapsed_ms : 34.0;
+          }
+        }
+      } else {
+        const auto n = evaluate(r.draft, ids[r.pos], r.pos, ctx, target, h.truncated);
+        // A mismatch here indicates a broken trace or policy drift.
+        CHECK(n[!!h.conditional] == r.committed);
+        totals.add(n, r.pos, r.elapsed_ms, h.conditional);
+      }
     }
   }
   CHECK(file.eof());
-  totals.report(path);
+  if (totals.rounds) totals.report(path);
+  if (saw_greedy) {
+    static const char* const gnames[3] = {"linear", "v2(t=1.0)", "candidate"};
+    greedy_totals.report("Greedy trace", gnames);
+    if (sweep_rounds) {
+      std::puts("Greedy temperature sweep:");
+      for (int k = 0; k < 5; ++k)
+        std::printf("  temp=%.2f %.5f emitted/round, %.2f projected tok/s\n",
+                    temps[k], sweep_tokens[k]/sweep_rounds, sweep_tokens[k]*1000/sweep_ms[k]);
+    }
+  }
 }
 
 topk::Batch fixture(float gap) {
@@ -187,6 +246,52 @@ void synthetic() {
   CHECK(n[0] == 16 && n[1] == 16 && n[2] == 32);
   CHECK(evaluate(sharp,anchor,32,{p,nullptr,32},path)[2] == 16);
   totals.add(n,32,0,false);
+
+  // Greedy TreePolicy must run conditional expansion with SAM branch fusion,
+  // detect linear spines on sharp logits, and keep GreedyTreePolicy active on
+  // low acceptance while yielding on sustained high acceptance.
+  {
+    SamplerParams gp{.temp=0.0, .top_p=0.95, .top_k=0};
+    for (int branch : {100, 101}) {
+      IDs prompt{11,12,13,14,15,16,anchor,branch};
+      IDs target{branch};
+      for (int i = 0; i < 16; ++i) target.push_back(8000+i);
+      prompt.insert(prompt.end(), target.begin()+1, target.end());
+      prompt.push_back(99);
+      SuffixDraft suffix;
+      suffix.reset(prompt, 64);
+      for (int i = 0; i < 7; ++i) suffix.append(prompt[i]);
+      SampleTree gt, v2g;
+      TreePolicy::build(gt, b, anchor, 47, {gp, &suffix, 32, 0.65});
+      v2g.build(b, anchor, 47, 1.0);
+      validate(gt, 47, anchor);
+      CHECK(coverage(v2g, target, 32, false) == 2 && coverage(gt, target, 32, false) > 2);
+    }
+    SampleTree sharp_greedy;
+    TreePolicy::build(sharp_greedy, sharp, anchor, 32, {gp, nullptr, 32, 0.65});
+    validate(sharp_greedy, 32, anchor);
+    CHECK(sharp_greedy.is_linear());
+
+    GreedyTreePolicy adaptive(0), forced_on(1), forced_off(-1);
+    CHECK(!adaptive.use_tree() && forced_on.use_tree() && !forced_off.use_tree());
+    adaptive.observe(1);
+    CHECK(adaptive.use_tree());
+    for (int c : {2, 3, 4, 2, 3, 4}) {
+      adaptive.observe(c);
+      CHECK(adaptive.use_tree());
+    }
+    adaptive.observe(16);
+    CHECK(adaptive.use_tree());
+    for (int i = 0; i < 12; ++i) adaptive.observe(10);
+    CHECK(!adaptive.use_tree() && forced_on.use_tree() && !forced_off.use_tree());
+    // Strong alternating rounds keep trees off (zero overhead on code/edit).
+    adaptive.reset();
+    CHECK(!adaptive.use_tree());
+    for (int c : {6, 16, 1, 4}) {
+      adaptive.observe(c);
+      CHECK(!adaptive.use_tree());
+    }
+  }
 
   auto bad = b;
   bad.row[1].store(126, {0,100});

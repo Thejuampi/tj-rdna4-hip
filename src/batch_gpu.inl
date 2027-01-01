@@ -402,7 +402,7 @@ void BatchGpu::inject(const SlotDeviceView& slot, int pos, int rows, int first) 
   graph.run(e.cfg_.use_graphs, e.stream_, e.cap_stream_, body);
 }
 
-void BatchGpu::propose(const SlotDeviceView& slot, int anchor, int pos, int out[15]) {
+void BatchGpu::propose_async(const SlotDeviceView& slot, int anchor, int pos) {
   auto& e = eng_;
   auto* d = e.draft();
   if (!d || !d->ready() || !batch_detail::rings(slot) || pos < 0 || pos > e.max_ctx()-16 ||
@@ -416,6 +416,13 @@ void BatchGpu::propose(const SlotDeviceView& slot, int anchor, int pos, int out[
   CK_HIP(hipMemcpyAsync(d->d_dx_ + H, d->mask_rows_ + H, 15*H*sizeof(float), hipMemcpyDeviceToDevice, e.stream_));
   cache_->lane(slot).propose.run(e.cfg_.use_graphs, e.stream_, e.cap_stream_,
                                  [&] { d->run_propose_body(e, false, &slot); });
+}
+
+void BatchGpu::propose(const SlotDeviceView& slot, int anchor, int pos, int out[15]) {
+  auto& e = eng_;
+  auto* d = e.draft();
+  propose_async(slot, anchor, pos);
+  auto* host = d->h_proposal_;
   CK_HIP(hipMemcpyAsync(host->picks, e.d_pick_ids_ + 1, sizeof(host->picks), hipMemcpyDeviceToHost, e.stream_));
   CK_HIP(hipStreamSynchronize(e.stream_));
   std::memcpy(out, host->picks, sizeof(host->picks));

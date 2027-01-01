@@ -80,6 +80,7 @@ private:
     bool enabled;
 };
 int vulkan_index(const rv_config &c);
+const char *vk_disable_f16() noexcept;
 void verify_vulkan(ggml_backend_t backend, const rv_config &c);
 vk_scratch measure_vulkan(ggml_backend_t backend, ggml_cgraph *graph);
 uint64_t vulkan_bytes(ggml_backend_t backend, uint64_t size);

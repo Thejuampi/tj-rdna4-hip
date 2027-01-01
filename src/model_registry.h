@@ -22,6 +22,8 @@ struct ProjectorConfig {
   uint64_t max_image_pixels = 16777216;
   uint64_t max_image_bytes = 16777216;
   bool on_demand = false;
+  std::string media_marker; // Empty uses "<__media__>" (must match projector default_marker if non-empty).
+  bool vulkan_fp16 = false; // Explicit opt-in for Vulkan FP16 matmul accumulation; default false (FP32) on RDNA4.
 };
 
 struct ModelEntryConfig {

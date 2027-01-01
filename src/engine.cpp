@@ -2191,6 +2191,7 @@ void BatchGpu::read_picks(int*) { throw std::logic_error("paired GPU unavailable
 void BatchGpu::read_top128(int, topk::Batch&) { throw std::logic_error("paired GPU unavailable"); }
 void BatchGpu::read_logits(int, float*) { throw std::logic_error("paired GPU unavailable"); }
 void BatchGpu::commit_tree(const SlotDeviceView&, int, int, uint64_t, int) { throw std::logic_error("paired GPU unavailable"); }
+void BatchGpu::propose_async(const SlotDeviceView&, int, int) { throw std::logic_error("paired GPU unavailable"); }
 void BatchGpu::propose(const SlotDeviceView&, int, int, int*) { throw std::logic_error("paired GPU unavailable"); }
 bool BatchGpu::propose_pair(const PairInput&, int (*)[15]) { return false; }
 void BatchGpu::inject(const SlotDeviceView&, int, int, int) { throw std::logic_error("paired GPU unavailable"); }
@@ -2205,6 +2206,19 @@ void Engine::park_for_vision(size_t bytes) {
   destroy_graphs();
   weights_.offload(bytes);
   trim_default_pool();
+}
+
+void Engine::restore_after_vision() {
+  if (weights_.parked.empty()) return;
+  weights_.restore();
+  CK_HIP(hipDeviceSynchronize());
+#ifdef RDNA4_HAS_MEMORY_ADMISSION
+  const auto m = query_mem_stats();
+  if (m.dxgi_ok && m.vram_nonlocal_usage > kMaxNonLocalVramBytes) {
+    throw std::runtime_error("WDDM PCIe spill after vision weight restore: NON_LOCAL=" +
+                             std::to_string(m.vram_nonlocal_usage / 1048576.0) + " MiB exceeds limit");
+  }
+#endif
 }
 
 void Engine::reset() {
@@ -2470,6 +2484,12 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
   const int C = ((P - 1) / PAGE_TOKENS) * PAGE_TOKENS;
   bool need_ckpt = (req.external || track_growth) && C > 0 &&
                    (C != ckpt_.aligned_pos || !checkpoint_matches(ckpt_, prompt, req.image_spans));
+  // Keep a way back to text when the mixed tail overwrites the sliding rings.
+  // A warm request already has the windows. On cold prefill take them at a
+  // natural page boundary, without changing any target forward batch sizes.
+  const int first_image = mixed && live_cache ? int(req.image_spans.front().begin) : 0;
+  const int text_page = first_image / PAGE_TOKENS * PAGE_TOKENS;
+  const int cold_text = need_ckpt && !cached && text_page < C ? text_page : 0;
   const int anchor_limit = last_prompt_ > 0 ? last_prompt_ : P;
   auto capture_checkpoint = [&](int boundary, bool cold) {
     // A verification batch can straddle the boundary. Test physical writes,
@@ -2481,6 +2501,13 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
     const int floor = shared_floor();
     if (floor) {
       if (ckpt_.aligned_pos == floor && boundary > floor) replay_anchor_ = std::move(ckpt_);
+    } else if (first_image && boundary > first_image && ckpt_.aligned_pos > 0 &&
+               ckpt_.aligned_pos <= first_image && ckpt_.image_spans.empty()) {
+      // Full pages remain resident. Keep only the target and draft windows
+      // in the existing anchor slot, never a second full host KV mirror.
+      ckpt_.full.reset();
+      if (disk_cache_ || ckpt_.host_bytes() - ckpt_.full_bytes() <= (size_t(cfg_.context_cache_mib) << 20))
+        replay_anchor_ = std::move(ckpt_);
     } else if (cold) replay_anchor_ = {};
     else if (chat_cache && ckpt_.aligned_pos > 0 &&
              (ckpt_.replayable || (boundary >= anchor_limit && ckpt_.aligned_pos < anchor_limit)) &&
@@ -2521,6 +2548,7 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
     }
     while (pos_ < P) {
       int end = (need_ckpt && pos_ < C) ? C : P;
+      if (pos_ < cold_text) end = cold_text;
       int seg = std::min(cfg_.max_t, end - pos_);
       forward_prompt_slice(prompt.data(), req.image_spans, pos_, seg);
       // The next snapshot or proposal needs the full ring, including rewind slack.
@@ -2535,6 +2563,10 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
       resident_ids_.insert(resident_ids_.end(), prompt.begin() + pos_, prompt.begin() + pos_ + seg);
       pos_ += seg;
       last_T = seg;
+      if (pos_ == cold_text) {
+        capture_checkpoint(cold_text, false);
+        skipped_draft = false;
+      }
       if (need_ckpt && pos_ == C) {
         capture_checkpoint(C, replayable);
         skipped_draft = false;
@@ -2636,12 +2668,25 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
   const bool tree_mode = reject && weights_.is_gguf && !cfg_.draft_path.empty() && !req.sampler.has_penalties();
   const bool greedy_trees = !sampler_active && cfg_.spec_sample == SpecSample::Reject &&
                             weights_.is_gguf && !cfg_.draft_path.empty();
-  GreedyTreePolicy greedy_policy;
-  auto tree_option = [tree_mode](const char* name) {
+  auto tree_option = [enable = tree_mode || greedy_trees](const char* name) {
     char* value = nullptr;
-    if (tree_mode) _dupenv_s(&value, nullptr, name);
+    if (enable) _dupenv_s(&value, nullptr, name);
     return std::unique_ptr<char, decltype(&std::free)>(value, std::free);
   };
+  const auto greedy_mode_env = tree_option("RDNA4_GREEDY_TREE_MODE");
+  const int greedy_mode = greedy_mode_env
+      ? (std::strcmp(greedy_mode_env.get(), "always") == 0 ? 1
+         : std::strcmp(greedy_mode_env.get(), "off") == 0 ? -1 : 0)
+      : 0;
+  const auto greedy_temp_env = tree_option("RDNA4_GREEDY_TREE_TEMP");
+  double greedy_temp = 1.0;
+  if (greedy_temp_env) {
+    char* end = nullptr;
+    const double parsed = std::strtod(greedy_temp_env.get(), &end);
+    if (end && *end == '\0' && std::isfinite(parsed) && parsed > 0.05 && parsed <= 5.0)
+      greedy_temp = parsed;
+  }
+  GreedyTreePolicy greedy_policy(greedy_mode);
   const auto policy = tree_option("RDNA4_TREE_POLICY");
   const bool conditional = policy ? std::strcmp(policy.get(), "conditional") == 0 : cfg_.conditional_tree;
   const auto trace_path = tree_option("RDNA4_TREE_TRACE");
@@ -2649,8 +2694,9 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
   auto flush_trace = [&](bool truncated = false) {
     if (trace.empty()) return;
     const auto& p = req.sampler;
+    const int trace_cond = conditional || !sampler_active;
     tree_trace::Header header{tree_trace::magic, P, int(res.out_ids.size()), int(trace.size()),
-                              p.top_k, conditional, max_new, truncated, p.temp, p.top_p, p.min_p};
+                              p.top_k, trace_cond, max_new, truncated, p.temp, p.top_p, p.min_p};
     std::ofstream file(trace_path.get(), std::ios::binary | std::ios::app);
     file.write(reinterpret_cast<const char*>(&header), sizeof(header));
     file.write(reinterpret_cast<const char*>(prompt.data()), P * sizeof(int));
@@ -2798,7 +2844,7 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
       // Lazily rebuild with only the kept tokens if speculation resumes.
       route_tokens = std::min(route_tokens, keep);
       indexed = 0;
-      greedy_policy = {};
+      greedy_policy.reset();
       // During sampled recovery inject each committed row, but let the
       // gate propose only after the entire draft window is resident again.
       if (!live_cache && !sampled_spec && !draft_writes_.retains(pos_, WIN, draft_ring)) draft_disabled = true;
@@ -2875,10 +2921,13 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
       // A tree covers several siblings, so the linear gate's acceptance
       // estimate and retry delay don't apply to these neural rounds.
       const bool branch = tree_mode && !escaping && draft_ready && !allowed;
-      if (branch && (route == DraftRoute::None || (candidate.route == DraftRoute::Suffix && candidate.match < 6)))
+      const bool try_greedy_tree = greedy_trees && !sampling && greedy_policy.use_tree();
+      const bool greedy_branch = try_greedy_tree && !escaping && draft_ready && !allowed &&
+                                 !gate.neural_backing_off();
+      if ((branch || greedy_branch) &&
+          (route == DraftRoute::None || (candidate.route == DraftRoute::Suffix && candidate.match < 6)))
         route = DraftRoute::DFlash;
       SampleTree tree;
-      const bool try_greedy_tree = greedy_trees && !sampling && greedy_policy.use_tree();
       bool use_tree = (branch || try_greedy_tree) && route == DraftRoute::DFlash;
       double proposal_ms = 0;
       if (route == DraftRoute::DFlash) {
@@ -2893,11 +2942,39 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
           seq->yield(Phase::Proposal);
         }
         const double start = now_ms();
+        const topk::Batch* tree_batch = nullptr;
         if constexpr (Batch) {
-          if (seq->proposed) std::copy_n(seq->proposal, 15, candidate.ids.begin());
-          else if (seq->gpu) seq->gpu->propose(seq->device, anchor, pos_, candidate.ids.data());
+          if (seq->proposed) {
+            std::copy_n(seq->proposal, 15, candidate.ids.begin());
+            if (use_tree) tree_batch = &seq->top;
+          } else if (use_tree) {
+            if (seq->gpu) {
+              seq->gpu->propose_async(seq->device, anchor, pos_);
+              seq->gpu->read_top128(0, seq->top);
+              tree_batch = &seq->top;
+            } else {
+              draft_->propose_async(*this, anchor, pos_);
+              tree_batch = read_top128();
+            }
+          } else if (seq->gpu) seq->gpu->propose(seq->device, anchor, pos_, candidate.ids.data());
           else draft_->propose(*this, anchor, pos_, candidate.ids.data());
+        } else if (use_tree) {
+          draft_->propose_async(*this, anchor, pos_);
+          tree_batch = read_top128();
         } else draft_->propose(*this, anchor, pos_, candidate.ids.data());
+        if (tree_batch && !(Batch && seq->proposed)) {
+          for (int d = 0; d < 15; ++d) {
+            const auto& row = tree_batch->row[d + 1];
+            auto best = row.load(0);
+            uint64_t best_key = topk::key(best.raw, best.id);
+            for (int j = 1; j < topk::width; ++j) {
+              const auto e = row.load(j);
+              const uint64_t k = topk::key(e.raw, e.id);
+              if (k > best_key) { best = e; best_key = k; }
+            }
+            candidate.ids[d] = best.id;
+          }
+        }
         if (allow_wide && indexed) {
           suffix.extend_dflash(candidate);
           // A suffix from a multimodal prompt may reach an image placeholder.
@@ -2908,11 +2985,16 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
           if (candidate.size > 15) use_tree = false;
         }
         if (use_tree) {
-          const auto& batch = (Batch && seq->proposed) ? seq->top : *read_top128();
-          if (trace_path) trace.emplace_back(pos_, rem, int(route_tokens), 0, start, batch);
+          const auto& batch = *tree_batch;
           if (conditional || !sampling)
-            TreePolicy::build(tree, batch, anchor, pos_, {req.sampler, indexed ? &suffix : nullptr, rem});
+            TreePolicy::build(tree, batch, anchor, pos_, {req.sampler, indexed ? &suffix : nullptr, rem, greedy_temp});
           else tree.build(batch, anchor, pos_, req.sampler.temp);
+          if (!sampling && tree.is_linear()) {
+            std::copy_n(tree.token + 1, 15, candidate.ids.begin());
+            use_tree = false;
+          } else if (trace_path) {
+            trace.emplace_back(pos_, rem, int(route_tokens), 0, start, batch);
+          }
         }
         proposal_ms = now_ms() - start;
         // propose() writes the draft ring even if the gate declines verification.

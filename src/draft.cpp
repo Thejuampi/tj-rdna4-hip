@@ -758,7 +758,7 @@ void DFlashDraft::inject(Engine& eng, int p0, int T, int feature_row) {
   else run_inject_body(eng, T);
 }
 
-void DFlashDraft::propose(Engine& eng, int anchor_tok, int pos, int out15[15]) {
+void DFlashDraft::propose_async(Engine& eng, int anchor_tok, int pos) {
   hipStream_t st = eng.stream();
   // Dedicated pinned staging is safe to reuse after the previous result copy.
   // This lets us enqueue behind an in-flight injection without waiting on it.
@@ -769,6 +769,11 @@ void DFlashDraft::propose(Engine& eng, int anchor_tok, int pos, int out15[15]) {
   CK_HIP(hipMemcpyAsync(d_dx_ + H, mask_rows_ + H, (size_t)15 * H * 4, hipMemcpyDeviceToDevice, st));
   if (graph_propose_) CK_HIP(hipGraphLaunch(graph_propose_, st));
   else run_propose_body(eng);
+}
+
+void DFlashDraft::propose(Engine& eng, int anchor_tok, int pos, int out15[15]) {
+  hipStream_t st = eng.stream();
+  propose_async(eng, anchor_tok, pos);
   CK_HIP(hipMemcpyAsync(h_proposal_->picks, eng.d_pick_ids() + 1, 15 * sizeof(int), hipMemcpyDeviceToHost, st));
   CK_HIP(hipStreamSynchronize(st));
   std::memcpy(out15, h_proposal_->picks, 15 * sizeof(int));

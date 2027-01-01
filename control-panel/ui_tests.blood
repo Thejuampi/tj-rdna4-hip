@@ -1,0 +1,165 @@
+namespace panel
+
+priv fn fixture() -> State {
+    let s = State {
+        root: ".", home: "panel", registry: parse_registry(SAMPLE), settings: builtin(".", 0)
+        exe_ok: true, config_ok: true, status: Status { healthy: true, model: "A" }
+    }
+    select_model(mut s, 1)
+    log_line(mut s, "Vision · VRAM 123")
+    s
+}
+
+priv fn test_on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    provide { std.sys.MemFs } { update(mut s, move msg) }
+    move cmds
+}
+
+priv fn send_input(mut scene: ui.Scene<Msg>, mut s: State, input: ui.Input) {
+    scene.input_with(mut s, input, draw, test_on)
+}
+
+priv fn check_bounds(scene: ui.Scene<Msg>, key: ui.Id, min_width: f32, min_height: f32) {
+    let .Some(r) = scene.rect_of(key) else { assert false; return }
+    assert r.w >= min_width && r.h >= min_height
+    assert r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= 1161.0 && r.y + r.h <= 761.0
+}
+
+test "headless navigation renders every workspace with persistent status and preview" {
+    provide { std.sys.MemFs } {
+        let s = fixture()
+        let scene = ui.Scene.open<Msg>(1024, 1160.0, 760.0)
+        scene.prefer(.Instant)
+        let window = ui.Window.headless(.Dark)
+        let fake = ui.FakeShell {}
+        let root = ui.key("panel")
+        let work = root.child("body").child("work")
+        let tabs = work.child("tabs").child("items")
+        let labels: [str; 4] = ["Launch", "Sampling & Advanced", "Models & Vision", "Logs"]
+        let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+        for i in 0..4u64 {
+            send_input(mut scene, mut s, .Activate { id: tabs.child(labels[i]) })
+            assert s.tab == i
+            scene.invalidate()
+            let _ = scene.step_with(s, mut fake, ui.OutlineText {}, draw)
+            check_bounds(scene, root.child("header").child("refresh"), 60.0, 20.0)
+            check_bounds(scene, root.child("preview").child("command"), 1000.0, 50.0)
+            check_bounds(scene, root.child("body").child("rail"), 260.0, 450.0)
+            check_bounds(scene, work.child("tabs"), 740.0, 28.0)
+            if i < 3 { check_bounds(scene, work.child("view$i"), 720.0, 420.0) }
+            else { check_bounds(scene, work.child("lines"), 720.0, 400.0) }
+            assert fake.runs > 0 && fake.hits > 8
+        }
+        assert fake.presented >= 4
+    }
+}
+
+test "native preset clicks, override switch and text entry update the command" {
+    provide { std.sys.MemFs } {
+        let s = fixture()
+        let scene = ui.Scene.open<Msg>(1024, 1160.0, 760.0)
+        scene.prefer(.Instant)
+        let shell = ui.Window.headless(.Dark)
+        let body = ui.key("panel").child("body")
+        let work = body.child("work")
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+        let preset = body.child("rail").child("list").child("preset2")
+        let .Some(r) = scene.rect_of(preset) else { assert false; return }
+        send_input(mut scene, mut s, .Down { x: r.x + 15.0, y: r.y + 14.0 })
+        send_input(mut scene, mut s, .Up { x: r.x + 15.0, y: r.y + 14.0 })
+        assert !s.settings.disk && preview(s.settings).contains("--kv-cache-dir \"\"")
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+        let port = work.child("view0").child("form").child("address").child("port").child("input")
+        check_bounds(scene, port, 65.0, 26.0)
+        send_input(mut scene, mut s, .Focus { id: port })
+        send_input(mut scene, mut s, .Commit { text: "2" })
+        assert s.settings.port.len() == 5 && preview(s.settings).contains(s.settings.port)
+        send_input(mut scene, mut s, .Activate { id: work.child("tabs").child("items").child("Sampling & Advanced") })
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+        let opt = work.child("view1").child("form").child("opt0")
+        send_input(mut scene, mut s, .Activate { id: opt.child("enabled").child("action") })
+        assert s.settings.enabled[0] && preview(s.settings).contains("--default-temp")
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+        check_bounds(scene, opt.child("value").child("edit"), 150.0, 26.0)
+    }
+}
+
+test "hovering a speculation mode shows a floating tooltip without moving layout" {
+    provide { std.sys.MemFs } {
+        let s = fixture()
+        let scene = ui.Scene.open<Msg>(1024, 1160.0, 760.0)
+        scene.prefer(.Instant)
+        let window = ui.Window.headless(.Dark)
+        let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+        let switches = ui.key("panel").child("body").child("work").child("view0").child("form")
+            .child("switches")
+        let seg = switches.child("sample").child("items").child("Tree")
+        let .Some(r) = scene.rect_of(seg) else { assert false; return }
+        let .Some(before) = scene.rect_of(switches) else { assert false; return }
+        let reason = ui.key("panel").child("body").child("work").child("view0").child("form").child("reason")
+        let .Some(reason_before) = scene.rect_of(reason) else { assert false; return }
+        send_input(mut scene, mut s, .Move { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 })
+        scene.invalidate()
+        let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+        let tip = switches.child("sample").child("tip-layer").child("tip-row").child("tip")
+        let .Some(tr) = scene.rect_of(tip) else { assert false; return }
+        assert tr.w > 0.0 && tr.h > 0.0
+        // Tooltip must float below the hovered segment, not cover it or the row above.
+        assert tr.y >= r.y + r.h
+        assert tr.x >= r.x - 2.0 && tr.x <= r.x + r.w
+        let .Some(after) = scene.rect_of(switches) else { assert false; return }
+        assert after.x == before.x && after.y == before.y && after.w == before.w && after.h == before.h
+        let .Some(reason_after) = scene.rect_of(reason) else { assert false; return }
+        assert reason_after.x == reason_before.x && reason_after.y == reason_before.y && reason_after.w == reason_before.w && reason_after.h == reason_before.h
+    }
+}
+
+test "hovering a toggle shows a floating tooltip without moving layout" {
+    provide { std.sys.MemFs } {
+        let s = fixture()
+        let scene = ui.Scene.open<Msg>(1024, 1160.0, 760.0)
+        scene.prefer(.Instant)
+        let window = ui.Window.headless(.Dark)
+        let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+        let switches = ui.key("panel").child("body").child("work").child("view0").child("form")
+            .child("switches")
+        let spec = switches.child("spec")
+        let .Some(r) = scene.rect_of(spec) else { assert false; return }
+        let .Some(before) = scene.rect_of(switches) else { assert false; return }
+        let reason = ui.key("panel").child("body").child("work").child("view0").child("form").child("reason")
+        let .Some(reason_before) = scene.rect_of(reason) else { assert false; return }
+        send_input(mut scene, mut s, .Move { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 })
+        scene.invalidate()
+        let _ = scene.step_with(s, mut window, ui.OutlineText {}, draw)
+        let tip = spec.child("tip-layer").child("tip")
+        let .Some(tr) = scene.rect_of(tip) else { assert false; return }
+        assert tr.w > 0.0 && tr.h > 0.0
+        assert tr.y >= r.y + r.h
+        let .Some(after) = scene.rect_of(switches) else { assert false; return }
+        assert after.x == before.x && after.y == before.y && after.w == before.w && after.h == before.h
+        let .Some(reason_after) = scene.rect_of(reason) else { assert false; return }
+        assert reason_after.x == reason_before.x && reason_after.y == reason_before.y && reason_after.w == reason_before.w && reason_after.h == reason_before.h
+    }
+}
+
+test "explicit saves use a local copy and stale content is protected" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("panel")?
+        std.sys.write_text("models.config.json", SAMPLE)?
+        let s = initial("panel")
+        update(mut s, .Edit("config", "models.config.json"))
+        update(mut s, .Select(1))
+        update(mut s, .Toggle("half"))
+        assert !file_exists(copy_path(s))
+        update(mut s, .SaveConfig)
+        assert s.settings.config == copy_path(s) && s.vision.half
+        assert std.sys.Fs.read_text("models.config.json")? == SAMPLE
+        std.sys.write_text(copy_path(s), "changed")?
+        update(mut s, .SaveConfig)
+        assert std.sys.Fs.read_text(copy_path(s))? == "changed"
+        update(mut s, .Edit("name", "My preset"))
+        update(mut s, .SavePreset)
+        let other = initial("panel")
+        assert other.custom.len() == 1 && other.custom[0].settings == s.settings
+    }
+}

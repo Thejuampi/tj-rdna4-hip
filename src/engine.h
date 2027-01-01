@@ -119,7 +119,7 @@ public:
   hipModule_t module() const { return mod_; }
   const ModelWeights& weights() const { return weights_; }
   void park_for_vision(size_t bytes);
-  void restore_after_vision() { if (!weights_.parked.empty()) weights_.restore(); }
+  void restore_after_vision();
   const EngineConfig& config() const { return cfg_; }
   KVPool& kv() { return kv_; }
   float* d_logits_batch() const { return d_logits_batch_; }

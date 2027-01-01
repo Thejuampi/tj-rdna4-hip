@@ -1,0 +1,210 @@
+namespace panel
+
+pub const SAMPLE: str = """
+{"default_model":"B","unknown":{"weight":1.2300},"sampling":{"top_k":0},
+ "models":[{"id":"A","model":"one","draft":"draft","custom":42},
+ {"id":"B","model":"two","weight_delta":"patch","max_ctx":5000,"max_output_tokens":2048,
+ "projector":{"path":"image","device":"gpu","on_demand":true,"threads":8,
+ "image_max_tokens":500,"max_image_pixels":100000,"image_min_tokens":32,"max_image_bytes":12345}}]}
+"""
+
+test "four launch profiles use the actual server grammar" {
+    let daily = builtin("root", 0)
+    let expected: Vec<str> = ["--serve", "--host", "127.0.0.1", "--port", "8095", "--max-slots", "2",
+        "--models-config", daily.config.clone(), "--kv-cache-dir", daily.directory.clone(),
+        "--kv-cache-mib", "32768", "--spec-sample=reject"]
+    assert arguments(daily) == expected
+    let solo = preview(builtin("root", 1))
+    assert solo.contains("--max-slots 1") && solo.ends_with("--default-reasoning-effort xhigh")
+    let memory = preview(builtin("root", 2))
+    assert memory.contains("--kv-cache-dir \"\"") && !memory.contains("--kv-cache-mib")
+    let diag = preview(builtin("root", 3))
+    assert diag.contains("--max-slots 1") && diag.ends_with("--no-spec") && !diag.contains("--spec-sample")
+}
+
+test "all optional flags are explicit with Windows quoting" {
+    let a = builtin("a b", 0)
+    for flag in FLAGS { assert !arguments(a).contains(flag) }
+    a.lazy = true
+    a.graphs = false
+    a.fp32 = true
+    a.ram = "0"
+    a.extra = "--tokenizer \"C:\\a b\\tokenizer.gguf\""
+    for i in 0..7u64 { a.enabled[i] = true }
+    for i in 0..3u64 { a.sample = i; assert arguments(a).contains("--spec-sample=${MODES[i]}") }
+    for i in 1..5u64 { a.effort = i; assert arguments(a).contains(EFFORT[i]) }
+    let cmd = preview(a)
+    for i in 0..7u64 { assert cmd.contains("${FLAGS[i]} ${a.values[i]}") }
+    assert cmd.contains("--context-cache-mib 0") && cmd.contains("--lazy-load")
+    assert cmd.contains("--fp32-scales") && cmd.contains("--no-graphs")
+    assert cmd.ends_with(a.extra)
+    assert extras("--host 127.0.0.2").is_none()
+    assert extras("--port=80").is_none()
+    assert extras("\"unfinished").is_none()
+    assert extras("--default-temp 2").is_none()
+}
+
+test "launch validates address files and budgets" {
+    let a = builtin(".", 0)
+    for port in ["", "0", "-1", "65536", "1.2", " 80", "9999999999999999999999"] {
+        a.port = port.clone()
+        assert options_error(a) != ""
+    }
+    for port in ["1", "65535"] { a.port = port.clone(); assert options_error(a) == "" }
+    for h in ["", " ", "a b", "a\n"] { a.host = h.clone(); assert options_error(a) != "" }
+    a.host = "localhost"
+    a.budget = "-1"
+    assert options_error(a) != ""
+    a.disk = false
+    assert options_error(a) == ""
+    a.ram = "-1"
+    assert options_error(a) != ""
+    provide { std.sys.MemFs } {
+        let s = initial("panel")
+        assert launch_error(s).contains("executable")
+        std.sys.write_text("server.exe", "fixture")?
+        update(mut s, .Edit("exe", "server.exe"))
+        assert launch_error(s).contains("config")
+        std.sys.write_text("config.json", "{")?
+        update(mut s, .Edit("config", "config.json"))
+        assert launch_error(s) != ""
+        std.sys.write_text("config.json", SAMPLE)?
+        update(mut s, .Reload)
+        assert launch_error(s) == ""
+    }
+}
+
+test "sampling ranges only constrain enabled flags" {
+    let a = builtin(".", 0)
+    let bad: [str; 7] = ["10.1", "0", "-0.1", "1.1", "0", "0", "-3"]
+    let good: [str; 7] = ["10", "1", "0", "0", "0.01", "1", "1"]
+    for i in 0..7u64 {
+        a.values[i] = bad[i].clone()
+        assert options_error(a) == ""
+        a.enabled[i] = true
+        assert options_error(a) != ""
+        a.values[i] = "nan"
+        assert options_error(a) != ""
+        a.values[i] = good[i].clone()
+        assert options_error(a) == ""
+    }
+}
+
+test "projector limits match demand, eager and integer constraints" {
+    let p = Vision { enabled: true, path: "image" }
+    assert vision_error(p) == "" && !p.half && p.marker == ""
+    p.demand = true
+    assert vision_error(p) != ""
+    p.limits[0] = "10"
+    p.limits[3] = "2000"
+    assert vision_error(p) == ""
+    p.demand = false
+    assert vision_error(p) != ""
+    p.limits[3] = "1024"
+    for i in 0..4u64 {
+        let old = p.limits[i].clone()
+        p.limits[i] = "0"
+        assert vision_error(p) != ""
+        p.limits[i] = "2147483647"
+        assert vision_error(p) != ""
+        p.limits[i] = old
+    }
+    p.minimum = "11"
+    assert vision_error(p) != ""
+    p.minimum = ""
+    p.device = "invalid"
+    assert vision_error(p) != ""
+    p.device = "cpu"
+    p.marker = "\0"
+    assert vision_error(p) != ""
+}
+
+test "registry editing preserves other models, extra fields and exact JSON numbers" {
+    let reg = parse_registry(SAMPLE)
+    assert reg.error == "" && reg.models.len() == 2 && reg.models[1].primary && reg.models[1].delta
+    let p = reg.models[1].vision.clone()
+    p.device = "cpu"
+    p.half = true
+    p.marker = "<image>"
+    let text = edited(reg, 1, p, "") ?? ""
+    let next = parse_registry(text)
+    assert next.models.len() == 2 && next.models[1].vision.half
+    assert next.models[1].vision.marker == "<image>" && next.models[1].vision.device == "cpu"
+    assert next.models[1].vision.minimum == "32" && next.models[1].vision.bytes == "12345"
+    let before = std.json.Value.parse(SAMPLE)?
+    let after = std.json.Value.parse(text)?
+    assert field_of(before, "sampling") == field_of(after, "sampling")
+    assert field_of(before, "unknown") == field_of(after, "unknown")
+    assert field_of(before, "models").at_view(0) == field_of(after, "models").at_view(0)
+    p.marker = ""
+    assert !(edited(next, 1, p, "") ?? "").contains("media_marker")
+    let copy = parse_registry(edited(reg, 1, p, r"C:\base") ?? "")
+    assert copy.models[0].weights == std.path.join_in(std.path.host_flavor(), r"C:\base", "one")
+    assert copy.models[1].vision.path == std.path.join_in(std.path.host_flavor(), r"C:\base", "image")
+}
+
+test "registry rejects malformed structures without indexing empty arrays" {
+    for bad in ["", "}", "null", "[]", "{\"models\":[]}", SAMPLE.replace("\"B\"", "\"A\""),
+        SAMPLE.replace("\"gpu\"", "true"), SAMPLE.replace("true", "1"), SAMPLE.replace("500,", "0,")] {
+        assert parse_registry(bad).error != ""
+    }
+}
+
+test "custom presets round trip and reject invalid selections" {
+    let list: Vec<Preset> = [Preset { name: "Quiet", settings: builtin(".", 3) }]
+    let json = std.json.encode_pretty(list)
+    assert (parse_presets(json) ?? []) == list
+    assert parse_presets("{").is_none()
+    assert parse_presets("[{}]").is_none()
+    list[0].settings.sample = 90
+    assert parse_presets(std.json.encode(list)).is_none()
+    list[0].settings.enabled.clear()
+    assert parse_presets(std.json.encode(list)).is_none()
+}
+
+test "only managed children allow stop or restart and stale reports cannot authorize launch" {
+    provide { std.sys.MemFs } {
+        let s = initial("panel")
+        s.requests.clear()
+        receive(mut s, .Report(endpoint(s.settings), Status { healthy: true }))
+        assert badge(s) == "Running (External)"
+        update(mut s, .Stop)
+        update(mut s, .Restart)
+        update(mut s, .Start)
+        assert s.requests.is_empty()
+        let old = endpoint(s.settings)
+        update(mut s, .Edit("port", "12345"))
+        receive(mut s, .Report(old, Status { free: true }))
+        assert !ready(s)
+        let live = s.settings.clone()
+        receive(mut s, .Started(live.clone()))
+        update(mut s, .Edit("port", "12346"))
+        receive(mut s, .Report(endpoint(live), Status { healthy: true }))
+        assert badge(s) == "Running (Managed)"
+        s.requests.clear()
+        update(mut s, .Stop)
+        assert s.requests.len() == 1 && s.requests[0] is .Stop
+    }
+}
+
+test "telemetry reads nested usage and handles cold models" {
+    let health = std.json.Value.parse("{\"status\":\"ok\",\"active_model\":null}")?
+    let status = std.json.Value.parse("{\"status\":\"ok\",\"model\":\"A\",\"last\":{\"response_token/s\":45.25,\"prompt_tokens\":120,\"muse_cached\":32}}")?
+    let result = telemetry(health, status)
+    assert result.healthy && result.model == "A" && result.speed.starts_with("45.")
+    assert result.prompt == "120" && result.cached == "32"
+    assert telemetry(health, .Null).healthy
+    assert !telemetry(.Null, .Null).healthy
+}
+
+test "stream framing and filters retain the most recent 500 lines" {
+    let buf = std.bytes.Bytes.new()
+    assert split_lines(mut buf, "first\r\nsec", false).len() == 1
+    let lines = split_lines(mut buf, "ond\nthird", true)
+    assert lines.len() == 2 && lines[0] == "second" && lines[1] == "third"
+    let s = State {}
+    for i in 0..510u64 { log_line(mut s, "$i") }
+    assert s.logs.len() == 500 && s.logs[s.cursor] == "10"
+    assert matches("projector", 1) && matches("VRAM", 2) && matches("fatal ERROR", 3) && matches("KV cache", 4)
+    assert !matches("VRAM", 1)
+}

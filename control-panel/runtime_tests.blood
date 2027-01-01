@@ -1,0 +1,46 @@
+namespace panel
+
+test "a listener without HTTP health never authorizes a launch" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { reuse_addr: false })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let observed = probe(Launch { port: "$port" })
+        assert !observed.healthy && !observed.free && observed.issue != ""
+    }
+}
+
+test "Windows process pipes capture a short lived child without a console" {
+    provide { std.sys.Host } {
+        let system = std.sys.Env.var("SystemRoot") ?? r"C:\Windows"
+        let cmd = std.sys.command(if std.os.target() is .Windows { std.path.join_in(std.path.host_flavor(), system, r"System32\hostname.exe") } else { "hostname" })
+        cmd.timeout_ns = 5000000000
+        let opts = std.sys.SpawnOptions.piped()
+        opts.stderr = .MergeStdout
+        let child = std.sys.spawn_io(cmd, opts)?
+        defer child.abort()
+        let bytes = std.bytes.Bytes.new()
+        assert child.read_stdout_within(mut bytes, 4000000000)? > 0
+        assert bytes.to_str()?.trim() != ""
+    }
+}
+
+test "thread and channel worker shuts down without creating a process" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let inbox = std.sync.Channel.unbounded<Request>()
+        let tx = inbox.sink()
+        defer tx.release()
+        let events = std.sync.Channel.unbounded<Event>()
+        defer events.release()
+        let w = Worker { inbox: move inbox, events: events.sink() }
+        let thread = match std.sys.Thread.spawn(move w, { move io => worker(move io) }) {
+            .Ok(t) => move t
+            .Err(e) => { release_worker(move e.arg); assert false; return }
+        }
+        defer { let _ = tx.send(.Quit); thread.join() }
+        let _ = tx.send(.Inspect(Launch { port: "0" }))
+        let .Ok(event) = events.recv_timeout(3000000000) else { assert false; return }
+        let .Report(_, report) = event else { assert false; return }
+        assert !report.free && !report.healthy && report.issue.contains("Port")
+    }
+}

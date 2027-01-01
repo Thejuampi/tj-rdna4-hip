@@ -1,0 +1,297 @@
+namespace panel
+
+pub enum Msg {
+    Tab(u64), Apply(u64), Select(u64), Custom(u64), Edit(str, str), Override(u64),
+    SetValue(u64, str), Toggle(str), Pick(str, u64), Limit(u64, str), Filter(u64),
+    SavePreset, SaveConfig, OpenCopy, Reload, Clear, Refresh, Start, Stop, Restart, Tick, Drain
+}
+
+pub struct State {
+    home: str = ""
+    root: str = ""
+    settings: Launch = Launch {}
+    registry: Registry = Registry {}
+    selected: u64 = 0
+    vision: Vision = Vision {}
+    tab: u64 = 0
+    preset: str = "Daily Pi"
+    name: str = ""
+    custom: Vec<Preset> = []
+    preset_source: str = ""
+    exe_ok: bool = false
+    config_ok: bool = false
+    copy_exists: bool = false
+    message: str = ""
+    status: Status = Status {}
+    managed: Option<Launch> = .None
+    pending: bool = false
+    restart: bool = false
+    inspected: str = ""
+    checking: bool = false
+    error: str = ""
+    requests: Vec<Request> = []
+    filter: u64 = 0
+    logs: Vec<str> = []
+    cursor: u64 = 0
+}
+
+pub fn log_line(mut s: State, line: str) {
+    if s.logs.len() < 500 { s.logs.push(line.clone()) }
+    else { s.logs[s.cursor] = line.clone(); s.cursor = (s.cursor + 1) % 500 }
+}
+
+pub fn matches(line: str, filter: u64) -> bool {
+    let l = std.text.ascii_lower_str(line)
+    match filter {
+        1 => l.contains("vision") || l.contains("image") || l.contains("projector") || l.contains("mmproj")
+        2 => l.contains("vram") || l.contains("non_local") || l.contains("wddm")
+        3 => l.contains("error") || l.contains("fail") || l.contains("fatal") || l.contains("exception")
+        4 => l.contains("kv") || l.contains("cache")
+        _ => true
+    }
+}
+
+pub fn copy_path(s: State) -> str { std.path.join_in(std.path.host_flavor(), s.home, "models.panel.json") }
+priv fn preset_path(s: State) -> str { std.path.join_in(std.path.host_flavor(), s.home, "presets.json") }
+
+pub fn select_model(mut s: State, index: u64) {
+    if index >= s.registry.models.len() { return }
+    s.selected = index
+    s.vision = s.registry.models[index].vision.clone()
+}
+
+pub fn reload(mut s: State) needs { std.sys.Fs } {
+    s.exe_ok = file_exists(s.settings.exe)
+    s.config_ok = file_exists(s.settings.config)
+    s.copy_exists = file_exists(copy_path(s))
+    s.registry = parse_registry(read_config(s.settings.config))
+    s.selected = 0
+    s.vision = Vision {}
+    for i in 0..s.registry.models.len() {
+        if s.registry.models[i].primary { select_model(mut s, i); break }
+    }
+}
+
+pub fn initial(home: str) -> State needs { std.sys.Fs } {
+    let root = std.path.parent_in(std.path.host_flavor(), home) ?? "."
+    let s = State { home: home.clone(), root: root.clone(), settings: builtin(root, 0) }
+    reload(mut s)
+    if file_exists(preset_path(s)) {
+        s.preset_source = read_config(preset_path(s))
+        if parse_presets(s.preset_source) is .Some(saved) { s.custom = move saved }
+        else { s.message = "Invalid presets.json. Fix the file before saving." }
+    }
+    inspect(mut s)
+    s
+}
+
+pub fn launch_error(s: State) -> str {
+    let err = options_error(s.settings)
+    if err != "" { return err }
+    if !s.exe_ok { return "Select an existing server executable." }
+    if !s.config_ok { return "Select an existing models config." }
+    if s.registry.error != "" { return s.registry.error.clone() }
+    vision_error(s.vision)
+}
+
+pub fn save_error(s: State) -> str {
+    if !s.config_ok || s.registry.models.is_empty() { return "Load a valid config first." }
+    if s.copy_exists && s.settings.config != copy_path(s) { return "Open the saved copy to edit it." }
+    vision_error(s.vision)
+}
+
+priv fn save_config(mut s: State) needs { std.sys.Fs } {
+    let err = save_error(s)
+    if err != "" { s.message = err; return }
+    let path = copy_path(s)
+    let source = std.sys.Fs.resolve(s.settings.config) ?? ""
+    if source == "" || (read_config(source)) != s.registry.source ||
+        (path != s.settings.config && file_exists(path)) {
+        s.message = "Config changed on disk. Reload before saving."
+        return
+    }
+    let base = if s.settings.config == path { "" } else { std.path.parent_in(std.path.host_flavor(), source) ?? "" }
+    let .Some(text) = edited(s.registry, s.selected, s.vision, base) else { s.message = "Invalid config."; return }
+    if (try std.sys.Fs.write_atomic(path, text)) is .Err(_) { s.message = "Could not write models.panel.json."; return }
+    let index = s.selected
+    s.settings.config = path
+    s.preset = ""
+    reload(mut s)
+    select_model(mut s, index)
+    s.message = "Saved models.panel.json for the next launch."
+}
+
+priv fn save_preset(mut s: State) needs { std.sys.Fs } {
+    let name = s.name.trim()
+    if name == "" || options_error(s.settings) != "" { s.message = "Enter a name and valid settings."; return }
+    let path = preset_path(s)
+    if file_exists(path) && ((read_config(path)) != s.preset_source || parse_presets(s.preset_source).is_none()) {
+        s.message = "Cannot overwrite invalid or changed presets.json."
+        return
+    }
+    let list = s.custom.clone()
+    for p in list { if p.name == name { s.message = "Choose a new preset name."; return } }
+    list.push(Preset { name: name.clone(), settings: s.settings.clone() })
+    let text = std.json.encode_pretty(list)
+    if (try std.sys.Fs.write_atomic(path, text)) is .Err(_) { s.message = "Could not write presets.json."; return }
+    s.custom = move list
+    s.preset_source = move text
+    s.preset = name
+    s.name = ""
+    s.message = "Preset saved."
+}
+
+pub fn inspect(mut s: State) {
+    if s.pending || s.checking || s.managed.is_some() || endpoint_error(s.settings) != "" { return }
+    s.checking = true
+    s.requests.push(.Inspect(s.settings.clone()))
+}
+
+pub fn ready(s: State) -> bool {
+    !s.pending && s.managed.is_none() && s.inspected == endpoint(s.settings) && s.status.free && launch_error(s) == ""
+}
+
+pub fn badge(s: State) -> str {
+    if s.pending { return if s.managed.is_some() { "Stopping" } else { "Starting" } }
+    if s.managed.is_some() { return if s.status.healthy { "Running (Managed)" } else { "Starting" } }
+    if s.status.healthy { return "Running (External)" }
+    if s.error != "" || s.status.issue != "" || endpoint_error(s.settings) != "" { return "Error" }
+    if s.inspected == "" { return "Checking" }
+    "Stopped"
+}
+
+pub fn receive(mut s: State, move event: Event) {
+    match move event {
+        .Started(launch) => {
+            s.managed = .Some(move launch)
+            s.pending = false
+            s.status = Status {}
+            s.inspected = ""
+            s.error = ""
+        }
+        .Report(key, report) => {
+            s.checking = false
+            let target = if s.managed is .Some(active) { endpoint(active) } else { endpoint(s.settings) }
+            if key == target {
+                s.status = move report
+                s.inspected = key
+                if s.status.healthy { s.error = "" }
+            } else { inspect(mut s) }
+        }
+        .Lines(lines) => { for line in lines { log_line(mut s, line) } }
+        .Ended(reason) => {
+            s.managed = .None
+            s.inspected = ""
+            s.status = Status {}
+            s.pending = false
+            s.error = reason
+            if s.restart && launch_error(s) == "" {
+                s.pending = true
+                s.requests.push(.Start(s.settings.clone()))
+            } else { inspect(mut s) }
+            s.restart = false
+        }
+    }
+}
+
+priv fn edit(mut s: State, key: str, value: str) needs { std.sys.Fs } {
+    match key {
+        "name" => { s.name = value.clone(); return }
+        "path" => { s.vision.path = value.clone(); return }
+        "marker" => { s.vision.marker = value.clone(); return }
+        "exe" => { s.settings.exe = value.clone(); s.exe_ok = file_exists(value) }
+        "config" => { s.settings.config = value.clone(); reload(mut s) }
+        "host" => s.settings.host = value.clone()
+        "port" => s.settings.port = value.clone()
+        "directory" => s.settings.directory = value.clone()
+        "budget" => s.settings.budget = value.clone()
+        "ram" => s.settings.ram = value.clone()
+        "extra" => s.settings.extra = value.clone()
+        _ => ()
+    }
+    s.preset = ""
+}
+
+pub fn update(mut s: State, move msg: Msg) needs { std.sys.Fs } {
+    let old = endpoint(s.settings)
+    if !(msg is .Tick) { s.message = "" }
+    match move msg {
+        .Drain => ()
+        .Tick => {
+            if s.config_ok != file_exists(s.settings.config) { reload(mut s) }
+            s.exe_ok = file_exists(s.settings.exe)
+            inspect(mut s)
+        }
+        .Tab(n) => s.tab = n
+        .Select(n) => { select_model(mut s, n); s.tab = 2 }
+        .Apply(n) => {
+            s.settings = builtin(s.root, n)
+            s.preset = PRESETS[n].clone()
+            reload(mut s)
+            s.tab = 0
+        }
+        .Custom(n) => {
+            s.settings = s.custom[n].settings.clone()
+            s.preset = s.custom[n].name.clone()
+            reload(mut s)
+            s.tab = 0
+        }
+        .Override(n) => { s.settings.enabled[n] = !s.settings.enabled[n]; s.preset = "" }
+        .SetValue(n, value) => { s.settings.values[n] = value; s.preset = "" }
+        .Edit(key, value) => edit(mut s, key, value)
+        .Toggle(key) => {
+            match key {
+                "vision" => s.vision.enabled = !s.vision.enabled
+                "demand" => s.vision.demand = !s.vision.demand
+                "half" => s.vision.half = !s.vision.half
+                "lazy" => s.settings.lazy = !s.settings.lazy
+                "disk" => s.settings.disk = !s.settings.disk
+                "spec" => s.settings.spec = !s.settings.spec
+                "graphs" => s.settings.graphs = !s.settings.graphs
+                "fp32" => s.settings.fp32 = !s.settings.fp32
+                _ => ()
+            }
+            if key != "vision" && key != "demand" && key != "half" { s.preset = "" }
+        }
+        .Pick(key, n) => {
+            match key {
+                "device" => s.vision.device = if n == 0 { "gpu" } else { "cpu" }
+                "slots" => s.settings.slots = n + 1
+                "effort" => s.settings.effort = n
+                "sample" => s.settings.sample = n
+                "sizes" => s.settings.budget = BUDGETS[n].clone()
+                _ => ()
+            }
+            if key != "device" { s.preset = "" }
+        }
+        .Limit(i, value) => s.vision.limits[i] = value
+        .SavePreset => save_preset(mut s)
+        .SaveConfig => save_config(mut s)
+        .Reload => reload(mut s)
+        .OpenCopy => { s.settings.config = copy_path(s); reload(mut s); s.preset = "" }
+        .Filter(n) => s.filter = n
+        .Clear => { s.logs.clear(); s.cursor = 0 }
+        .Refresh => { s.error = ""; inspect(mut s) }
+        .Start => {
+            if ready(s) { s.pending = true; s.error = ""; s.requests.push(.Start(s.settings.clone())) }
+        }
+        .Stop => {
+            if s.managed.is_some() && !s.pending { s.pending = true; s.requests.push(.Stop) }
+        }
+        .Restart => {
+            if s.managed.is_some() && !s.pending && launch_error(s) == "" {
+                s.pending = true
+                s.restart = true
+                s.requests.push(.Stop)
+            }
+        }
+    }
+    if endpoint(s.settings) != old && s.managed.is_none() {
+        s.inspected = ""
+        s.status = Status {}
+        s.error = ""
+        inspect(mut s)
+    }
+}
+
+pub const BUDGETS: [str; 4] = ["0", "8192", "16384", "32768"]

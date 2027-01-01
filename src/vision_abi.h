@@ -9,7 +9,7 @@ extern "C" {
 
 enum { RV_ABI_VERSION = 1, RV_DEVICE_CPU = 1, RV_DEVICE_GPU = 2 };
 enum { RV_PART_TEXT = 1, RV_PART_IMAGE = 2, RV_CHUNK_TEXT = 1, RV_CHUNK_IMAGE = 2 };
-enum { RV_CAP_MROPE = 1u << 0, RV_CAP_NON_CAUSAL = 1u << 1 };
+enum { RV_CAP_MROPE = 1u << 0, RV_CAP_NON_CAUSAL = 1u << 1, RV_CAP_VK_ALLOW_F16 = 1u << 16 };
 enum { RV_ROPE_NORM = 0, RV_ROPE_NEOX = 2, RV_ROPE_MROPE = 8, RV_ROPE_IMROPE = 40 };
 enum { RV_PARSE_SPECIAL = 1u << 0 };
 enum {

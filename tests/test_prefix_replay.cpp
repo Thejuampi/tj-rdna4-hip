@@ -93,7 +93,7 @@ hipError_t replay_upload(void* dst, const void* src, size_t n, hipMemcpyKind kin
   }
 #endif
   if (kind == hipMemcpyHostToDevice) {
-    if (n == sizeof(int) || n == 2 * sizeof(int)) {
+    if (n == sizeof(int) || n == 2 * sizeof(int) || n == sizeof(VerifyPosition)) {
       pos = *static_cast<const int*>(src);
       if (n == 2 * sizeof(int)) CHECK(static_cast<const int*>(src)[1] == pos + 16);
     }
@@ -247,6 +247,10 @@ void DFlashDraft::inject(Engine&,int p,int n,int feature_row) {
   injections.push_back({p,n,feature_row});
   for (int i=p; i<p+n; ++i) draft_rows[i % WINP] = i;
 }
+void DFlashDraft::propose_async(Engine& e, int a, int p) {
+  int scratch[15];
+  propose(e, a, p, scratch);
+}
 void DFlashDraft::propose(Engine&,int,int p,int ids[15]) {
   for (int i=std::max(0,p-WIN); i<p; ++i) CHECK(draft_rows[i % WINP] == i);
   ++draft_proposals;
@@ -277,7 +281,8 @@ struct Fixture {
   std::vector<uint16_t> embedding = std::vector<uint16_t>(8*H);
   std::vector<float> rows = std::vector<float>(256*H);
   std::vector<_Float16> half_scratch = std::vector<_Float16>(2*H);
-  int pos[4]{}, picks[32]{};
+  VerifyPosition pos[2]{};
+  int picks[32]{};
   std::vector<uint8_t> full, slide;
   Engine e;
   Fixture(bool draft = false) {
@@ -305,7 +310,7 @@ struct Fixture {
     e.d_z_ = rows.data();
     e.d_zh_ = half_scratch.data();
     for (int i=0; i<2; ++i) {
-      e.h_pos_[i] = pos+2*i;
+      e.h_pos_[i] = reinterpret_cast<int*>(&pos[i]);
       e.h_eraw_[i] = rows.data();
     }
     if (draft) {
@@ -331,7 +336,7 @@ struct Fixture {
     half_scratch.resize(256 * INTER);
     e.d_zh_ = half_scratch.data();
     e.d_part_ = e.d_qbuf_ = e.d_gatebuf_ = rows.data();
-    e.d_pos_ = pos;
+    e.d_pos_ = reinterpret_cast<int*>(&pos[0]);
     CHECK(e.can_verify32());
   }
 
@@ -1141,6 +1146,41 @@ int run_cases() {
     f.run(IDs(32, 6), true);
     CHECK(f.e.inactive_.empty());
     CHECK(dir.tips() == (cache_mib ? 0 : 1));
+  });
+  for (bool cold : {false, true}) for (bool edit : {false, true})
+  test("removing an image beyond ring slack reuses only matching text windows", [=] {
+    Fixture f(true);
+    f.e.cfg_.context_cache_mib = 384;
+    f.buffers(19, 6144);
+    IDs text(4096 + 131, 3);
+    if (!cold) CHECK(f.run(text, true).cached_tokens == 0);
+    auto image = std::make_shared<ProjectedImage>();
+    image->width = H;
+    image->rows = 1536;
+    image->raw_bytes = {7};
+    image->fp32.assign(image->rows * H, 0.5f);
+    GenRequest mixed;
+    mixed.external = true;
+    mixed.max_new = 1;
+    mixed.prompt_ids.assign(4096 + 107, 3);
+    mixed.prompt_ids.insert(mixed.prompt_ids.end(), image->rows, kImageRow);
+    mixed.prompt_ids.insert(mixed.prompt_ids.end(), 32, 4);
+    mixed.image_spans.push_back({4096 + 107, uint32_t(image->rows), 0, image});
+    CHECK(f.e.generate(mixed).cached_tokens == (cold ? 0 : 4096 + 107));
+    CHECK(f.e.replay_anchor_.aligned_pos == 4096 && f.e.replay_anchor_.image_spans.empty());
+    CHECK(!f.e.replay_anchor_.full && !f.e.replay_anchor_.draft_k.empty());
+    CHECK(f.e.generate(mixed).cached_tokens == int(mixed.prompt_ids.size()) - 1);
+    // Another mixed turn must not replace the text anchor with a mixed window.
+    mixed.prompt_ids.insert(mixed.prompt_ids.end(), 300, 4);
+    CHECK(f.e.generate(mixed).cached_tokens == int(mixed.prompt_ids.size()) - 300);
+    if (edit) text[4000] = 5;
+    f.e.cfg_.use_spec = true;
+    std::fill_n(f.picks, 16, 2);
+    auto back = f.run(text, true, 3);
+    CHECK(back.cached_tokens == (edit ? 0 : 4096));
+    CHECK(draft_proposals == 1 && back.spec_accepted == 1);
+    CHECK(f.e.resident_spans_.empty() && f.e.ckpt_.image_spans.empty());
+    CHECK(!f.e.replay_anchor_.aligned_pos && f.e.inactive_.empty());
   });
   test("rejected image preserves hot text and draft", [] {
     Fixture f(true);

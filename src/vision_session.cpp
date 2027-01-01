@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <map>
 #include <stdexcept>
 #include <system_error>
 
@@ -129,7 +130,7 @@ bool VisionSession::probe(const ProjectorConfig& config, const VisionDecoder& de
     c.input_width = decoder.input_width;
     c.vocabulary_size = static_cast<uint32_t>(tokenizer.vocab_size());
     c.rope_type = decoder.rope_type;
-    c.decoder_caps = decoder.decoder_caps;
+    c.decoder_caps = decoder.decoder_caps | (config.vulkan_fp16 ? RV_CAP_VK_ALLOW_F16 : 0u);
     std::copy(decoder.adapter_luid.begin(), decoder.adapter_luid.end(), c.adapter_luid);
     c.has_adapter_luid = decoder.has_adapter_luid;
     c.node_mask = decoder.node_mask;
@@ -235,7 +236,7 @@ bool VisionSession::is_active() const noexcept { return state_ && state_->active
 bool OnDemandVision::prepare(const Tokenizer& tokenizer, int width, int context, const RenderedPrompt& prompt,
                              const std::vector<MultimodalImageInput>& images, const Admit& admit,
                              EncodedPrompt& out, std::string& error, bool& client_error,
-                             VisionDecoder decoder, const Check& check) {
+                             VisionDecoder decoder, const Check& check, const VisionReporter& report) {
   out = {};
   error.clear();
   client_error = false;
@@ -249,6 +250,27 @@ bool OnDemandVision::prepare(const Tokenizer& tokenizer, int width, int context,
     return fail("Invalid on-demand projector or missing GPU identity");
   if (images.empty() || images.size() != prompt.sites.size() || images.size() > size_t(config_.max_images))
     return fail("Invalid image count", true);
+  if (context <= 0 || images.size() >= size_t(context)) return fail("context full", true);
+
+  // Keys borrow the request's byte buffers, including embedded NULs. Equality
+  // checks the entire payload. Each distinct cold image is admitted and encoded
+  // once, but every occurrence still contributes its own rows to the prompt.
+  auto key = [](const std::vector<uint8_t>& bytes) {
+    return std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+  };
+  std::map<std::string_view, std::shared_ptr<const Entry>> parts;
+  for (const auto& input : images) {
+    if (input.bytes.empty() || input.bytes.size() > config_.max_image_bytes)
+      return fail("Invalid image size", true);
+    parts.try_emplace(key(input.bytes));
+  }
+  std::erase_if(live_, [](const auto& entry) { return entry.expired(); });
+  for (const auto& weak : live_) {
+    if (auto entry = weak.lock(); entry && entry->image.width == width) {
+      auto it = parts.find(key(entry->image.raw_bytes));
+      if (it != parts.end()) it->second = std::move(entry);
+    }
+  }
 
   VisionSession session;
   EncodedPrompt result;
@@ -267,34 +289,45 @@ bool OnDemandVision::prepare(const Tokenizer& tokenizer, int width, int context,
     append_text(text.substr(cursor, site.byte_begin - cursor));
     cursor = site.byte_end;
     const auto& raw = images[i].bytes;
-    auto hit = std::find_if(cache_.begin(), cache_.end(), [&](const Entry& entry) {
-      return entry.chunk.image_spans.front().image->raw_bytes == raw;
-    });
-    EncodedPrompt fresh;
-    const EncodedPrompt* part;
-    if (hit != cache_.end()) {
-      cache_.splice(cache_.begin(), cache_, hit);
-      part = &cache_.front().chunk;
-    } else {
+    auto& part = parts.at(key(raw));
+    if (!part) {
       if (!session.is_active()) {
         decoder.input_width = width;
         decoder.rope_type = RV_ROPE_NEOX;
-        if (!session.probe(config_, decoder, tokenizer, error)) return false;
+        auto single = config_;
+        single.max_images = 1; // clear_request() releases DLL buffers after each unique image.
+        if (!session.probe(single, decoder, tokenizer, error)) return false;
         const auto& info = session.info();
-        if (info.projector_name != "muse-glimmer-1.5" || info.required_caps ||
-            info.actual_device != config_.device || bool(info.total_peak.vram_local) != gpu ||
+        if (info.output_width != uint32_t(width))
+          return fail("Projector output width must match the decoder input width");
+        if (info.required_caps)
+          return fail("Unsupported projector capabilities (M-RoPE, non-causal attention or unknown flags)");
+        if (info.actual_device != config_.device || bool(info.total_peak.vram_local) != gpu ||
             (!gpu && info.total_peak.vram_nonlocal))
-          return fail("Expected a Muse Glimmer 1.5 projector on the configured device");
-        // Include the owned embedding and image copies outside DLL workspace.
-        uint64_t extra = std::min<uint64_t>(context, images.size() * config_.image_max_tokens) *
-                         uint64_t(width) * sizeof(float);
-        for (const auto& image : images) extra += image.bytes.size();
-        if (extra > UINT64_MAX - info.total_peak.host_ram) return fail("Vision estimate overflow");
+          return fail("Projector memory plan does not match the configured device");
+        const std::string expected_marker = config_.media_marker.empty() ? "<__media__>" : config_.media_marker;
+        if (!info.default_marker.empty() && info.default_marker != expected_marker)
+          return fail(("Projector default_marker '" + info.default_marker +
+                       "' does not match configured projector.media_marker '" + expected_marker + "'").c_str());
         auto peak = info.total_peak;
-        peak.host_ram += extra;
-        if (!admit(peak, error) || !session.activate(error)) return false;
+        uint64_t misses = 0;
+        for (const auto& [bytes, cached] : parts) {
+          if (cached) continue;
+          ++misses;
+          if (bytes.size() > UINT64_MAX - peak.host_ram) return fail("Vision estimate overflow");
+          peak.host_ram += bytes.size();
+        }
+        const uint64_t rows = std::min<uint64_t>(context, misses * config_.image_max_tokens);
+        const uint64_t row_bytes = uint64_t(width) * sizeof(float);
+        if (rows > (UINT64_MAX - peak.host_ram) / row_bytes) return fail("Vision estimate overflow");
+        peak.host_ram += rows * row_bytes;
+        if (!admit(peak, error)) return false;
+        if (report && !report({VisionProgress::Load})) return fail("Vision request cancelled");
+        if (!session.activate(error)) return false;
         if (gpu && !check("activated", error)) return false;
       }
+      if (report && !report({VisionProgress::Encode, int(i + 1), int(images.size())}))
+        return fail("Vision request cancelled");
       const auto input = VisionInputPart::image(raw);
       VisionPreparedPrompt prepared;
       if (!session.prepare({&input, 1}, prepared, error)) {
@@ -302,9 +335,15 @@ bool OnDemandVision::prepare(const Tokenizer& tokenizer, int width, int context,
         return false;
       }
       if (result.ids.size() + prepared.rows >= size_t(context)) return fail("context full", true);
-      auto image = std::make_shared<ProjectedImage>();
+      auto entry = std::make_shared<Entry>();
+      auto& fresh = *entry;
+      auto* image = &fresh.image;
       image->width = width;
       image->raw_bytes = raw;
+      uint64_t rows = 0;
+      for (const auto& c : prepared.chunks) if (c.kind == VisionChunk::Kind::Image) rows += c.rows;
+      if (rows > uint64_t(config_.image_max_tokens)) return fail("Invalid image rows");
+      image->fp32.reserve(rows * width);
       image->digest = 14695981039346656037ull;
       for (uint8_t byte : raw) image->digest = (image->digest ^ byte) * 1099511628211ull;
       for (uint32_t j = 0; j < prepared.chunks.size(); ++j) {
@@ -325,29 +364,20 @@ bool OnDemandVision::prepare(const Tokenizer& tokenizer, int width, int context,
         if (values.size() != size_t(c.rows) * width ||
             !std::all_of(values.begin(), values.end(), [](float x) { return std::isfinite(x); }))
           return fail("Invalid image embeddings");
-        fresh.image_spans.push_back({uint32_t(fresh.ids.size()), c.rows, uint32_t(image->rows), image});
+        fresh.spans.push_back({uint32_t(fresh.ids.size()), c.rows, uint32_t(image->rows)});
         fresh.ids.insert(fresh.ids.end(), c.rows, kImageRow);
         image->fp32.insert(image->fp32.end(), values.begin(), values.end());
         image->rows += c.rows;
       }
       if (!image->rows) return fail("Missing image rows");
       session.clear_request();
-      const size_t bytes = raw.size() + image->fp32.capacity() * sizeof(float) + fresh.ids.size() * sizeof(int);
-      constexpr size_t limit = 64ull << 20;
-      if (bytes <= limit) {
-        while (cache_.size() >= 8 || bytes_ + bytes > limit) {
-          bytes_ -= cache_.back().bytes;
-          cache_.pop_back();
-        }
-        cache_.push_front({std::move(fresh), bytes});
-        bytes_ += bytes;
-        part = &cache_.front().chunk;
-      } else part = &fresh;
+      part = std::move(entry);
+      live_.emplace_back(part);
     }
     if (result.ids.size() + part->ids.size() >= size_t(context)) return fail("context full", true);
-    for (auto span : part->image_spans) {
-      span.begin += uint32_t(result.ids.size());
-      result.image_spans.push_back(std::move(span));
+    for (const auto& span : part->spans) {
+      result.image_spans.push_back({uint32_t(result.ids.size()) + span.begin, span.count, span.row0,
+                                   std::shared_ptr<const ProjectedImage>(part, &part->image)});
     }
     result.ids.insert(result.ids.end(), part->ids.begin(), part->ids.end());
   }

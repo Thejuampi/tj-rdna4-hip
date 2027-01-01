@@ -1,0 +1,28 @@
+namespace panel
+
+test "the installation directory anchors server paths and absolute weights stay absolute" {
+    provide { std.sys.MemFs } {
+        let base = if std.os.target() is .Windows { r"G:\workspace with spaces\engine" } else { "/workspace with spaces/engine" }
+        let home = std.path.join_in(std.path.host_flavor(), base, "control-panel")
+        let s = initial(home)
+        assert s.root == base
+        assert s.settings.exe.starts_with(base) && s.settings.config.starts_with(base)
+        assert s.settings.directory.starts_with(base) && copy_path(s).starts_with(home)
+        let original = std.path.join_in(std.path.host_flavor(), base, "weights.gguf")
+        let json = SAMPLE.replace("\"one\"", std.json.encode(original))
+        let reg = parse_registry(json)
+        let copy = parse_registry(edited(reg, 1, reg.models[1].vision, base) ?? "")
+        assert copy.models.len() == 2 && copy.models[0].weights == original
+    }
+}
+
+test "a vacant loopback port is eligible for launch" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { reuse_addr: false })?
+        let port = std.sys.Net.local_port(listener) ?? 0
+        std.sys.Net.close_quiet(move listener)
+        assert port != 0
+        let status = probe(Launch { port: "$port" })
+        assert status.free && !status.healthy && status.issue == ""
+    }
+}

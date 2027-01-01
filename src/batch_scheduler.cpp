@@ -40,6 +40,8 @@ struct Job {
     stream.disconnected = [ch = channel] { return ch->cancelled() || ch->failed(); };
     if (input.request.get_bool("stream")) {
       stream.defer_structured_content = bool(input.fallback);
+      if (!input.images.empty() && input.request.get_bool("vision_progress"))
+        stream.on_vision = [ch = channel](VisionProgress p) { return ch->push(p); };
       stream.on_delta = [ch = channel](const auto& delta) { return ch->push(delta); };
       stream.on_prefill = [ch = channel](int n, int total, int cached, int computed, double ms) {
         return ch->push(PrefillProgress{n, total, cached, computed, ms});
@@ -50,9 +52,10 @@ struct Job {
 
   void prepare(const ModelLease& model) {
     auto& session = model.session();
-    auto prompt = prepare_prompt(session, input.model, input.request, input.images);
+    auto stream = events();
+    auto prompt = prepare_prompt(session, input.model, input.request, input.images, stream.on_vision);
     turn = std::make_unique<ChatTurn>(session, std::move(prompt), input.request,
-                                      input.model.context_length, input.limit, input.sampler, events());
+                                      input.model.context_length, input.limit, input.sampler, std::move(stream));
     demand = turn->demand();
     demand.exclusive |= input.model.eager_projector() || !input.images.empty();
   }
@@ -348,8 +351,8 @@ struct BatchScheduler::Impl {
       job->channel->admit();
       auto& input = job->input;
       try {
-        auto prompt = prepare_prompt(session, input.model, input.request, input.images);
         auto generate = [&](const ChatStream& stream) {
+          auto prompt = prepare_prompt(session, input.model, input.request, input.images, stream.on_vision);
           return generate_chat(session, std::move(prompt), input.request, input.model.context_length,
                                input.limit, input.sampler, stream);
         };

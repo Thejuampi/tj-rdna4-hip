@@ -305,8 +305,26 @@ void cpu_vision(const Fixture& f) {
   const auto& model = app.registry.default_model();
   CHECK(model.projector && !model.eager_projector());
   CHECK(model.projector->image_max_tokens == 256 && model.projector->device == ProjectorDevice::CPU);
+  CHECK(model.projector->max_images == model.context_length && model.projector->max_images > 8);
+  write(R"("device":"cpu","on_demand":true,"image_max_tokens":256,"max_images":3)");
+  CHECK(load_app_config(f.file).registry.default_model().projector->max_images == 3);
+  write(R"("device":"gpu","on_demand":true,"image_max_tokens":256,"media_marker":"<img/>","vulkan_fp16":true)");
+  {
+    const auto app_fp16 = load_app_config(f.file);
+    const auto& proj = *app_fp16.registry.default_model().projector;
+    CHECK(proj.media_marker == "<img/>" && proj.vulkan_fp16);
+  }
+  write(R"("device":"gpu","on_demand":true,"image_max_tokens":256,"media_marker":"" )");
+  rejects("media_marker", [&] { load_app_config(f.file); });
+  write(R"("device":"gpu","on_demand":true,"image_max_tokens":256,"media_marker":123)");
+  rejects("media_marker", [&] { load_app_config(f.file); });
+  write(R"("device":"gpu","on_demand":true,"image_max_tokens":256,"vulkan_fp16":1)");
+  rejects("vulkan_fp16", [&] { load_app_config(f.file); });
   write(R"("device":"cpu")");
   CHECK(load_app_config(f.file).registry.default_model().eager_projector());
+  CHECK(load_app_config(f.file).registry.default_model().projector->max_images == 8);
+  CHECK(load_app_config(f.file).registry.default_model().projector->media_marker.empty());
+  CHECK(!load_app_config(f.file).registry.default_model().projector->vulkan_fp16);
   write(R"("device":"gpu","image_max_tokens":256,"on_demand":true)");
   CHECK(!load_app_config(f.file).registry.default_model().eager_projector());
   write(R"("device":"gpu","on_demand":true)");

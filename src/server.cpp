@@ -179,16 +179,25 @@ MultimodalImageInput decode_image_url(std::string_view url, uint64_t max_bytes) 
     }
   }
   if (bits & ((1u << pending) - 1)) throw std::invalid_argument("invalid base64 image padding bits");
-  // The projector receives only bytes, so catch conflicting MIME declarations
-  // here. The actual decoder checks the full header, dimensions and contents.
+  // The projector receives only bytes, so enforce matching magic headers for
+  // common declared image MIME types before queuing, streaming or offloading.
   const std::string_view raw(reinterpret_cast<const char*>(image.bytes.data()), image.bytes.size());
-  if ((raw.starts_with("\x89PNG\r\n\x1a\n") && image.mime != "image/png" && image.mime != "image/x-png") ||
-      (raw.starts_with("\xff\xd8\xff") && image.mime != "image/jpeg" && image.mime != "image/jpg" &&
-       image.mime != "image/pjpeg") ||
-      ((raw.starts_with("GIF87a") || raw.starts_with("GIF89a")) && image.mime != "image/gif") ||
-      (raw.starts_with("BM") && image.mime != "image/bmp" && image.mime != "image/x-ms-bmp") ||
-      (raw.starts_with("RIFF") && raw.size() >= 12 && raw.substr(8, 4) == "WEBP" && image.mime != "image/webp"))
-    throw std::invalid_argument("image MIME type does not match the data");
+  const bool is_png = raw.starts_with("\x89PNG\r\n\x1a\n");
+  const bool is_jpeg = raw.starts_with("\xff\xd8\xff");
+  const bool is_gif = raw.starts_with("GIF87a") || raw.starts_with("GIF89a");
+  const bool is_bmp = raw.starts_with("BM");
+  const bool is_webp = raw.starts_with("RIFF") && raw.size() >= 12 && raw.substr(8, 4) == "WEBP";
+  const bool decl_png = image.mime == "image/png" || image.mime == "image/x-png";
+  const bool decl_jpeg = image.mime == "image/jpeg" || image.mime == "image/jpg" || image.mime == "image/pjpeg";
+  const bool decl_gif = image.mime == "image/gif";
+  const bool decl_bmp = image.mime == "image/bmp" || image.mime == "image/x-ms-bmp";
+  const bool decl_webp = image.mime == "image/webp";
+  if ((is_png && !decl_png) || (decl_png && !is_png) ||
+      (is_jpeg && !decl_jpeg) || (decl_jpeg && !is_jpeg) ||
+      (is_gif && !decl_gif) || (decl_gif && !is_gif) ||
+      (is_bmp && !decl_bmp) || (decl_bmp && !is_bmp) ||
+      (is_webp && !decl_webp) || (decl_webp && !is_webp))
+    throw std::invalid_argument("image data does not match declared MIME type");
   return image;
 }
 
@@ -239,7 +248,8 @@ bool send_sse_chunk(const HttpWrite& write,
                     const json::Value& delta,
                     const char* finish_reason = nullptr,
                     const json::Value* usage = nullptr,
-                    const json::Value* prefill_progress = nullptr) {
+                    const json::Value* prefill_progress = nullptr,
+                    const json::Value* vision_progress = nullptr) {
   json::Value choice = json::Value::object();
   choice.set("index", 0);
   choice.set("delta", delta);
@@ -257,6 +267,7 @@ bool send_sse_chunk(const HttpWrite& write,
   if (prefill_progress) {
     pkt.set("prefill_progress", *prefill_progress);
   }
+  if (vision_progress) pkt.set("vision_progress", *vision_progress);
 
   std::string frame = "data: " + json::dumps_compact(pkt) + "\n\n";
   return write(frame);
@@ -944,6 +955,8 @@ ChatResult HttpServer::Impl::run_batch(SOCKET socket, BatchRequest request, cons
       if (!events.on_delta(*delta)) return {};
     } else if (auto* p = std::get_if<PrefillProgress>(&event)) {
       if (!events.on_prefill(p->loaded, p->total, p->cached, p->computed, p->elapsed_ms)) return {};
+    } else if (auto* v = std::get_if<VisionProgress>(&event)) {
+      if (!events.on_vision || !events.on_vision(*v)) return {};
     } else if (auto* final = std::get_if<ChatResult>(&event)) {
       guard.done = true;
       if (final->deferred_content) {
@@ -1069,6 +1082,18 @@ void HttpServer::Impl::handle_chat_completions(std::string_view body, const Http
         return true;
       };
       events.on_prefill = make_prefill_reporter(client, base, inkling_prefill);
+      if (!images.empty() && req.get_bool("vision_progress")) {
+        events.on_vision = [&](VisionProgress p) {
+          static constexpr const char* phases[] = {"offload", "load", "encode", "restore", "ready"};
+          auto progress = json::Value::object();
+          progress.set("phase", phases[p.phase]);
+          if (p.phase == VisionProgress::Encode) {
+            progress.set("image", p.image);
+            progress.set("total", p.total);
+          }
+          return open_stream() && send_sse_chunk(client, base, json::Value::object(), nullptr, nullptr, nullptr, &progress);
+        };
+      }
     }
 
     ChatResult result;
@@ -1149,7 +1174,7 @@ void HttpServer::Impl::handle_chat_completions(std::string_view body, const Http
       std::string error;
       const bool ran = cb.with_model(model->id, [&](ModelSession& session) {
         if (events.disconnected && events.disconnected()) return;
-        auto prompt = prepare_prompt(session, *model, req, images);
+        auto prompt = prepare_prompt(session, *model, req, images, events.on_vision);
         result = generate_chat(session, std::move(prompt), req, model->context_length, limit, sampler, events);
       }, error);
       if (!ran) throw std::runtime_error(error);

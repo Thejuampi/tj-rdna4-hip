@@ -30,7 +30,7 @@ struct PrefillProgress {
 // WaitForMultipleObjects with FD_CLOSE. Always drain before waiting again.
 class RequestChannel {
 public:
-  using Event = std::variant<std::monostate, json::Value, PrefillProgress, ChatResult, std::exception_ptr>;
+  using Event = std::variant<std::monostate, json::Value, PrefillProgress, ChatResult, std::exception_ptr, VisionProgress>;
 
   explicit RequestChannel(std::function<void()> wake) : wake_(std::move(wake)) {
     if (!ready_) throw std::runtime_error("Cannot create response event");
@@ -60,6 +60,7 @@ public:
     return enqueue(delta, bytes);
   }
   bool push(PrefillProgress progress) { return enqueue(progress, sizeof(Event)); }
+  bool push(VisionProgress progress) { return enqueue(progress, sizeof(Event)); }
 
   bool writable() const {
     std::lock_guard lock(mu_);

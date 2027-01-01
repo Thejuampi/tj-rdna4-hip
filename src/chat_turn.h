@@ -9,7 +9,7 @@ namespace rdna4 {
 inline constexpr int kPrefillOnly = 0;
 
 EncodedPrompt prepare_prompt(ModelSession&, const RegisteredModelInfo&, const json::Value&,
-                             const std::vector<MultimodalImageInput>&);
+                             const std::vector<MultimodalImageInput>&, const VisionReporter& = {});
 
 // Single-owner state machine. Session and request must outlive the turn.
 // A backend must retire the round callbacks before reporting completion.

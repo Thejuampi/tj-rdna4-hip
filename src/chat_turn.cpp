@@ -426,7 +426,8 @@ struct RoundContext {
 } // namespace
 
 EncodedPrompt prepare_prompt(ModelSession& session, const RegisteredModelInfo& model,
-                             const json::Value& req, const std::vector<MultimodalImageInput>& images) {
+                             const json::Value& req, const std::vector<MultimodalImageInput>& images,
+                             const VisionReporter& report) {
   const bool with_tools = request_tools(req) != nullptr;
   std::string prompt;
   RenderedPrompt rendered;
@@ -446,7 +447,7 @@ EncodedPrompt prepare_prompt(ModelSession& session, const RegisteredModelInfo& m
   } else {
     std::string error;
     bool client_error = false;
-    if (!session.prepare_multimodal(rendered, images, out, error, client_error)) {
+    if (!session.prepare_multimodal(rendered, images, out, error, client_error, report)) {
       if (client_error) throw std::invalid_argument(error);
       throw std::runtime_error(error);
     }

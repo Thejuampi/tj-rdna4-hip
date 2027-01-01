@@ -202,6 +202,8 @@ public:
     install_batch_wakeup(engine, std::move(wake));
   }
 
+  // Reports an eager/resident projector only; on-demand models keep 2-slot
+  // text batching and hot-swap while handling text-only turns.
   bool has_projector() const override { return vision_ && vision_->is_active(); }
 
   void configure_on_demand_vision(const rdna4::ModelEntryConfig& model) {
@@ -213,13 +215,17 @@ public:
   }
 
   std::string media_marker() const override {
-    return has_projector() && !vision_->info().default_marker.empty()
-               ? vision_->info().default_marker : ModelSession::media_marker();
+    if (has_projector() && !vision_->info().default_marker.empty())
+      return vision_->info().default_marker;
+    if (on_demand_ && !on_demand_->media_marker().empty())
+      return on_demand_->media_marker();
+    return ModelSession::media_marker();
   }
 
   bool prepare_multimodal(const rdna4::RenderedPrompt& prompt,
                           const std::vector<rdna4::MultimodalImageInput>& images,
-                          rdna4::EncodedPrompt& out, std::string& error, bool& is_client_error) override;
+                          rdna4::EncodedPrompt& out, std::string& error, bool& is_client_error,
+                          const rdna4::VisionReporter& report = {}) override;
 
   rdna4::GenResult generate(rdna4::GenRequest req) override {
     return engine.generate(req);
@@ -295,9 +301,9 @@ private:
     auto mib = [](const VisionMemoryEstimate& m) {
       return (static_cast<double>(m.vram_local) + m.host_ram) / 1048576.0;
     };
-    std::printf("[VISION] loaded %s (arch=%s, device=%s, out_dim=%u, weights=%.1f MiB, peak=%.1f MiB)\n",
+    std::printf("[VISION] loaded %s (arch=%s, device=%s, out_dim=%u, fp16=%s, weights=%.1f MiB, peak=%.1f MiB)\n",
                 projector.path.c_str(), info.projector_name.c_str(), plan.device_label.c_str(),
-                info.output_width, mib(info.weights), mib(info.total_peak));
+                info.output_width, projector.vulkan_fp16 ? "on" : "off", mib(info.weights), mib(info.total_peak));
     return true;
   }
 
@@ -372,7 +378,8 @@ std::shared_ptr<const rdna4::ProjectedImage> EngineSession::project_image(
 
 bool EngineSession::prepare_multimodal(const rdna4::RenderedPrompt& prompt,
                                        const std::vector<rdna4::MultimodalImageInput>& images,
-                                       rdna4::EncodedPrompt& out, std::string& error, bool& is_client_error) {
+                                       rdna4::EncodedPrompt& out, std::string& error, bool& is_client_error,
+                                       const rdna4::VisionReporter& report) {
   using namespace rdna4;
   out = {};
   error.clear();
@@ -384,6 +391,7 @@ bool EngineSession::prepare_multimodal(const rdna4::RenderedPrompt& prompt,
     }
     const auto start = now_ms();
     bool loaded = false;
+    bool parked = false;
     const bool gpu = on_demand_->device() == VisionDevice::GPU;
     const char* device = gpu ? "gpu" : "cpu";
     VisionDecoder decoder;
@@ -441,7 +449,9 @@ bool EngineSession::prepare_multimodal(const rdna4::RenderedPrompt& prompt,
       }
       if (park) {
         if (!check_memory_admission(live, plan, why)) return false;
+        if (report && !report({VisionProgress::Offload})) { why = "Vision request cancelled"; return false; }
         engine.park_for_vision(park);
+        parked = true;
         live = query_mem_stats();
         std::printf("[VISION] parked LOCAL=%.1f MiB draft=%d t=%.1fms\n",
                     live.vram_local_usage / 1048576., engine.has_draft(), now_ms() - start);
@@ -454,7 +464,12 @@ bool EngineSession::prepare_multimodal(const rdna4::RenderedPrompt& prompt,
     bool ok = false;
     try {
       ok = on_demand_->prepare(tokenizer, H, engine.max_ctx(), prompt, images, admit, out,
-                               error, is_client_error, decoder, check);
+                               error, is_client_error, decoder, check, report);
+      // Never let a lost client or a throwing reporter skip restoration.
+      if (parked && report && !report({VisionProgress::Restore}) && ok) {
+        error = "Vision request cancelled";
+        ok = false;
+      }
     } catch (...) {
       engine.restore_after_vision();
       throw;
@@ -470,6 +485,7 @@ bool EngineSession::prepare_multimodal(const rdna4::RenderedPrompt& prompt,
       }
     }
     if (!ok) return false;
+    if (report && !report({VisionProgress::Ready})) { error = "Vision request cancelled"; return false; }
     std::printf("[VISION] %s images=%zu cache=%s prepare=%.1fms\n", device, images.size(),
                 loaded ? "miss" : "hit", now_ms() - start);
     std::fflush(stdout);
@@ -894,13 +910,34 @@ int CommandLine::run() {
   auto app = models_config_path ? rdna4::load_app_config(*models_config_path, defaults, overrides)
                                 : rdna4::resolve_app_config(defaults, overrides);
   // On Windows the HIP resource cache otherwise retains hipFree'd VRAM,
-  // making it unavailable to Vulkan. Set before the first HIP call.
-  for (const auto& model : app.registry.models()) {
-    if (model.projector && model.projector->on_demand &&
-        model.projector->device == rdna4::ProjectorDevice::GPU) {
+  // making it unavailable to Vulkan. Only set when on-demand GPU vision can
+  // actually run in this process, and respect any explicit user override.
+  const auto has_on_demand_gpu = [](const rdna4::ModelEntryConfig& model) {
+    return model.projector && model.projector->on_demand &&
+           model.projector->device == rdna4::ProjectorDevice::GPU;
+  };
+  bool needs_vk_cache_disable = false;
+  if (serve_mode) {
+    for (const auto& model : app.registry.models()) {
+      if (has_on_demand_gpu(model)) {
+        needs_vk_cache_disable = true;
+        break;
+      }
+    }
+  } else if (!image_paths.empty()) {
+    needs_vk_cache_disable = has_on_demand_gpu(app.registry.default_model());
+  }
+  if (needs_vk_cache_disable) {
+    char* existing_cache_env = nullptr;
+    size_t existing_cache_len = 0;
+    const bool has_cache_env =
+        (_dupenv_s(&existing_cache_env, &existing_cache_len, "GPU_RESOURCE_CACHE_SIZE") == 0 &&
+         existing_cache_env != nullptr);
+    std::free(existing_cache_env);
+    if (!has_cache_env) {
       if (_putenv_s("GPU_RESOURCE_CACHE_SIZE", "0"))
         throw std::runtime_error("Cannot disable HIP resource cache for GPU vision");
-      break;
+      std::printf("[VISION] set GPU_RESOURCE_CACHE_SIZE=0 for on-demand GPU projector\n");
     }
   }
   // If this build has no batch runtime at all, even --max-slots 2 takes

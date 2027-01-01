@@ -1,5 +1,7 @@
 // Same translation unit as ggml's device mapping and scratch allocator. The
 // archive still supplies the precompiled shaders and all other backend objects.
+#include <atomic>
+namespace rv { const char *vk_disable_f16() noexcept; }
 #include "vulkan.inc"
 #include "bridge.h"
 
@@ -7,6 +9,7 @@ namespace rv {
 namespace {
 std::mutex lease_mutex;
 size_t leases = 0;
+std::atomic<bool> vk_allow_f16{false};
 
 bool matches(vk::PhysicalDevice pd, const rv_config &c) {
     vk::PhysicalDeviceIDProperties id{};
@@ -78,8 +81,13 @@ vulkan_lease::~vulkan_lease() {
     vk_instance_initialized = false;
 }
 
+const char *vk_disable_f16() noexcept {
+    return vk_allow_f16.load(std::memory_order_relaxed) ? nullptr : "1";
+}
+
 int vulkan_index(const rv_config &c) {
     require(c.has_adapter_luid == 1 && c.node_mask, RV_ERR_DEVICE, "GPU mode requires adapter LUID and node mask");
+    vk_allow_f16.store((c.decoder_caps & RV_CAP_VK_ALLOW_F16) != 0, std::memory_order_relaxed);
     for (const auto *key : {"MTMD_BACKEND_DEVICE", "GGML_VK_PREFER_HOST_MEMORY", "GGML_VK_ALLOW_SYSMEM_FALLBACK",
                             "GGML_DISABLE_VULKAN"}) {
         if (std::getenv(key)) throw failure(RV_ERR_DEVICE, std::string("Conflicting environment variable ") + key);

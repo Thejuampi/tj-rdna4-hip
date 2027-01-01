@@ -570,8 +570,12 @@ bool ModelWeights::load(const std::string& model_dir, hipModule_t mod, bool fp32
 size_t ModelWeights::plan_offload(size_t needed) const {
   size_t total = 0;
   if (!parked.empty()) throw std::logic_error("Decoder weights still in RAM");
+  // Never offload g_head (output.weight): keep the largest tensor permanently
+  // resident in local VRAM to preserve WDDM residency order.
   for (const auto& layer : layers) {
     for (auto* w : {&layer.g_mlp_gate, &layer.g_mlp_up, &layer.g_mlp_down}) {
+      if (w->data && w->data == g_head.data)
+        throw std::logic_error("Refusing to offload output.weight (g_head)");
       if (total >= needed) return total;
       if (w->data) total += w->allocation_bytes;
     }
@@ -587,6 +591,8 @@ void ModelWeights::offload(size_t needed) {
     for (auto* w : {&layer.g_mlp_gate, &layer.g_mlp_up, &layer.g_mlp_down}) {
       if (!needed) return;
       if (!w->data || !w->allocation_bytes) continue;
+      if (w->data == g_head.data)
+        throw std::logic_error("Refusing to offload output.weight (g_head)");
       const auto it = std::find(gpu_allocs.begin(), gpu_allocs.end(), w->data);
       if (it == gpu_allocs.end()) throw std::logic_error("Unowned decoder allocation");
       const size_t n = w->allocation_bytes;

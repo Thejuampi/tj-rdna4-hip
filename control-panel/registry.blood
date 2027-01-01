@@ -1,0 +1,175 @@
+namespace panel
+
+pub const LIMITS: [str; 4] = ["image_max_tokens", "max_image_pixels", "threads", "max_images"]
+pub const LIMIT_LABELS: [str; 4] = ["Image tokens", "Max pixels", "Threads", "Max images"]
+
+pub struct Vision {
+    enabled: bool = false
+    path: str = ""
+    device: str = "gpu"
+    demand: bool = false
+    half: bool = false
+    marker: str = ""
+    limits: Vec<str> = ["", "", "", ""]
+    minimum: str = ""
+    bytes: str = ""
+}
+
+pub struct Model {
+    id: str
+    weights: str
+    context: str
+    output: str
+    delta: bool
+    primary: bool
+    vision: Vision
+}
+
+pub struct Registry {
+    source: str = ""
+    models: Vec<Model> = []
+    error: str = ""
+}
+
+pub fn field_of(obj: std.json.Value, key: str) -> std.json.Value {
+    if obj.get_view(key) is .Some(v) { return v.to_owned() }
+    .Null
+}
+
+pub fn string_of(obj: std.json.Value, key: str) -> str { field_of(obj, key).as_str() ?? "" }
+
+priv fn number_of(obj: std.json.Value, key: str) -> str {
+    if obj.get_view(key) is .Some(v) { return v.encode() }
+    ""
+}
+
+pub fn vision_error(p: Vision) -> str {
+    if !p.enabled { return "" }
+    if p.path.trim() == "" || p.path.contains("\0") { return "Enter a projector file path." }
+    if p.device != "gpu" && p.device != "cpu" { return "Choose GPU or CPU." }
+    if p.marker.contains("\0") { return "Remove the NUL character from the media marker." }
+    if p.demand && p.limits[0] == "" { return "On-demand loading requires an image token limit." }
+    let caps: [u64; 4] = [2147483647, 536870911, 512, if p.demand { 2147483647 } else { 1024 }]
+    for i in 0..4u64 {
+        if p.limits[i] != "" && !in_range(p.limits[i], 1, caps[i]) {
+            return "${LIMIT_LABELS[i]} must be between 1 and ${caps[i]}."
+        }
+    }
+    if p.minimum != "" && !in_range(p.minimum, 1, 2147483647) { return "Invalid image_min_tokens." }
+    if p.bytes != "" && !in_range(p.bytes, 1, 2147483647) { return "Invalid max_image_bytes." }
+    let min = std.num.parse_u64(p.minimum) ?? 0
+    let max = std.num.parse_u64(p.limits[0]) ?? 0
+    if max != 0 && min > max { return "Image tokens must be at least $min." }
+    let count = std.num.parse_u64(p.limits[3]) ?? 8
+    if !p.demand && (min * count > 2147483647 || max * count > 2147483647) {
+        return "Reduce image tokens or max images to fit a signed integer."
+    }
+    ""
+}
+
+priv fn read_vision(obj: std.json.Value) -> Vision {
+    if obj.is_null() { return Vision {} }
+    let v = Vision {
+        enabled: true, path: string_of(obj, "path"), device: string_of(obj, "device")
+        demand: field_of(obj, "on_demand").as_bool() ?? false
+        half: field_of(obj, "vulkan_fp16").as_bool() ?? false
+        marker: string_of(obj, "media_marker")
+        minimum: number_of(obj, "image_min_tokens"), bytes: number_of(obj, "max_image_bytes")
+    }
+    for i in 0..4u64 { v.limits[i] = number_of(obj, LIMITS[i]) }
+    v
+}
+
+pub fn parse_registry(source: str) -> Registry {
+    let root = std.json.Value.parse(source) ?? .Null
+    let rows = field_of(root, "models")
+    if !rows.is_array() || rows.len() == 0 { return Registry { error: "Expected JSON with a nonempty models array." } }
+    let primary = string_of(root, "default_model")
+    let found = false
+    let result = Registry { source: source.clone() }
+    let ids = Set.new<str>()
+    for i in 0..rows.len() {
+        let .Some(row) = rows.at_view(i) else { break }
+        let id = string_of(row, "id")
+        let weights = string_of(row, "model")
+        if id.trim() == "" || weights.trim() == "" || !ids.insert(id.clone()) {
+            return Registry { error: "Entry ${i + 1} needs a unique ID and model path." }
+        }
+        let context = number_of(row, "max_ctx")
+        let output = number_of(row, "max_output_tokens")
+        if (context != "" && !in_range(context, 1, 2147483391)) || (output != "" && !in_range(output, 1, 2147483647)) {
+            return Registry { error: "Invalid token limits for $id." }
+        }
+        let project = field_of(row, "projector")
+        let vision = read_vision(project)
+        for key in ["on_demand", "vulkan_fp16"] {
+            if project.get_view(key) is .Some(value) && !value.is_bool() {
+                return Registry { error: "$id needs a boolean projector.$key." }
+            }
+        }
+        if project.get_view("media_marker").is_some() && vision.marker == "" {
+            return Registry { error: "Omit media_marker or provide a nonempty string for $id." }
+        }
+        let issue = vision_error(vision)
+        if issue != "" { return Registry { error: "$id · $issue" } }
+        let selected = if root.get_view("default_model").is_none() { i == 0 } else { id == primary }
+        if selected { found = true }
+        result.models.push(Model {
+            id: move id, weights: move weights, context: move context, output: move output
+            delta: string_of(row, "weight_delta") != "", primary: selected, vision: move vision
+        })
+    }
+    if !found { return Registry { error: "The default model is missing from the registry." } }
+    result
+}
+
+priv fn relocate(mut obj: Map<str, std.json.Value>, key: str, base: str) {
+    let .Some(v) = obj.get_cloned(key) else { return }
+    let .Some(path) = v.as_str() else { return }
+    if base != "" && path != "" && !std.path.is_abs_in(std.path.host_flavor(), path) {
+        obj.insert(key.clone(), .Str(std.path.normalize_in(std.path.host_flavor(), std.path.join_in(std.path.host_flavor(), base, path))))
+    }
+}
+
+// Modify only the selected projector. When saving a local copy, anchor relative paths
+// at the original config directory so the server still resolves the same files.
+pub fn edited(registry: Registry, index: u64, v: Vision, base: str) -> Option<str> {
+    if index >= registry.models.len() || vision_error(v) != "" { return .None }
+    let root = std.json.decode<Map<str, std.json.Value>>(registry.source) ?? Map.new<str, std.json.Value>()
+    let .Some(raw) = root.get_cloned("models") else { return .None }
+    let rows = std.json.decode<Vec<Map<str, std.json.Value>>>(raw.encode()) ?? []
+    if index >= rows.len() { return .None }
+    for i in 0..rows.len() {
+        for key in ["model", "draft", "tokenizer", "hsaco", "weight_delta"] { relocate(mut rows[i], key, base) }
+        let old = rows[i].get_cloned("projector") ?? std.json.Value.Null
+        if i != index && (!old.is_object() || base == "") { continue }
+        if i == index && !v.enabled {
+            let _ = rows[i].shift_remove("projector")
+            continue
+        }
+        let p = std.json.decode<Map<str, std.json.Value>>(old.encode()) ?? Map.new<str, std.json.Value>()
+        if i == index {
+            p.insert("path", .Str(v.path.clone()))
+            p.insert("device", .Str(v.device.clone()))
+            p.insert("on_demand", .Bool(v.demand))
+            p.insert("vulkan_fp16", .Bool(v.half))
+            if v.marker == "" { let _ = p.shift_remove("media_marker") }
+            else { p.insert("media_marker", .Str(v.marker.clone())) }
+            for j in 0..4u64 {
+                if v.limits[j] == "" { let _ = p.shift_remove(LIMITS[j]) }
+                else { p.insert(LIMITS[j].clone(), std.json.Value.from_u64(std.num.parse_u64(v.limits[j]) ?? 0)) }
+            }
+        }
+        relocate(mut p, "path", base)
+        rows[i].insert("projector", std.json.Value.parse(std.json.encode(p)) ?? .Null)
+    }
+    if base != "" && root.get_cloned("kv_cache") is .Some(kv) && kv.is_object() {
+        let cache = std.json.decode<Map<str, std.json.Value>>(kv.encode()) ?? Map.new<str, std.json.Value>()
+        relocate(mut cache, "directory", base)
+        root.insert("kv_cache", std.json.Value.parse(std.json.encode(cache)) ?? .Null)
+    }
+    root.insert("models", std.json.Value.parse(std.json.encode(rows)) ?? .Null)
+    let text = std.json.encode_pretty(root)
+    if parse_registry(text).error != "" { return .None }
+    .Some(move text)
+}

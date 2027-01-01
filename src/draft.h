@@ -44,6 +44,7 @@ public:
 
   // Propose 15 candidate tokens for positions [pos+1..pos+15] (row0 = anchor).
   // Uses a single HIP Graph for the entire 5-block draft + teacher lm_head + argmax!
+  void propose_async(Engine& eng, int anchor_tok, int pos);
   void propose(Engine& eng, int anchor_tok, int pos, int out15[15]);
 
   // Borrow the caller's pinned batch. Only rows 1..15 are written. False

@@ -104,8 +104,15 @@ struct Scripted final : ModelSession {
   std::string decode(const IDs& ids, bool skip) const override { return tok.decode(ids, skip); }
   bool has_projector() const override { return vision_available; }
   bool prepare_multimodal(const RenderedPrompt& prompt, const std::vector<MultimodalImageInput>& images,
-                          EncodedPrompt& out, std::string&, bool&) override {
+                          EncodedPrompt& out, std::string&, bool&, const VisionReporter& report) override {
     CHECK(images.size() == 1 && prompt.sites.size() == 1);
+    if (report) {
+      CHECK(report({VisionProgress::Offload}));
+      CHECK(report({VisionProgress::Load}));
+      CHECK(report({VisionProgress::Encode, 1, 1}));
+      CHECK(report({VisionProgress::Restore}));
+      CHECK(report({VisionProgress::Ready}));
+    }
     const auto site = prompt.sites[0];
     CHECK(prompt.text.substr(site.byte_begin, site.byte_end - site.byte_begin) == media_marker());
     out.ids = tok.encode(prompt.text.substr(0, site.byte_begin), true);
@@ -212,6 +219,7 @@ struct Reply {
   V usage, call;
   V::Array calls;
   int text_frames = 0;
+  std::vector<std::string> vision;
 };
 
 Reply response(Scripted& model, const V& req, bool stream) {
@@ -245,6 +253,11 @@ Reply response(Scripted& model, const V& req, bool stream) {
       CHECK(r.finish.empty());
       const auto& choice = only(field(pkt, "choices"));
       const auto& d = field(choice, "delta");
+      if (auto p = pkt.get("vision_progress")) {
+        CHECK(!role && d.empty() && !pkt.contains("prefill_progress"));
+        r.vision.push_back(p->get_str("phase"));
+        continue;
+      }
       if (!role) {
         CHECK(d.get_str("role") == "assistant");
         role = true;
@@ -385,9 +398,19 @@ void plain_turns() {
     CHECK(m.calls[0].choices == IDs({76976,19669}));
     check_handoff(m, 0);
     check_handoff(m, 1);
-    auto multimodal = json::parse(R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,eA=="}},{"type":"text","text":"2+2?"}]}]})");
+    auto multimodal = json::parse(R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgoA"}},{"type":"text","text":"2+2?"}]}]})");
     Scripted mm({thought("Inspect"), answer("4")});
     CHECK(response(mm, multimodal, stream).content == "4" && mm.projected);
+    CHECK(mm.wire.find("vision_progress") == std::string::npos);
+    auto reporting = multimodal;
+    reporting.set("vision_progress", true);
+    Scripted tracked({thought("Inspect"), answer("4")});
+    auto tracked_reply = response(tracked, reporting, stream);
+    CHECK(tracked_reply.content == "4");
+    if (stream) {
+      const std::vector<std::string> expected{"offload","load","encode","restore","ready"};
+      CHECK(tracked_reply.vision == expected);
+    } else CHECK(tracked_reply.vision.empty());
     check_handoff(mm, 0);
     // The on-demand session has no persistent projector. Only the actual
     // image rows distinguish this turn from a shareable text request.

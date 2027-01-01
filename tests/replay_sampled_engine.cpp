@@ -191,6 +191,10 @@ void DFlashDraft::inject(Engine& e, int pos, int n, int feature_row) {
   }
   replay.injected += n;
 }
+void DFlashDraft::propose_async(Engine& e, int anchor, int pos) {
+  int scratch[15];
+  propose(e, anchor, pos, scratch);
+}
 void DFlashDraft::propose(Engine& e, int anchor, int pos, int* ids) {
   CHECK(e.draft_writes_.retains(pos, WIN, WINP));
   if (replay.forcing_loop) {

@@ -30,6 +30,12 @@ struct SampleTree {
     return -1;
   }
 
+  bool is_linear() const {
+    for (int i = 1; i < 16; ++i)
+      if (parent[i] != i - 1) return false;
+    return true;
+  }
+
   struct Result { int rows, last; bool final_match; };
 
   template<class Pick, class Emit>

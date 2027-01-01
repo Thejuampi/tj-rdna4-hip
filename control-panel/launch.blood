@@ -1,0 +1,184 @@
+namespace panel
+
+pub const FLAGS: [str; 7] = ["--default-temp", "--default-top-p", "--default-min-p", "--default-top-k", "--default-rep-penalty", "--max-ctx", "--init-kv"]
+pub const LABELS: [str; 7] = ["Temperature", "Top P", "Min P", "Top K", "Repetition penalty", "Max context", "Initial KV"]
+pub const PRESETS: [str; 4] = ["Daily Pi", "Solo Long Context", "Low-Disk / RAM-Only KV", "No-Spec Diagnostic"]
+pub const EFFORT: [str; 5] = ["Config", "low", "medium", "high", "xhigh"]
+pub const MODES: [str; 3] = ["reject", "wmma", "off"]
+pub const SAMPLE_LABELS: [str; 3] = ["Tree", "Linear", "Plain"]
+pub const SAMPLE_HINTS: [str; 3] = [
+    "Verifies several draft branches in one pass.",
+    "Verifies one draft chain, in order.",
+    "Generates sampled tokens one at a time, without draft verification."
+]
+
+@derive(std.Json, Eq)
+pub struct Launch {
+    exe: str = ""
+    config: str = ""
+    host: str = "127.0.0.1"
+    port: str = "8095"
+    slots: u64 = 2
+    lazy: bool = false
+    sample: u64 = 0
+    effort: u64 = 0
+    spec: bool = true
+    graphs: bool = true
+    disk: bool = true
+    directory: str = ""
+    budget: str = "32768"
+    ram: str = ""
+    enabled: Vec<bool> = [false, false, false, false, false, false, false]
+    values: Vec<str> = ["0.7", "0.95", "0", "0", "1", "32768", "16384"]
+    fp32: bool = false
+    extra: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct Preset { name: str, settings: Launch }
+
+pub fn builtin(root: str, index: u64) -> Launch {
+    let s = Launch {
+        exe: std.path.join_in(std.path.host_flavor(), root, r"build\tj-rdna4-hip.exe")
+        config: std.path.join_in(std.path.host_flavor(), root, "models.config.json")
+        directory: std.path.join_in(std.path.host_flavor(), root, "kv_cache")
+    }
+    if index == 1 { s.slots = 1; s.effort = 4 }
+    if index == 2 { s.disk = false }
+    if index == 3 { s.spec = false; s.slots = 1 }
+    s
+}
+
+pub fn in_range(value: str, lo: u64, hi: u64) -> bool {
+    if value.is_empty() { return false }
+    for i in 0..value.len() {
+        if value.byte(i) < 48 || value.byte(i) > 57 { return false }
+    }
+    let n = std.num.parse_u64(value) ?? std.u64.MAX
+    n >= lo && n <= hi
+}
+
+// Parse extra arguments without a shell. Protect the endpoint and structured overrides.
+pub fn extras(raw: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let arg: str = ""
+    let quoted = false
+    let started = false
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 0 || b == 10 || b == 13 { return .None }
+        if b == 92 {
+            let start = i
+            while i < raw.len() && raw.byte(i) == 92 { i += 1 }
+            let count = i - start
+            if i < raw.len() && raw.byte(i) == 34 {
+                arg.push(raw[start..start + count / 2])
+                if count % 2 == 1 { arg.push("\""); i += 1 }
+            } else { arg.push(raw[start..i]) }
+            started = true
+            continue
+        }
+        if b == 34 { quoted = !quoted; started = true }
+        else if !quoted && (b == 32 || b == 9) {
+            if started { out.push(move arg); arg = ""; started = false }
+        } else {
+            let start = i
+            i += 1
+            while i < raw.len() && !raw.is_char_boundary(i) { i += 1 }
+            arg.push(raw[start..i])
+            started = true
+            continue
+        }
+        i += 1
+    }
+    if quoted { return .None }
+    if started { out.push(move arg) }
+    for a in out {
+        let key = a.split("=")[0]
+        if key == "--serve" || key == "--host" || key == "--port" || key == "--models-config" ||
+            key == "--model" || key == "--model-dir" || key == "--model-id" || key.starts_with("--mmproj") ||
+            key == "--image-min-tokens" || key == "--image-max-tokens" || key == "--max-slots" || key == "--lazy-load" ||
+            key == "--spec-sample" || key == "--fp32-scales" || key == "--no-spec" || key == "--no-graphs" ||
+            key == "--default-reasoning-effort" || key == "--kv-cache-dir" || key == "--kv-cache-mib" ||
+            key == "--context-cache-mib" { return .None }
+        for flag in FLAGS { if key == flag { return .None } }
+    }
+    .Some(move out)
+}
+
+pub fn arguments(s: Launch) -> Vec<str> {
+    let a: Vec<str> = ["--serve", "--host", s.host.clone(), "--port", s.port.clone(),
+        "--max-slots", "${s.slots}", "--models-config", s.config.clone(), "--kv-cache-dir",
+        if s.disk { s.directory.clone() } else { "" }]
+    if s.disk { a.push("--kv-cache-mib"); a.push(s.budget.clone()) }
+    if !s.ram.is_empty() { a.push("--context-cache-mib"); a.push(s.ram.clone()) }
+    if s.spec { a.push("--spec-sample=${MODES[s.sample]}") } else { a.push("--no-spec") }
+    if s.effort > 0 { a.push("--default-reasoning-effort"); a.push(EFFORT[s.effort].clone()) }
+    if s.lazy { a.push("--lazy-load") }
+    if !s.graphs { a.push("--no-graphs") }
+    if s.fp32 { a.push("--fp32-scales") }
+    for i in 0..7u64 {
+        if s.enabled[i] { a.push(FLAGS[i].clone()); a.push(s.values[i].clone()) }
+    }
+    if extras(s.extra) is .Some(args) { for x in args { a.push(x.clone()) } }
+    a
+}
+
+pub fn preview(s: Launch) -> str { std.sys.win_build_command_line(s.exe, arguments(s)) }
+
+pub fn endpoint_error(s: Launch) -> str {
+    if s.host.is_empty() { return "Enter a host address." }
+    for ch in s.host.chars() {
+        let cp: u32 = ch
+        if std.text.is_whitespace(ch) || cp <= 32 || (cp >= 127 && cp <= 160) { return "Remove spaces and controls from the host." }
+    }
+    if !in_range(s.port, 1, 65535) { return "Port must be an integer from 1 to 65535." }
+    ""
+}
+
+pub fn options_error(s: Launch) -> str {
+    let problem = endpoint_error(s)
+    if problem != "" { return problem }
+    if s.values.len() != 7 || s.enabled.len() != 7 || s.slots < 1 || s.slots > 2 || s.sample >= 3 || s.effort >= 5 { return "Invalid preset selection." }
+    if s.exe.contains("\0") || s.config.contains("\0") || s.directory.contains("\0") {
+        return "Remove NUL characters from file paths."
+    }
+    if s.disk && s.directory.trim() == "" { return "Enter a disk KV directory or turn off disk KV." }
+    if s.disk && !in_range(s.budget, 0, 2147483647) { return "Disk MiB must be a non-negative integer." }
+    if s.ram != "" && !in_range(s.ram, 0, 2147483647) { return "RAM MiB must be a non-negative integer." }
+    for i in 0..7u64 {
+        if !s.enabled[i] { continue }
+        let val = s.values[i]
+        let n = std.num.parse_f64(val) ?? -1.0
+        if !std.f64.is_finite(n) { return "${LABELS[i]} must be finite." }
+        if i == 0 && (n < 0.0 || n > 10.0) { return "Temperature must be between 0 and 10." }
+        if i == 1 && (n <= 0.0 || n > 1.0) { return "Top P must be above 0 and at most 1." }
+        if i == 2 && (n < 0.0 || n > 1.0) { return "Min P must be between 0 and 1." }
+        if i == 3 && !in_range(val, 0, 2147483647) { return "Top K must be a non-negative integer." }
+        if i == 4 && n <= 0.0 { return "Repetition penalty must be positive." }
+        if i >= 5 && !in_range(val, 1, if i == 5 { 2147483391 } else { 2147483647 }) { return "${LABELS[i]} must be a positive integer." }
+    }
+    if extras(s.extra).is_none() { return "Check quotes and remove flags already controlled by the panel." }
+    ""
+}
+
+pub fn read_config(path: str) -> str needs { std.sys.Fs } {
+    let data = std.sys.Fs.read_regular_bounded(path, 16777216) ?? std.bytes.Bytes.new()
+    data.to_str() ?? ""
+}
+
+pub fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    let info: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    if info is .Some(st) { return st.kind is .File }
+    false
+}
+
+pub fn parse_presets(source: str) -> Option<Vec<Preset>> {
+    let items: Option<Vec<Preset>> = try std.json.decode<Vec<Preset>>(source)
+    let .Some(list) = items else { return .None }
+    for p in list {
+        if p.name.trim() == "" || options_error(p.settings) != "" { return .None }
+    }
+    .Some(move list)
+}

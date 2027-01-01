@@ -1,0 +1,380 @@
+namespace panel
+
+priv const INK: u32 = 0xEDF3FA
+priv const MUTED: u32 = 0xA7B8CE
+priv const ACCENT: u32 = 0x84C7FF
+priv const GOOD: u32 = 0x6DE3BC
+priv const WARN: u32 = 0xFFB288
+priv const TABS: [str; 4] = ["Launch", "Sampling & Advanced", "Models & Vision", "Logs"]
+priv const FILTERS: [str; 5] = ["All", "Vision", "VRAM", "Errors", "KV"]
+
+priv fn rgb(n: u32) -> ui.Color { ui.Color.from_rgb(n, 1.0) }
+priv fn ink(mut v: ui.View<Msg>, color: u32, size: f32, face: u8) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(rgb(color)), font: ui.Font.sized(size, face) })
+}
+priv fn caption(mut v: ui.View<Msg>, key: str, text: str, color: u32 = MUTED) {
+    v.text(key, text, ink(mut v, color, 12.0, ui.FACE_MEDIUM))
+}
+priv fn title(mut v: ui.View<Msg>, key: str, label: str) {
+    v.text(key, label, ink(mut v, INK, 16.0, ui.FACE_SEMIBOLD))
+}
+priv fn tile(mut v: ui.View<Msg>, bg: u32, x: f32, y: f32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(rgb(bg)), pad: ui.Insets.xy(x, y), clip_children: true })
+}
+priv fn action(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg, disabled: bool = false) {
+    ui.kit.button(mut v, key, label, ui.kit.ButtonStyle { kind: .Primary, disabled }, .Dark, move msg)
+}
+priv fn input_style(mut v: ui.View<Msg>) -> ui.FieldSpec {
+    let st = v.style(ui.Style {
+        color: .Some(rgb(INK)), bg: .Some(rgb(0x101722)), border_w: 1.0
+        border: .Some(rgb(0x39495F)), radius: 5.0, pad: ui.Insets.xy(9.0, 6.0)
+    })
+    ui.FieldSpec { style: st, font: .Some(ui.Font.sized(13.0, ui.FACE_REGULAR)) }
+}
+priv fn field(mut v: ui.View<Msg>, key: str, label: str, value: str, exists: Option<bool> = .None) {
+    v.col(key, ui.Box { gap: 5.0 }) { mut v =>
+        v.row("label", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            caption(mut v, "name", label)
+            if exists is .Some(ok) { caption(mut v, "note", if ok { "Found" } else { "Missing" }, if ok { GOOD } else { WARN }) }
+        }
+        let spec = input_style(mut v)
+        v.field("input", label, value, spec) { move x => Msg.Edit(key.clone(), move x) }
+    }
+}
+priv fn choices(mut v: ui.View<Msg>, key: str, labels: [str], selected: u64, width: f32) {
+    ui.kit.segments(mut v, key, labels, selected, width, .Dark) { n => Msg.Pick(key.clone(), n) }
+}
+// Segmented control with a floating overlay tooltip under the hovered segment.
+// The tooltip layer overlays the stack, so hover never changes layout.
+priv fn segments_with_hints(mut v: ui.View<Msg>, key: str, labels: [str], hints: [str], selected: u64, width: f32) {
+    let count = labels.len()
+    let w = (width - 4.0) / count.to_f32()
+    let t = ui.kit.kit_theme(.Dark)
+    let stack_id = v.scope_id().child(key)
+    let items_id = stack_id.child("items")
+    let st = v.style(ui.Style { radius: 9.0, pad: ui.Insets.xy(2.0, 2.0), bg: .Some(t.bg) })
+    v.stack(key, ui.Box { style: st, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: 30.0 } }) { mut v =>
+        v.row("rail", ui.Box.fill()) { mut v =>
+            v.decorative()
+            if selected < count {
+                v.spacer("left", .Fixed { pt: selected.to_f32() * w }, .Fill)
+                let choice_st = v.style(ui.Style { radius: 7.0, bg: .Some(t.border) })
+                v.rect("choice", ui.Box { style: choice_st, w: ui.Sizing.Fixed { pt: w }, h: .Fill })
+            }
+        }
+        v.row("items", ui.Box.fill()) { mut v =>
+            for i in 0..count {
+                ui.kit.segment_item(mut v, labels[i], w, i == selected, .Dark, Msg.Pick(key.clone(), i))
+            }
+        }
+        v.col("tip-layer", ui.Box { w: .Fill, h: .Fixed { pt: 84.0 } }) { mut v =>
+            v.spacer("top", .Fill, .Fixed { pt: 34.0 })
+            for i in 0..count {
+                if v.is_hovered(items_id.child(labels[i])) {
+                    v.row("tip-row", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                        v.spacer("left", .Fixed { pt: i.to_f32() * w }, .Fixed { pt: 0.0 })
+                        ui.kit.tooltip_with(mut v, "tip", true, hints[i], .Dark, ui.kit.TooltipConfig {})
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Toggle with a floating overlay tooltip below it on hover. The tooltip layer
+// overlays the fixed-height stack, so hover never changes layout.
+priv fn toggle_with_hint(mut v: ui.View<Msg>, key: str, label: str, value: bool, hint: str) {
+    let stack_id = v.scope_id().child(key)
+    v.stack(key, ui.Box { h: .Fixed { pt: 42.0 } }) { mut v =>
+        ui.kit.switch_compact(mut v, key, label, value, .Toggle(key.clone()), .Dark)
+        v.col("tip-layer", ui.Box { w: .Fill, h: .Fixed { pt: 66.0 } }) { mut v =>
+            v.spacer("top", .Fill, .Fixed { pt: 70.0 })
+            if v.hover_within(stack_id) {
+                ui.kit.tooltip_with(mut v, "tip", true, hint, .Dark, ui.kit.TooltipConfig {})
+            }
+        }
+    }
+}
+
+// Soft-wrap without losing spaces, quotes, or UTF-8 boundaries on long Windows paths.
+priv fn code_lines(mut v: ui.View<Msg>, key: str, text: str, width: f32, color: u32) {
+    let font = ui.Font.sized(12.0, ui.FACE_MONO)
+    let st = v.style(ui.Style { font, color: .Some(rgb(color)) })
+    let start: u64 = 0
+    while start < text.len() {
+        let low = start
+        let high = std.num.min(text.len(), start + 512)
+        while low < high {
+            let mid = low + (high - low + 1) / 2
+            let edge = text.floor_char_boundary(mid)
+            if v.measure_text(text[start..edge], font) <= width { low = mid } else { high = mid - 1 }
+        }
+        let end = text.floor_char_boundary(low)
+        if end == start {
+            end += 1
+            while !text.is_char_boundary(end) { end += 1 }
+        }
+        v.text("$key-$start", text[start..end], st)
+        start = end
+    }
+}
+
+priv fn metric(mut v: ui.View<Msg>, key: str, label: str, value: str) {
+    v.col(key, ui.Box { w: .Fixed { pt: 92.0 }, gap: 3.0 }) { mut v =>
+        caption(mut v, "label", label)
+        v.text("value", value, ink(mut v, INK, 17.0, ui.FACE_TABULAR_MONO))
+    }
+}
+
+priv fn header(s: State, mut v: ui.View<Msg>) {
+    let status = badge(s)
+    let tint = if s.status.healthy { GOOD } else if status == "Error" { WARN } else { ACCENT }
+    let host = if s.managed is .Some(live) { endpoint(live) } else { endpoint(s.settings) }
+    v.row("header", ui.Box { align: .Center, gap: 18.0, style: tile(mut v, 0x192638, 22.0, 16.0) }) { mut v =>
+        v.col("server", ui.Box { w: .Fixed { pt: 242.0 }, gap: 5.0 }) { mut v =>
+            v.text("badge", "●  $status", ink(mut v, tint, 17.0, ui.FACE_SEMIBOLD))
+            caption(mut v, "endpoint", host)
+        }
+        v.col("active", ui.Box { gap: 4.0, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            caption(mut v, "label", "Active model")
+            title(mut v, "id", if s.status.model == "" { "—" } else { s.status.model.clone() })
+        }
+        if v.width() >= 920.0 {
+            metric(mut v, "speed", "Response t/s", s.status.speed)
+            metric(mut v, "prompt", "Prompt", s.status.prompt)
+            metric(mut v, "cache", "Cached", s.status.cached)
+        }
+        if s.managed.is_some() {
+            ui.kit.button(mut v, "stop", "Stop", ui.kit.ButtonStyle { kind: .Danger, disabled: s.pending }, .Dark, .Stop)
+            action(mut v, "restart", "Restart", .Restart, s.pending || launch_error(s) != "")
+        } else if s.status.healthy || (s.status.issue != "" && !s.status.free) {
+            action(mut v, "refresh", "Refresh Status", .Refresh, s.checking || s.pending)
+        } else {
+            action(mut v, "start", "Launch Server", .Start, !ready(s))
+        }
+    }
+}
+
+priv fn row_style(mut v: ui.View<Msg>, selected: bool) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(rgb(if selected { 0x213E59 } else { 0x151F2D }))
+        hover_bg: .Some(rgb(0x28445F)), pressed_bg: .Some(rgb(0x355774))
+        radius: 6.0, pad: ui.Insets.xy(10.0, 8.0), clip_children: true
+    })
+}
+
+priv fn preset_row(mut v: ui.View<Msg>, key: str, label: str, note: str, active: bool, move msg: Msg) {
+    v.col(key, ui.Box { gap: 3.0, style: row_style(mut v, active) }) { mut v =>
+        v.text("name", label, ink(mut v, if active { ACCENT } else { INK }, 14.0, ui.FACE_SEMIBOLD))
+        if note != "" { caption(mut v, "sub", note) }
+    }
+    v.on_click(move msg)
+    v.describe_click_label(label)
+}
+
+priv fn sidebar(s: State, mut v: ui.View<Msg>) {
+    let notes: [str; 4] = ["2 slots  ·  Reject  ·  32 GiB KV", "1 slot  ·  xhigh reasoning", "Disk cache off", "1 slot  ·  Speculation off"]
+    v.scroll("rail", ui.Box { w: .Fixed { pt: 286.0 }, h: .Fill, style: tile(mut v, 0x151F2D, 14.0, 14.0) }) { mut v =>
+        v.col("list", ui.Box { gap: 5.0 }) { mut v =>
+            title(mut v, "presets", "Quick launch")
+            for i in 0..4u64 {
+                preset_row(mut v, "preset$i", PRESETS[i], notes[i], s.preset == PRESETS[i], .Apply(i))
+            }
+            for i in 0..s.custom.len() {
+                preset_row(mut v, "saved$i", s.custom[i].name, "Custom", s.preset == s.custom[i].name, .Custom(i))
+            }
+            v.row("save", ui.Box { gap: 6.0, align: .Center, pad: ui.Insets.xy(0.0, 7.0) }) { mut v =>
+                let spec = input_style(mut v)
+                v.field("name", "Preset name", s.name, spec) { move x => Msg.Edit("name", move x) }
+                ui.kit.button(mut v, "add", "Save preset", ui.kit.ButtonStyle { size: .Sm, disabled: s.name.trim() == "" }, .Dark, .SavePreset)
+            }
+            ui.kit.divider_h(mut v, "rule", .Dark)
+            v.row("catalog", ui.Box { align: .Center, pad: ui.Insets.xy(0.0, 5.0) }) { mut v =>
+                title(mut v, "title", "Models")
+                v.space()
+                caption(mut v, "count", "${s.registry.models.len()} registered")
+            }
+            for i in 0..s.registry.models.len() {
+                let m = s.registry.models[i]
+                let p = m.vision
+                v.col("model$i", ui.Box { gap: 4.0, style: row_style(mut v, s.selected == i) }) { mut v =>
+                    v.text("id", m.id, ink(mut v, INK, 13.0, ui.FACE_SEMIBOLD))
+                    let ctx = if m.context == "" { "auto" } else { m.context.clone() }
+                    let output = if m.output == "" { "auto" } else { m.output.clone() }
+                    caption(mut v, "limits", "$ctx ctx  ·  $output out")
+                    let tags: Vec<str> = []
+                    if m.primary { tags.push("Default") }
+                    if m.delta { tags.push("Δ weights") }
+                    if p.enabled { tags.push(p.device.clone()); tags.push(if p.demand { "on_demand" } else { "eager" }) }
+                    if p.half { tags.push("fp16") }
+                    if !tags.is_empty() { caption(mut v, "tags", std.text.join(tags, " · "), ACCENT) }
+                }
+                v.on_click(.Select(i))
+                v.describe_click_label(m.id)
+            }
+        }
+    }
+}
+
+priv fn launch_view(s: State, mut v: ui.View<Msg>) {
+    let a = s.settings
+    title(mut v, "server", "Server")
+    v.row("address", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+        field(mut v, "host", "Host", a.host)
+        field(mut v, "port", "Port", a.port)
+        v.col("concurrency", ui.Box { w: .Fixed { pt: 112.0 }, gap: 5.0 }) { mut v =>
+            caption(mut v, "label", "Slots")
+            segments_with_hints(mut v, "slots", ["1", "2"], ["One concurrent slot.", "Two concurrent slots."], a.slots - 1, 112.0)
+        }
+        toggle_with_hint(mut v, "lazy", "Lazy load", a.lazy, "Loads model weights only when first requested.")
+    }
+    field(mut v, "exe", "Executable", a.exe, .Some(s.exe_ok))
+    field(mut v, "config", "Models config", a.config, .Some(s.config_ok))
+    ui.kit.divider_h(mut v, "rule", .Dark)
+    title(mut v, "decoding", "Speculation & reasoning")
+    v.row("switches", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+        toggle_with_hint(mut v, "spec", "Speculation", a.spec, "Drafts several tokens at once and verifies them in a batch.")
+        if a.spec { segments_with_hints(mut v, "sample", SAMPLE_LABELS, SAMPLE_HINTS, a.sample, 258.0) }
+        toggle_with_hint(mut v, "graphs", "GPU graphs", a.graphs, "Captures repeated kernel launches as GPU graphs to cut launch overhead.")
+    }
+    v.row("reason", ui.Box { gap: 22.0, align: .Center }) { mut v =>
+        caption(mut v, "label", "Reasoning effort")
+        segments_with_hints(mut v, "effort", EFFORT, ["Use the server configuration default.", "Minimal reasoning.", "Moderate reasoning.", "Deep reasoning.", "Maximum reasoning."], a.effort, 408.0)
+    }
+    ui.kit.divider_h(mut v, "rule2", .Dark)
+    v.row("kv", ui.Box { align: .Center, gap: 30.0 }) { mut v =>
+        title(mut v, "title", "KV cache")
+        toggle_with_hint(mut v, "disk", "Disk KV", a.disk, "Stores the KV cache on disk between sessions.")
+        field(mut v, "ram", "RAM MiB · blank inherits config", a.ram)
+    }
+    if a.disk {
+        field(mut v, "directory", "Disk directory", a.directory)
+        v.row("budget-row", ui.Box { align: .Center, gap: 16.0 }) { mut v =>
+            field(mut v, "budget", "Disk MiB", a.budget)
+            let n = for i in 0..4u64 { if BUDGETS[i] == a.budget { break i } } else { 4u64 }
+            segments_with_hints(mut v, "sizes", BUDGETS, ["No disk KV budget.", "8 GiB disk KV budget.", "16 GiB disk KV budget.", "32 GiB disk KV budget."], n, 360.0)
+        }
+    }
+}
+
+priv fn advanced(s: State, mut v: ui.View<Msg>) {
+    title(mut v, "title", "Sampling overrides")
+    caption(mut v, "hint", "Unchecked values inherit the server configuration.")
+    for i in 0..7u64 {
+        if i == 5 { ui.kit.divider_h(mut v, "divider", .Dark); title(mut v, "limits", "Context & precision") }
+        v.row("opt$i", ui.Box { align: .Center, gap: 14.0 }) { mut v =>
+            ui.kit.switch_compact(mut v, "enabled", LABELS[i], s.settings.enabled[i], .Override(i), .Dark)
+            v.col("value", ui.Box { w: .Fixed { pt: 202.0 } }) { mut v =>
+                if s.settings.enabled[i] {
+                    let spec = input_style(mut v)
+                    v.field("edit", LABELS[i], s.settings.values[i], spec) { move x => Msg.SetValue(i, move x) }
+                } else { caption(mut v, "flag", FLAGS[i]) }
+            }
+        }
+    }
+    toggle_with_hint(mut v, "fp32", "FP32 weight scales", s.settings.fp32, "Stores weight scales in FP32 instead of FP16.")
+    field(mut v, "extra", "Extra arguments · double-quote values containing spaces", s.settings.extra)
+}
+
+priv fn vision_view(s: State, mut v: ui.View<Msg>) {
+    v.row("file", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        title(mut v, "heading", "Model registry")
+        v.space()
+        if s.copy_exists && s.settings.config != copy_path(s) {
+            ui.kit.button(mut v, "copy", "Open saved copy", ui.kit.ButtonStyle {}, .Dark, .OpenCopy)
+        }
+        ui.kit.button(mut v, "reload", "Reload", ui.kit.ButtonStyle {}, .Dark, .Reload)
+        action(mut v, "save", "Save Config", .SaveConfig, save_error(s) != "")
+    }
+    if s.registry.models.is_empty() { caption(mut v, "error", s.registry.error, WARN); return }
+    let m = s.registry.models[s.selected]
+    let p = s.vision
+    title(mut v, "id", m.id)
+    code_lines(mut v, "weights", m.weights, v.width() - 370.0, MUTED)
+    caption(mut v, "destination", "Save Config writes models.panel.json and selects it for the next launch.", ACCENT)
+    if save_error(s) != "" { caption(mut v, "error", save_error(s), WARN) }
+    ui.kit.divider_h(mut v, "divider", .Dark)
+    toggle_with_hint(mut v, "vision", "Enable projector", p.enabled, "Enables the vision projector for image input.")
+    if !p.enabled { return }
+    field(mut v, "path", "Projector path", p.path)
+    v.row("options", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+        segments_with_hints(mut v, "device", ["gpu", "cpu"], ["Vision processing on the GPU.", "Vision processing on the CPU."], if p.device == "gpu" { 0 } else { 1 }, 136.0)
+        toggle_with_hint(mut v, "demand", "On demand", p.demand, "Loads the projector only when an image arrives.")
+        toggle_with_hint(mut v, "half", "Vulkan FP16", p.half, "Uses FP16 in the Vulkan projector path.")
+    }
+    caption(mut v, "precision", "FP32 is the accuracy default on gfx1201. Blank limits inherit server defaults.")
+    v.row("limits", ui.Box { gap: 12.0 }) { mut v =>
+        for i in 0..4u64 {
+            v.col(LIMITS[i], ui.Box { gap: 5.0 }) { mut v =>
+                caption(mut v, "label", LIMIT_LABELS[i])
+                let spec = input_style(mut v)
+                v.field("input", LIMIT_LABELS[i], p.limits[i], spec) { move x => Msg.Limit(i, move x) }
+            }
+        }
+    }
+    field(mut v, "marker", "Media marker · blank uses <__media__>", p.marker)
+}
+
+priv fn logs_view(s: State, mut v: ui.View<Msg>) {
+    v.row("tools", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+        ui.kit.segments(mut v, "filters", FILTERS, s.filter, 400.0, .Dark) { i => Msg.Filter(i) }
+        v.space()
+        caption(mut v, "count", "${s.logs.len()} / 500")
+        ui.kit.button(mut v, "clear", "Clear", ui.kit.ButtonStyle {}, .Dark, .Clear)
+    }
+    let width = v.width() - 374.0
+    v.scroll("lines", ui.Box { h: .Fill, style: tile(mut v, 0x0B111B, 12.0, 12.0) }) { mut v =>
+        v.col("content", ui.Box { gap: 4.0 }) { mut v =>
+            let shown: u64 = 0
+            for j in 0..s.logs.len() {
+                let i = (s.cursor + s.logs.len() - 1 - j) % s.logs.len()
+                let line = s.logs[i]
+                if !matches(line, s.filter) { continue }
+                code_lines(mut v, "log$i", line, width, if matches(line, 3) { WARN } else { INK })
+                shown += 1
+            }
+            if shown == 0 {
+                caption(mut v, "empty", if s.logs.is_empty() { "Launch a managed server to capture output here." } else { "No matching lines." })
+            }
+        }
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let width = v.width()
+    v.col("panel", ui.Box { h: .Fill, style: tile(mut v, 0x101722, 0.0, 0.0) }) { mut v =>
+        header(s, mut v)
+        v.row("body", ui.Box { h: .Fill }) { mut v =>
+            sidebar(s, mut v)
+            v.col("work", ui.Box { h: .Fill, gap: 14.0, pad: ui.Insets.xy(22.0, 17.0) }) { mut v =>
+                ui.kit.segments(mut v, "tabs", TABS, s.tab, std.num.clamp(width - 338.0, 480.0, 806.0), .Dark) { i => Msg.Tab(i) }
+                if s.tab == 3 { logs_view(s, mut v) }
+                else {
+                    v.scroll("view${s.tab}", ui.Box { h: .Fill }) { mut v =>
+                        v.col("form", ui.Box { gap: 12.0, pad: ui.Insets.xy(4.0, 4.0) }) { mut v =>
+                            if s.tab == 0 { launch_view(s, mut v) }
+                            else if s.tab == 1 { advanced(s, mut v) }
+                            else { vision_view(s, mut v) }
+                        }
+                    }
+                }
+            }
+        }
+        v.col("preview", ui.Box { gap: 6.0, style: tile(mut v, 0x0B111B, 22.0, 12.0) }) { mut v =>
+            v.row("label", ui.Box { gap: 18.0, align: .Center }) { mut v =>
+                caption(mut v, "caption", "NEXT LAUNCH", ACCENT)
+                let issue = launch_error(s)
+                if s.message != "" { caption(mut v, "message", s.message, INK) }
+                else if issue != "" { caption(mut v, "validation", issue, WARN) }
+                else if s.error != "" { caption(mut v, "error", s.error, WARN) }
+                else if s.status.issue != "" { caption(mut v, "issue", s.status.issue, WARN) }
+                else if s.status.healthy && s.managed.is_none() { caption(mut v, "external", "External server · change the port to launch another instance.") }
+            }
+            v.scroll("command", ui.Box { h: .Fixed { pt: 56.0 } }) { mut v =>
+                v.col("args", ui.Box { gap: 2.0 }) { mut v =>
+                    code_lines(mut v, "cli", preview(s.settings), width - 62.0, INK)
+                }
+            }
+        }
+    }
+}

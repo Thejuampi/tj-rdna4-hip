@@ -32,6 +32,10 @@ void BatchGpu::submit_pair(const PairInput& p) {
   oracle.input = p;
   ++oracle.pairs;
 }
+void BatchGpu::propose_async(const SlotDeviceView& s, int a, int p) {
+  int scratch[15];
+  propose(s, a, p, scratch);
+}
 void BatchGpu::propose(const SlotDeviceView&, int, int, int* out) {
   ++oracle.neural;
   for (int j=0;j<15;++j) out[j] = j+2;
@@ -50,7 +54,7 @@ void BatchGpu::read_picks(int* out) {
   if (oracle.weak_lane >= 0) {
     const int lane = oracle.weak_lane;
     for (int i=0;i<16;++i) out[16*(1-lane)+i] += oracle.input.positions[1-lane].pos - 250;
-    // Miss the linear draft in this lane. On its fourth round take
+    // Miss the linear draft in this lane. On its second round take
     // a sibling in the greedy tree, then stop on the verified child.
     for (int i=0; i<16; ++i)
       out[16*lane+i] = i ? STOP_EOM : oracle.input.positions[lane].pos - 250 + 20;
@@ -402,20 +406,20 @@ void greedy_pair() {
     Owner f;
     oracle.weak_lane = weak;
     for (auto& row : oracle.scores.row)
-      for (int j=0;j<128;++j) row.store(j,{j<2 ? 10.f-j*0.01f : -float(j), 22+j});
+      for (int j=0;j<128;++j) row.store(j,{j<2 ? 10.f-j*0.01f : -float(j), 20+j});
     const int before = oracle.gathers;
     for (int i : {0,1}) f.prefill(i,f.req(250,90));
-    for (int step=0;step<4;++step) {
+    for (int step=0;step<2;++step) {
       auto result = f.step();
       CHECK(result.kind == StepKind::PairedVerify);
-      CHECK(oracle.input.tree_mask == (step == 3 ? 1<<weak : 0));
-      if (step < 3) CHECK(result.completed.empty());
+      CHECK(oracle.input.tree_mask == (step == 1 ? 1<<weak : 0));
+      if (step < 1) CHECK(result.completed.empty());
       else {
         CHECK(result.completed.size() == 1 && oracle.gathers == before+1);
         const auto& gen = result.completed[0].result;
-        CHECK(gen.greedy_tree_rounds == 1 && gen.out_ids == IDs({1,20,21,22,23,STOP_EOM}));
+        CHECK(gen.greedy_tree_rounds == 1 && gen.out_ids == IDs({1,20,21,STOP_EOM}));
         auto& slot = f.b->slots[weak];
-        CHECK(slot.pos == 255 && oracle.commit[weak] == 2);
+        CHECK(slot.pos == 253 && oracle.commit[weak] == 2);
         CHECK(std::equal(gen.out_ids.begin(),gen.out_ids.end()-1,slot.resident.begin()+250));
       }
     }

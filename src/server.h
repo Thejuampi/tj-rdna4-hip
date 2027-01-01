@@ -40,6 +40,13 @@ struct EncodedPrompt {
   std::vector<ImageSpan> image_spans;
 };
 
+struct VisionProgress {
+  enum Phase { Offload, Load, Encode, Restore, Ready } phase;
+  int image = 0; // One-based position in the request, only during Encode.
+  int total = 0;
+};
+using VisionReporter = std::function<bool(VisionProgress)>;
+
 struct MultimodalImageInput {
   std::vector<uint8_t> bytes;
   std::string mime;
@@ -105,10 +112,13 @@ public:
   virtual BatchBackend* batch_backend() noexcept { return nullptr; }
   // Async backends signal cache/budget readiness after Wait or StepKind::Waiting.
   virtual void set_batch_wakeup(std::function<void()>) {}
+  // Reports an eager/resident projector only; on-demand models stay text-only
+  // for 2-slot batching and hot-swap until an image turn arrives.
   virtual bool has_projector() const { return false; }
   virtual std::string media_marker() const { return "<__media__>"; }
   virtual bool prepare_multimodal(const RenderedPrompt&, const std::vector<MultimodalImageInput>&,
-                                  EncodedPrompt&, std::string& error, bool& is_client_error) {
+                                  EncodedPrompt&, std::string& error, bool& is_client_error,
+                                  const VisionReporter& = {}) {
     error = "selected model has no image projector configured";
     is_client_error = true;
     return false;
@@ -164,6 +174,7 @@ struct ChatStream {
   std::function<bool()> disconnected;
   double queue_wait_ms = 0.0;
   bool defer_structured_content = false; // Batch HTTP sends the validated body with completion.
+  VisionReporter on_vision;
 };
 
 struct ChatResult {

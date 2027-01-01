@@ -116,6 +116,7 @@ class SpeculationGate {
 public:
   explicit SpeculationGate(int context);
   DraftRoute choose(const DraftProposal& cpu, bool dflash, int remaining) const;
+  bool neural_backing_off() const { return neural_retry_ > 0; }
   int width(const DraftProposal& draft, int remaining) const;
   double expected_tps(const DraftProposal& draft, int remaining, bool paid = false, int width = 16) const;
   void observe_decode(double ms);

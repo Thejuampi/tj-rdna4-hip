@@ -287,7 +287,7 @@ Reply response(Scripted& model, const V& req, bool stream) {
   CHECK(field(r.usage, "prompt_tokens_details").get_int("cached_tokens") == 11);
   CHECK(r.usage.get_double("muse_prefill_ms") == 4.0);
   CHECK(r.usage.get_double("muse_decode_ms") == 2.0 * model.calls.size());
-  CHECK(total <= req.get_int("max_tokens", 32768));
+  CHECK(total <= req.get_int("max_tokens", 65536));
   CHECK(r.reasoning.find("<|") == std::string::npos && r.content.find("<|") == std::string::npos);
   return r;
 }

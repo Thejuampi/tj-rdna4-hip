@@ -22,6 +22,7 @@ $cases = [ordered]@{
   stale = 'GraphLifetime'; bypass = 'BarrierSafety'; rng = 'RNGIsolation'
   writeShared = 'SharedReadOnly'; freeShared = 'PageConservation'; doubleCharge = 'AdmissionExact'
   smallDraftRing = 'DraftAvailableAfterRewind'; overwriteAnchor = 'AnchorSurvivesInternalRounds'
+  eager = 'WindowBound'; skipMap = 'WindowMapped'; wipeHot = 'HotRollback'; untrimmed = 'TrimBeforeCheck'
 }
 $names = if ($BaselineOnly) { 'none' } else { $cases.Keys }
 # Each case has its own TLC working files. Check the first counterexample

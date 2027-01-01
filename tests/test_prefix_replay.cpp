@@ -122,7 +122,16 @@ hipError_t release_plane(void* p) {
 #endif
 #ifdef RDNA4_BATCH_REPLAY
 int sliding_uploads = 0;
+bool hold_replaced = false, release_on_trim = true;
+int pool_trims = 0;
+hipError_t replay_trim() {
+  ++pool_trims;
+  if (hold_replaced && release_on_trim) rdna4::simulated_memory.vram_local_usage = 0;
+  return hipSuccess;
+}
 hipError_t batch_copy(void* dst, const void* src, size_t n, hipMemcpyKind kind) {
+  if (kind == hipMemcpyDeviceToDevice && hold_replaced)
+    rdna4::simulated_memory.vram_local_usage = rdna4::simulated_memory.vram_local_budget;
   if (kind == hipMemcpyHostToDevice && n == 2 * rdna4::disk_kv::slide_words) ++sliding_uploads;
   return replay_copy(dst, src, n);
 }
@@ -132,8 +141,13 @@ hipError_t batch_copy(void* dst, const void* src, size_t n, hipMemcpyKind kind) 
 #endif
 #define hipMemset(...) hipSuccess
 #define hipDeviceSynchronize(...) hipSuccess
+#ifdef RDNA4_BATCH_REPLAY
+#define hipDeviceGetDefaultMemPool(p,...) (*(p) = reinterpret_cast<hipMemPool_t>(1), hipSuccess)
+#define hipMemPoolTrimTo(...) replay_trim()
+#else
 #define hipDeviceGetDefaultMemPool(...) hipSuccess
 #define hipMemPoolTrimTo(...) hipSuccess
+#endif
 #define hipGetErrorString(...) "CPU replay"
 #include "weights.cpp"
 #define hipStreamBeginCapture(...) hipSuccess

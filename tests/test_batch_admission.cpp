@@ -78,11 +78,27 @@ int main() {
   CHECK(plan_turn({},b,d).status == AdmitStatus::Granted);
   CHECK(plan_turn({},b,{17000,10}).status == AdmitStatus::Rejected);
   CHECK(plan_turn(m,b,{UINT32_MAX,1}).status == AdmitStatus::Rejected);
-  CHECK(plan_turn(m,b,{1,UINT32_MAX,UINT32_MAX}).pages == 1152);
+  auto saturated = plan_turn(m,b,{1,UINT32_MAX,UINT32_MAX});
+  CHECK(saturated.pages == 17 && saturated.end == DEFAULT_MAX_CTX);
   CHECK(plan_turn(m,b,{145408,32768}).status == AdmitStatus::Rejected);
   m.vram_local_budget = 3ull << 30;
   auto large = plan_turn(m,b,{145408,32768});
-  CHECK(large.status == AdmitStatus::Granted && !large.rings && large.pages == 697);
+  CHECK(large.status == AdmitStatus::Granted && !large.rings && large.pages == 585);
+  CHECK(large.end == 178176);
+  b = {DEFAULT_MAX_CTX,704};
+  b.draft = true;
+  m.vram_local_budget = 608 * MiB;
+  for (uint32_t budget : {32768u,65536u}) {
+    auto hot = plan_turn(m,b,{152000,budget,512});
+    CHECK(hot.status == AdmitStatus::Granted && hot.pages == 610 && hot.target == 704);
+    CHECK(hot.end == int(152512 + budget) && !hot.additional);
+    auto longer = plan_turn(m,b,{200000,budget,512});
+    CHECK(longer.status == AdmitStatus::Granted && longer.end == int(200512 + budget));
+    CHECK(longer.pages == 798 && longer.target == 798 && longer.resize_peak == 44 * MiB);
+    CHECK(longer.growth == 94 * KVPool::bytes_per_page_all());
+  }
+  CHECK(plan_turn(m,{DEFAULT_MAX_CTX,704,10,2048},{40000,65536}).status == AdmitStatus::RequiresSolo);
+  m.vram_local_budget = 3ull << 30;
   CHECK(plan_turn(m,b,{224,1}).pages == 1 && plan_turn(m,b,{224,1,1}).pages == 2);
   b = {16384,64,64,16384,false,true,false};
   auto pair = plan_turn(m,b,{16000,384});

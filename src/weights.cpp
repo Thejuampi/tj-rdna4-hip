@@ -635,14 +635,13 @@ bool KVPool::shrink_to(int target_tokens) {
 }
 
 bool KVPool::ensure_tokens(int needed_tokens) {
-  int need_pages = (needed_tokens + PAGE_TOKENS - 1) / PAGE_TOKENS;
+  if (needed_tokens < 0 || needed_tokens > max_ctx)
+    throw std::length_error("KV launch exceeds configured context");
+  const int need_pages = int((int64_t(needed_tokens) + PAGE_TOKENS - 1) / PAGE_TOKENS);
   if (shared && need_pages > int(shared->pages[shared->bound].map.size()))
     throw std::length_error("KV launch exceeds mapped reservation");
   if (need_pages <= cap_pages) return false;
-  if (need_pages > max_pages) {
-    std::fprintf(stderr, "KVPool requested %d tokens > max_ctx %d\n", needed_tokens, max_ctx);
-    std::exit(1);
-  }
+  if (need_pages > max_pages) throw std::length_error("KV launch exceeds page table");
   int new_pages = grow_target_pages(needed_tokens);
   double t0 = now_ms();
   resize_full_kv(*this, new_pages, true);

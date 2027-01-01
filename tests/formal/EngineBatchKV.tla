@@ -59,7 +59,19 @@ JoinedInit(cow) ==
       request |-> [i \in S |-> i+1], archived |-> {}, visible |-> Both(0), cancelled |-> {},
       rows |-> [p \in Pages |-> IF cow /\ p \in {1,3} THEN <<1,1,256*((p+1) \div 2)>>
                                 ELSE <<>>]]
+\* Owner projection. One page represents one bounded extension. At each
+\* edge the next verify32 crosses the current mapping. The second lane
+\* may own the same immutable first page, with no writes to either ring.
+WindowInit(cow) ==
+  [PageInit EXCEPT !.map[0] = <<1>>, !.reserved[0] = 1,
+    !.map[1] = IF cow THEN <<1>> ELSE <<>>, !.reserved[1] = IF cow THEN 1 ELSE 0,
+    !.shared = Both(IF cow THEN 1 ELSE 0), !.free = Pages \ {1},
+    !.ref[1] = IF cow THEN 2 ELSE 1] @@
+  [phase |-> "plan", capacity |-> 1, pos |-> 256, wanted |-> 0,
+   checkpoint |-> 256, trimmed |-> FALSE, epoch |-> 1, bound |-> 1,
+   high |-> 0, rejected |-> FALSE, wasHot |-> ~cow]
 Init == \/ mode = "joined" /\ \E cow \in BOOLEAN : x = JoinedInit(cow)
+        \/ mode = "window" /\ \E cow \in BOOLEAN : x = WindowInit(cow)
         \/ mode = "pool" /\ x = PoolInit
         \/ mode = "commit" /\ x = CommitInit
         \/ mode = "ring" /\ x = RingInit
@@ -232,6 +244,43 @@ Switch ==
   \/ \E r \in x.leases :
        x' = [x EXCEPT !.leases = @ \ {r}, !.done = @ \cup {r}]
 
+\* plan_turn, grow_physical, post-trim telemetry, map/upload and launch.
+\* A failed first admission keeps its previous mapping. Later failures
+\* stop the lane before another write. The peer map never moves.
+Window ==
+  \/ /\ x.phase = "plan"
+     /\ x' = [x EXCEPT !.phase = "resize", !.trimmed = FALSE,
+               !.wanted = IF Bug="eager" THEN N ELSE Len(x.map[0])+1]
+  \/ /\ x.phase = "resize"
+     /\ \E ok \in BOOLEAN :
+        x' = [x EXCEPT !.phase = IF ok THEN "check" ELSE "rollback",
+               !.epoch = @+1, !.capacity = IF ok THEN x.wanted ELSE @]
+  \/ /\ x.phase = "check"
+     /\ \E pressure \in BOOLEAN :
+        x' = [x EXCEPT !.trimmed = Bug # "untrimmed", !.bound = x.epoch,
+               !.phase = IF pressure THEN "rollback" ELSE "map"]
+  \/ /\ x.phase = "rollback"
+     /\ LET drop == Bug="wipeHot" /\ x.wasHot /\ x.pos=256 IN
+        x' = [x EXCEPT !.phase = "done", !.rejected = TRUE,
+               !.checkpoint = IF drop THEN 0 ELSE @, !.pos = IF drop THEN 0 ELSE @]
+  \/ /\ x.phase = "map"
+     /\ LET a == IF Bug="skipMap" THEN x ELSE MapPage(x,0,Extension(0)) IN
+        x' = [a EXCEPT !.reserved[0] = x.wanted, !.phase = "launch"]
+  \/ /\ x.phase = "launch"
+     /\ x' = [x EXCEPT !.high = x.pos+32, !.pos = @+256,
+               !.badWrite = ~Writable(0,{x.map[0][x.pos \div 256 + 1]}),
+               !.phase = IF x.pos+256 = 256*N THEN "done" ELSE "plan"]
+WindowBound == IF mode="window" THEN x.phase="resize" =>
+  x.wanted <= x.pos \div 256 + 1 ELSE TRUE
+WindowMapped == IF mode="window" THEN
+  /\ x.reserved[0]+x.reserved[1]-x.shared[0] <= x.capacity
+  /\ x.high <= 256*Len(x.map[0])
+  /\ (x.phase="launch" => x.bound=x.epoch /\ x.pos+32 <= 256*Len(x.map[0]))
+  ELSE TRUE
+HotRollback == IF mode="window" THEN x.wasHot /\ x.rejected =>
+  x.pos>=256 /\ x.checkpoint=256 /\ x.map[0][1]=1 ELSE TRUE
+TrimBeforeCheck == IF mode="window" THEN x.phase="map" => x.trimmed ELSE TRUE
+
 \* Normalized LOCAL units after safety margin. Concurrent growth costs
 \* two units plus a replacement plane, with a final recheck before launch.
 Pressure ==
@@ -374,6 +423,7 @@ Work == /\ UNCHANGED mode
              [] mode="switch" -> Switch
              [] mode="cache" -> Cache
              [] mode="anchor" -> Anchor
+             [] mode="window" -> Window
              [] OTHER -> Pressure
 Next == Work \/ (Terminal /\ UNCHANGED vars)
 Spec == Init /\ [][Next]_vars /\ WF_vars(Work)
@@ -382,7 +432,7 @@ DrainCompletes == (IF mode \in {"switch","joined"} THEN x.barrier ELSE FALSE) ~>
 DecodeProgress == \A i \in S : (IF mode="commit" THEN x.phase[i]="walk" ELSE FALSE)
                                   ~> (IF mode="commit" THEN x.phase[i]="done" ELSE TRUE)
 
-HasPages == mode \in {"pool","joined"}
+HasPages == mode \in {"pool","joined","window"}
 NoAliasing == IF HasPages THEN
   LET h == x.shared[0] IN
   /\ x.shared = Both(h) /\ h \in 0..Min(Len(x.map[0]),Len(x.map[1]))

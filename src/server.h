@@ -80,7 +80,7 @@ struct GenResult {
 struct RegisteredModelInfo {
   std::string id;
   int context_length = 0;
-  int max_output_tokens = 32768;
+  int max_output_tokens = 65536;
   SamplerParams sampling_defaults;
   bool has_projector = false;
   uint32_t max_images = 8;
@@ -157,6 +157,7 @@ struct ChatStream {
   decltype(GenRequest::on_prefill) on_prefill;
   std::function<bool()> disconnected;
   double queue_wait_ms = 0.0;
+  bool defer_structured_content = false; // Batch HTTP sends the validated body with completion.
 };
 
 struct ChatResult {
@@ -165,6 +166,7 @@ struct ChatResult {
   json::Value::Array tool_calls;
   json::Value usage;
   const char* finish_reason = "length";
+  bool deferred_content = false;
 };
 
 // One logical turn. Internal continuations extend the original token prefix.

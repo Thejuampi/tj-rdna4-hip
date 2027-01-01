@@ -262,6 +262,7 @@ struct RoundResult {
   bool hit_budget = false;
   bool hit_stop = false;
   bool invalid_tool_bytes = false;
+  bool truncated_character = false;
   bool disconnected = false;
 };
 
@@ -282,6 +283,7 @@ struct RoundContext {
   std::string pending;
   size_t sent = 0, published = 0;
   bool invalid_utf8 = false;
+  int limit = 0;
 
   const RouteEntry* match(const std::vector<int>& ids) const {
     for (const auto& route : routes) {
@@ -327,6 +329,7 @@ struct RoundContext {
   }
 
   void install(GenRequest& request) {
+    limit = request.max_new;
     stops.reset();
     if (!selected) {
       request.allowed_fn = [this](const std::vector<int>& prefix) -> const std::vector<int>* {
@@ -411,6 +414,7 @@ struct RoundContext {
         if (invalid_utf8 || (selected->name == "user" && !pending.empty() &&
                              !ids.empty() && is_stop_token(ids.back())))
           throw std::runtime_error("Invalid UTF-8 in generated text");
+        result.truncated_character = !pending.empty() && int(ids.size()) == limit;
         // A proper prefix at a natural end is literal text, not a complete stop.
         publish(result.body.size());
       }
@@ -623,7 +627,10 @@ struct ChatTurn::State {
               throw std::runtime_error("Missing required JSON property");
         }
       }
-      if (!emit_text(stream, result, false, true, body)) return abort();
+      // A single validated JSON body can exceed the entire bounded delta
+      // queue. The HTTP worker can send it once from the terminal result.
+      if (stream.defer_structured_content) result.deferred_content = !body.empty();
+      else if (!emit_text(stream, result, false, true, body)) return abort();
     }
     if (message.hit_stop) {
       append_text(result, false, body);
@@ -632,6 +639,9 @@ struct ChatTurn::State {
     }
     if (recipient == "user") {
       if (body.empty() && !gen.aborted_cycle) {
+        // The last token can end inside the very first code point. As with
+        // a partial tail after visible text, finish at the last complete byte.
+        if (!stopped && message.truncated_character) return false;
         // Some completions stop immediately after a forced handoff. Give
         // the model one bounded retry, charging the empty turn as well.
         if (!retried_empty && !routes.front().ids.empty() && stopped &&
@@ -682,11 +692,16 @@ struct ChatTurn::State {
 
     if (!tools || recipient.empty()) throw std::runtime_error("Incomplete recipient header");
     auto retry_tool = [&](const char* feedback, bool keep_call) {
-      if (round + 1 == kMaxChatRounds || limit - total_out < min_final) return false;
+      if (round + 1 == kMaxChatRounds || (!keep_call && ids.size() < continuation.size())) return false;
       const auto hint = session.encode(std::string("<|start|>system<|message|>") + feedback + "<|eot|>", false);
       const int extra = static_cast<int>(hint.size()) +
                         (keep_call ? static_cast<int>(gen.out_ids.size() + continuation.size()) : 0);
-      if (free_context() < extra + min_final) return false;
+      // Parallel calls and duplicate suppression can remove the shortest
+      // final route. Price the next header using only surviving recipients.
+      const int available = std::min(limit - total_out, free_context() - extra);
+      if (std::none_of(routes.begin(), routes.end(), [&](const auto& route) {
+            return !route.is_planning && available > int(route.ids.size());
+          })) return false;
       if (keep_call) ids.insert(ids.end(), gen.out_ids.begin(), gen.out_ids.end());
       else ids.resize(ids.size() - continuation.size());
       ids.insert(ids.end(), hint.begin(), hint.end());

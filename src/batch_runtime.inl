@@ -20,7 +20,7 @@ struct SequenceState {
   const int lane;
   SlotTicket ticket{};
   int horizon = 0;
-  bool exclusive = false, cancelled = false;
+  bool exclusive = false, cancelled = false, started = false;
   int pos = 0, last_prompt = 0;
   int immutable_pos = 0; // Published prefill boundary, never advanced by decode.
   std::vector<int> resident;
@@ -77,7 +77,10 @@ struct SequenceState {
   static void WINAPI run(void* arg) {
     auto& s = *static_cast<SequenceState*>(arg);
     try {
-      if (!s.cancelled) s.result = s.e.generate_impl<true>(s.request, &s);
+      if (!s.cancelled) {
+        s.started = true;
+        s.result = s.e.generate_impl<true>(s.request, &s);
+      }
     } catch (Cancelled&) {
       // Stack unwinding invalidates partial writes through InvalidateOnError.
     } catch (...) {
@@ -180,10 +183,7 @@ class EngineBatchBackend final : public BatchBackend {
     for (auto& s : slots) {
       s.draft_on = false;
       s.draft = {s.pos + WINP};
-      for (auto* snap : {&s.checkpoint, &s.replay_anchor}) {
-        snap->draft_k.clear();
-        snap->draft_v.clear();
-      }
+      // Host snapshots remain valid for a reload of this model epoch.
     }
     refresh();
   }
@@ -259,20 +259,68 @@ class EngineBatchBackend final : public BatchBackend {
     if (error) s.failure = error;
   }
 
-  void rollback_admission(SequenceState& s) {
+  void rollback_admission(SequenceState& s, int previous) {
     (void)hipStreamSynchronize(e.stream_);
     kv.bind(0); // A failed host restore can leave the secondary bound.
-    s.resident.clear();
-    s.spans.clear();
-    s.checkpoint = {}; s.replay_anchor = {};
-    s.target = s.draft = {};
-    s.pos = s.last_prompt = s.immutable_pos = 0;
     if (kv.shared) {
-      kv.shared->pages.retire(s.lane);
-      if (s.lane) drop_secondary();
+      // Only a cold, empty destination can enter copy_prefix. All other
+      // mutations append to the map, so even a partial upload preserves
+      // every old physical ID and the original live windows.
+      auto& pages = kv.shared->pages;
+      if (previous) {
+        pages.trim(s.lane, previous);
+      } else {
+        s.resident.clear();
+        s.spans.clear();
+        s.checkpoint = {}; s.replay_anchor = {};
+        s.target = s.draft = {};
+        s.pos = s.last_prompt = s.immutable_pos = 0;
+        pages.retire(s.lane);
+        if (s.lane) drop_secondary();
+      }
       refresh();
     }
     trim_default_pool();
+  }
+
+  // Owner only, before entering a new round or resuming Decode. A proposal,
+  // verify (including both lanes), raw step or recovery can now run to its
+  // next Decode boundary without moving any bindings under a running fiber.
+  void ensure_window(SequenceState& s, int at) {
+    auto& pages = kv.shared->pages;
+    const int i = s.lane;
+    const int need = std::min(e.cfg_.max_ctx, at + 32);
+    if (int64_t(pages[i].map.size()) * PAGE_TOKENS >= need) return;
+    if (at >= s.horizon || pages[i].pins) throw std::logic_error("invalid KV extension");
+    const bool pair = live(1-i);
+    const auto& peer = slots[1-i];
+    BatchBudget budget{e.cfg_.max_ctx, kv.cap_pages, pair ? pages[1-i].reserved : 0,
+                       uint64_t(peer.horizon), peer.exclusive, false, e.has_draft()};
+    budget.shared_pages = pages[i].shared;
+    const TurnDemand remaining{uint32_t(at), uint32_t(s.horizon - at)};
+    auto plan = plan_turn(trim_and_query_vram(e.stream_), budget, remaining);
+    if (plan.status != AdmitStatus::Granted && !live(1) && kv.shared->secondary.slide_k) {
+      drop_secondary();
+      plan = plan_turn(query_mem_stats(), budget, remaining);
+    }
+    if (plan.status != AdmitStatus::Granted && e.draft_ && !e.cfg_.strict_memory) {
+      shed();
+      budget.draft = false;
+      plan = plan_turn(query_mem_stats(), budget, remaining);
+    }
+    if (plan.status != AdmitStatus::Granted)
+      throw std::runtime_error("insufficient WDDM headroom for KV extension");
+    if (plan.target > kv.cap_pages) {
+      invalidate();
+      try { kv.grow_physical(plan.target); }
+      catch (...) { refresh(); trim_default_pool(); throw; }
+      refresh();
+      if (!batch_resident(trim_and_query_vram(e.stream_), pair))
+        throw std::runtime_error("pressure after KV extension");
+    }
+    if (!pages.reserve(i, plan.pages)) throw std::logic_error("KV extension unavailable");
+    pages.map(i, plan.pages);
+    kv.upload_map(i);
   }
 
   const PrefixSnapshot* matching_prefix(const SequenceState& peer, const TurnDemand& d) const {
@@ -368,6 +416,7 @@ public:
     auto& s = slots[i];
     auto& peer = slots[1-i];
     const bool pair = live(1-i);
+    const int previous = kv.shared ? int(kv.shared->pages[i].map.size()) : 0;
     TurnPlan plan;
     try {
       const auto* snap = pair ? matching_prefix(peer, d) : nullptr;
@@ -395,40 +444,42 @@ public:
       if (!kv.shared) kv.shared = std::make_unique<KVPool::Shared>(kv.cap_pages);
       auto& pages = kv.shared->pages;
       CK_HIP(hipStreamSynchronize(e.stream_));
-      if (pages[i].reserved > plan.pages) {
-        // A smaller output budget need not evict an exact resident prefix.
-        if (s.pos <= int64_t(plan.pages) * PAGE_TOKENS) pages.trim(i, plan.pages);
-        else {
-          archive(s);
-          pages.retire(i);
-        }
+      if (plan.target > kv.cap_pages) {
+        invalidate();
+        kv.grow_physical(plan.target);
+        // Release retired planes before secondary allocation or draft reload.
+        trim_default_pool();
       }
-      if (plan.target > kv.cap_pages) invalidate();
-      kv.grow_physical(plan.target);
       if (i && !secondary_warm()) {
         if (kv.shared->secondary.slide_k) drop_secondary();
         kv.allocate_secondary(e.has_draft());
       }
-      const bool reserved = shared_pages ? pages.reserve_and_share(i, 1-i, plan.pages, shared_pages)
-                                         : pages.reserve(i, plan.pages);
-      if (!reserved) throw std::logic_error("KV reservation unavailable");
-      pages.map(i, plan.pages);
-      kv.upload_map(i);
+      if (plan.pages > previous) {
+        const bool reserved = shared_pages ? pages.reserve_and_share(i, 1-i, plan.pages, shared_pages)
+                                           : pages.reserve(i, plan.pages);
+        if (!reserved) throw std::logic_error("KV reservation unavailable");
+        pages.map(i, plan.pages);
+        kv.upload_map(i);
+      }
       if (!pair) reload_at_boundary();
       refresh();
-      if (!batch_resident(query_mem_stats(), pair)) throw std::runtime_error("pressure after KV allocation");
+      if (!batch_resident(query_mem_stats(), pair) && !batch_resident(trim_and_query_vram(e.stream_), pair))
+        throw std::runtime_error("pressure after KV allocation");
       if (snap) copy_prefix(s, peer, *snap);
+      // Commit last. Even a shorter prompt may rewind into the hot prefix.
+      const int keep = std::max(plan.pages, (s.pos + PAGE_TOKENS - 1) / PAGE_TOKENS);
+      if (previous > keep) pages.trim(i, keep);
     } catch (const std::exception& ex) {
-      rollback_admission(s);
+      rollback_admission(s, previous);
       return {pair ? AdmitStatus::Wait : AdmitStatus::Rejected, {}, ex.what()};
     } catch (...) {
-      rollback_admission(s);
+      rollback_admission(s, previous);
       throw;
     }
     s.ticket = {epoch, id, ++serial, uint8_t(i)};
     s.horizon = plan.end;
     s.exclusive = d.exclusive;
-    s.cancelled = false;
+    s.cancelled = s.started = false;
     s.failure = {};
     return {AdmitStatus::Granted, s.ticket, {}};
   }
@@ -445,6 +496,8 @@ public:
         req.prompt_ids.empty() || req.prompt_ids.size() >= size_t(e.cfg_.max_ctx) ||
         std::min<uint64_t>(e.cfg_.max_ctx, req.prompt_ids.size() + uint64_t(req.max_new)) > uint64_t(s.horizon))
       throw std::length_error("round exceeds admitted turn");
+    RecoverHip recover;
+    ensure_window(s, int(req.prompt_ids.size())); // Inserted feedback can cross a page.
     s.request = std::move(req);
     s.result = {};
     s.failure = {};
@@ -498,6 +551,17 @@ public:
         // Prepare both plans before submitting either target. Raw and wide
         // plans stay on their own stack until their next eligible turn.
         const bool together = mask == 3 && !pre0 && !pre1 && gpu && e.can_verify32();
+        for (auto& s : slots) if ((together || i == s.lane) && s.phase == Phase::Decode) {
+          try { ensure_window(s, s.pos); }
+          catch (...) {
+            // A denied extension has no target writes in flight. Unwind
+            // only this lane and let its peer recheck pressure next step.
+            abort(s, owner, std::current_exception());
+            complete(s, r);
+            r.kind = StepKind::Finished;
+            return r;
+          }
+        }
         for (auto& s : slots) if ((together || i == s.lane) && s.phase == Phase::Decode)
           resume(s, owner);
         if (together && slots[0].phase == Phase::Proposal && slots[1].phase == Phase::Proposal &&
@@ -570,7 +634,8 @@ public:
     // A lone primary may remain hot. Secondary KV pages always retire on
     // release, while secondary rings & paired graphs stay warm across clean
     // turns and are reclaimed immediately on drain, fault, cancel or VRAM pressure.
-    if (t.slot || live(1) || draining || s.cancelled || s.failure) {
+    // A refused round or pre-launch cancellation never wrote the hot KV.
+    if (t.slot || live(1) || draining || (s.started && (s.cancelled || s.failure))) {
       if (s.failure || s.cancelled) {
         s.checkpoint = {}; s.replay_anchor = {};
       }

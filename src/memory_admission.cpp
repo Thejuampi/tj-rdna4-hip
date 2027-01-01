@@ -126,7 +126,10 @@ TurnPlan plan_turn(const MemStats& m, const BatchBudget& b, const TurnDemand& de
   if (b.capacity > 2 * limit || b.peer_pages > b.capacity || b.peer_pages > limit) return p;
   const uint64_t total = uint64_t(demand.prompt_tokens) + demand.max_generated + demand.max_inserted;
   p.end = int(std::min<uint64_t>(b.max_ctx, total));
-  p.pages = (int(std::min<uint64_t>(b.max_ctx, total + 31)) + PAGE_TOKENS - 1) / PAGE_TOKENS;
+  // Bound physical lookahead, including handoffs. Concurrency and the
+  // request contract still use the complete logical horizon above.
+  const auto window = std::min(total, uint64_t(demand.prompt_tokens) + 4096);
+  p.pages = (int(std::min<uint64_t>(b.max_ctx, window + 31)) + PAGE_TOKENS - 1) / PAGE_TOKENS;
   const bool pair = b.peer_pages != 0;
   if (b.shared_pages < 0 || b.shared_pages > b.peer_pages || b.shared_pages > p.pages)
     return TurnPlan{};

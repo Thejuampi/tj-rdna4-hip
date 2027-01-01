@@ -941,6 +941,11 @@ ChatResult HttpServer::Impl::run_batch(SOCKET socket, BatchRequest request, cons
       if (!events.on_prefill(p->loaded, p->total, p->cached, p->computed, p->elapsed_ms)) return {};
     } else if (auto* final = std::get_if<ChatResult>(&event)) {
       guard.done = true;
+      if (final->deferred_content) {
+        auto delta = json::Value::object();
+        delta.set("content", std::move(final->content));
+        if (!events.on_delta(delta)) return {};
+      }
       return std::move(*final);
     } else if (auto* failure = std::get_if<std::exception_ptr>(&event)) {
       guard.done = true;
@@ -1032,7 +1037,8 @@ void HttpServer::Impl::handle_chat_completions(std::string_view body, const Http
     if (!stream_open) stream_open = send_sse_headers(client);
     return stream_open;
   };
-  auto fail = [&](int code, std::string_view message) {
+  auto fail = [&](int code, const char* message) {
+    if (code >= 500) std::fprintf(stderr, "[HTTP-ERR] status=%d msg=%s\n", code, message);
     if (!broken) send_error_json(client, code, message, nullptr, stream_open);
   };
   try {

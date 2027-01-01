@@ -33,7 +33,7 @@ struct ModelEntryConfig {
   std::string hsaco_path;
   std::string weight_delta_path;
   int context_length;
-  int max_output_tokens = 32768;
+  int max_output_tokens = 65536;
   bool use_spec = true;
   bool use_graphs = true;
   SamplerParams sampling_defaults;

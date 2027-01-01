@@ -39,6 +39,7 @@ struct Job {
     stream.queue_wait_ms = elapsed(queued);
     stream.disconnected = [ch = channel] { return ch->cancelled() || ch->failed(); };
     if (input.request.get_bool("stream")) {
+      stream.defer_structured_content = bool(input.fallback);
       stream.on_delta = [ch = channel](const auto& delta) { return ch->push(delta); };
       stream.on_prefill = [ch = channel](int n, int total, int cached, int computed, double ms) {
         return ch->push(PrefillProgress{n, total, cached, computed, ms});
@@ -230,7 +231,9 @@ struct BatchScheduler::Impl {
       if (job.turn->complete_round(std::move(completion.result))) return start(backend, i);
       retire(backend, i, false, job.turn->finish());
     } catch (...) {
-      retire(backend, i, true, {}, std::current_exception());
+      // A formatter/validation error after a completed round cannot make
+      // the already committed KV unsafe. Only cancel a failed backend.
+      retire(backend, i, bool(completion.failure), {}, std::current_exception());
     }
   }
 

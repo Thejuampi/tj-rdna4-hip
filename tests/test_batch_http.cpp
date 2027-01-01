@@ -1,6 +1,9 @@
 // Real HTTP workers and Winsock close notifications. No model files or GPU.
 #include <winsock2.h>
 #include "batch_api.h"
+#include "chat_turn.h"
+#include <io.h>
+#include <fcntl.h>
 #include "model_registry.h"
 
 #include <array>
@@ -120,10 +123,17 @@ struct Session final : ModelSession, BatchBackend {
   };
   std::array<Lane,2> lanes{};
   explicit Session(State& state) : state(state) {}
-  std::vector<int> encode(const std::string&, bool) const override { return {1}; }
+  std::vector<int> encode(const std::string& text, bool) const override {
+    if (text == "=write<|message|>") return {301,302,303,304};
+    if (text == "=user<|message|>") return {300};
+    return {1};
+  }
   std::string decode(const std::vector<int>& ids, bool) const override {
     std::string text;
-    for (auto id : ids) if (!is_stop_token(id)) text += char(id);
+    for (auto id : ids) {
+      if (id == 777) text += "{\"value\":\"" + std::string(1100000,'q') + "\"}";
+      else if (!is_stop_token(id)) text += char(id);
+    }
     return text;
   }
   BatchBackend* batch_backend() noexcept override { return state.expose ? this : nullptr; }
@@ -134,7 +144,8 @@ struct Session final : ModelSession, BatchBackend {
   static bool advance(GenRequest& req, GenResult& result) {
     auto& ids = result.out_ids;
     if (ids.empty() && req.on_prefill && !req.on_prefill(1,1,0,1,1)) return true;
-    const int token = ids.size() == 2 ? STOP_EOT : int(req.sampler.seed);
+    const int token = req.sampler.seed == '~' ? (ids.empty() ? 777 : STOP_EOT)
+                                             : ids.size() == 2 ? STOP_EOT : int(req.sampler.seed);
     ids.push_back(token);
     return !req.on_token(token) || is_stop_token(token);
   }
@@ -152,6 +163,7 @@ struct Session final : ModelSession, BatchBackend {
     return {AdmitStatus::Granted, lanes[slot].ticket, {}};
   }
   void start_round(SlotTicket ticket, GenRequest request) override {
+    if (request.sampler.seed == '!') throw std::runtime_error("pressure after KV allocation");
     lanes[ticket.slot].request = std::move(request);
   }
   StepResult step(uint8_t mask) override {
@@ -298,6 +310,109 @@ void standalone(int port, State& state, HttpServer& server) {
   CHECK(state.sync == 2 && !state.grants);
 }
 
+void logged_errors(int port, State& state, HttpServer&) {
+  state.resume();
+  // Capture only during this isolated loopback test. Restore stderr even
+  // if an HTTP assertion fails, so the runner can report the failure.
+  struct Capture {
+    int pipe[2]{-1,-1};
+    int saved = _dup(_fileno(stderr));
+    void restore() {
+      std::fflush(stderr);
+      if (saved >= 0) { _dup2(saved, _fileno(stderr)); _close(saved); saved = -1; }
+      if (pipe[1] >= 0) { _close(pipe[1]); pipe[1] = -1; }
+    }
+    ~Capture() { restore(); if (pipe[0] >= 0) _close(pipe[0]); }
+  } capture;
+  CHECK(capture.saved >= 0 && !_pipe(capture.pipe,4096,_O_BINARY));
+  CHECK(!_dup2(capture.pipe[1], _fileno(stderr)));
+  for (bool stream : {false,true}) {
+    Client failure(port, payload("a",'!',stream));
+    failure.read();
+    CHECK(failure.wire.starts_with(stream ? "HTTP/1.1 200 " : "HTTP/1.1 500 "));
+    CHECK(failure.wire.find("server_error") != failure.wire.npos);
+  }
+  auto structured = json::parse(payload("a",'x',false));
+  structured.set("response_format", json::parse(R"({"type":"json_object"})"));
+  Client invalid(port,json::dumps_compact(structured));
+  invalid.read();
+  CHECK(invalid.wire.find("Model returned invalid structured JSON") != invalid.wire.npos);
+  {
+    std::lock_guard lock(state.mu);
+    CHECK(state.cancels == 2 && state.releases == 3);
+  }
+  Client bad(port, "{}");
+  bad.read();
+  CHECK(bad.wire.starts_with("HTTP/1.1 400 "));
+  capture.restore();
+  std::string log;
+  char line[512];
+  for (int n; (n = _read(capture.pipe[0], line, sizeof(line))) > 0;) log.append(line,n);
+  const std::string expected = "[HTTP-ERR] status=500 msg=pressure after KV allocation";
+  CHECK(log.find(expected) != log.npos && log.find(expected) != log.rfind(expected));
+  CHECK(log.find("status=400") == log.npos);
+}
+
+void large_json(int, State& state, HttpServer& server) {
+  state.resume();
+  auto req = json::parse(payload("a",'~'));
+  req.set("response_format",json::parse(R"({"type":"json_object"})"));
+  std::string wire;
+  server.chat_completions(json::dumps_compact(req), [&](std::string_view s) { wire += s; return true; });
+  CHECK(wire.find("server_error") == wire.npos && wire.ends_with("data: [DONE]\n\n"));
+  const auto content = wire.find(R"("content":)");
+  CHECK(content != wire.npos && wire.find(R"("content":)",content+1) == wire.npos);
+  CHECK(wire.find(std::string(1100000,'q')) != wire.npos);
+}
+
+void short_tool_retry() {
+  State state;
+  Session session(state);
+  auto req = json::parse(R"({"reasoning_effort":"off","tools":[{"name":"write","parameters":{}}]})");
+  const std::string call = R"(<atem:function_calls><atem:invoke name="write"></atem:invoke></atem:function_calls>)";
+  const std::string malformed(65536 - call.size() - 10 - 2, 'z');
+  EncodedPrompt prompt;
+  prompt.ids.assign(152000,1);
+  ChatTurn turn(session,std::move(prompt),req,294912,65536,{},{});
+  auto send = [&](const std::string& body, int stop) {
+    auto round = turn.begin_round();
+    CHECK(round);
+    GenResult gen;
+    gen.out_ids = {301,302,303,304};
+    gen.out_ids.insert(gen.out_ids.end(),body.begin(),body.end());
+    gen.out_ids.push_back(stop);
+    for (int id : gen.out_ids) CHECK(round->on_token(id));
+    return turn.complete_round(std::move(gen));
+  };
+  CHECK(send(call, STOP_EOM));
+  // Two tokens remain. A user header would fit, but only write is legal.
+  CHECK(!send(malformed, STOP_EOT));
+  auto result = turn.finish();
+  CHECK(result.tool_calls.empty() && result.usage.get_int("completion_tokens") == 65534);
+  CHECK(result.usage.get_int("muse_retries") == 0);
+}
+
+void split_character() {
+  State state;
+  Session session(state);
+  const auto req = json::parse(R"({"reasoning_effort":"off"})");
+  for (bool stream : {false,true}) {
+    ChatStream events;
+    if (stream) events.on_delta = [](const auto& d) { CHECK(!d.contains("content")); return true; };
+    EncodedPrompt prompt;
+    prompt.ids.assign(152000,1);
+    ChatTurn turn(session,std::move(prompt),req,152001,65536,{},events);
+    auto round = turn.begin_round();
+    CHECK(round && round->max_new == 1 && round->on_token(0xf0));
+    GenResult gen;
+    gen.out_ids.push_back(0xf0);
+    CHECK(!turn.complete_round(std::move(gen)));
+    auto result = turn.finish();
+    CHECK(result.content.empty() && std::string_view(result.finish_reason) == "length");
+    CHECK(result.usage.get_int("completion_tokens") == 1);
+  }
+}
+
 void queued_error(int port, State& state, HttpServer&) {
   Client one(port, payload("a",'x'));
   one.read(R"("content":"x")");
@@ -380,6 +495,11 @@ void test_batch_http() {
   loopback(2, true, overlap);
   loopback(2, true, disconnects);
   loopback(2, true, queued_error);
+  loopback(2, true, logged_errors);
+  loopback(2, true, large_json);
+  split_character();
+  short_tool_retry();
+  std::puts("PASS buffered and SSE 500 logging, quiet 400 and split UTF-8 at context limit");
   loopback(2, true, blocked_writer);
   loopback(2, true, sixteen_clients);
   loopback(2, true, shutdown_test);

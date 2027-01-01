@@ -309,6 +309,72 @@ void mixed_rng() {
   CHECK(oracle.gathers > 0);
 }
 
+void admission_faults() {
+  for (int fault : {0,1,2}) {
+    Owner f(false,true);
+    auto& s = f.b->slots[0];
+    auto& kv = f.e.kv_;
+    auto& pages = kv.shared->pages;
+    auto first = f.req(512,1);
+    first.external = true;
+    f.b->release(f.t[0]);
+    CHECK(f.e.generate(first).out_ids.size() == 1);
+    const auto ids = s.resident, map = pages[0].map;
+    CHECK(s.pos == 512 && s.checkpoint.aligned_pos == 512 && s.replay_anchor.aligned_pos == 256);
+    const auto before = pool_trims;
+    hold_replaced = true;
+    release_on_trim = fault != 1;
+    if (fault == 2) fail_after = 3;
+    auto a = f.b->admit(3,{5300,65536});
+    fail_after = -1;
+    hold_replaced = false;
+    release_on_trim = true;
+    simulated_memory.vram_local_usage = 0;
+    CHECK(pool_trims > before && kv.full_k[0][0] == 17);
+    if (!fault) {
+      CHECK(a.status == AdmitStatus::Granted && s.horizon == 70836);
+      f.b->release(a.ticket);
+    } else {
+      CHECK(a.status == AdmitStatus::Rejected && pages[0].map == map && pages[0].reserved == int(map.size()));
+      if (fault == 1) CHECK(a.error == "pressure after KV allocation");
+    }
+    CHECK(s.resident == ids && s.pos == 512 && s.checkpoint.aligned_pos == 512);
+    CHECK(s.replay_anchor.aligned_pos == 256 && s.last_prompt == 512 && s.target.end == 512);
+    first.prompt_ids.push_back(42);
+    CHECK(f.e.generate(first).cached_tokens == 512);
+  }
+}
+
+void long_decode() {
+  Owner f(false,true);
+  f.b->release(f.t[0]);
+  f.e.cfg_.context_cache_mib = 0;
+  f.e.cfg_.use_spec = false;
+  auto& kv = f.e.kv_;
+  auto& pages = kv.shared->pages;
+  f.t[0] = f.grant(3,{240,65536,512});
+  CHECK(pages[0].reserved == 18 && kv.cap_pages == 20);
+  const auto original = pages[0].map;
+  const auto generation = kv.generation;
+  auto req = f.req(240,65536);
+  std::mt19937 random(73);
+  int emitted = 0;
+  req.on_token = [&](int) {
+    ++emitted;
+    f.picks[0] = 1 + random() % 60;
+    return true;
+  };
+  f.b->start_round(f.t[0], std::move(req));
+  auto gen = f.finish(0);
+  CHECK(emitted == 65536 && gen.out_ids.size() == 65536 && !gen.escapes);
+  CHECK(kv.generation >= generation + 3 && f.b->slots[0].pos == 65775);
+  CHECK(pages[0].reserved == 258 && pages.reserved_physical() == 258);
+  CHECK(std::equal(original.begin(),original.end(),pages[0].map.begin()));
+  // An internal header can jump beyond the previous window in a single round.
+  f.b->start_round(f.t[0], f.req(66287,1));
+  CHECK(f.finish(0).out_ids.size() == 1 && pages[0].reserved == 260);
+}
+
 void pressure_and_pins() {
   {
     Owner f;
@@ -422,6 +488,28 @@ void rewind_and_parity() {
 
 TurnDemand demand_for(const GenRequest& r, uint32_t budget = 256) {
   return {uint32_t(r.prompt_ids.size()), budget, 0, false, r.prompt_ids.data(), r.prompt_ids.size()};
+}
+
+void grow_cow() {
+  Owner f(true,true,12);
+  auto& pages = f.e.kv_.shared->pages;
+  auto donor = f.req(2048,17);
+  donor.external = true;
+  f.prefill(0,donor);
+  const auto map = pages[0].map;
+  auto req = f.req(2059,1);
+  f.t[1] = f.grant(2,demand_for(req,65536));
+  CHECK(pages.shared_pages() == 8 && pages[1].reserved == 25);
+  const auto before = pages[1].map;
+  f.b->start_round(f.t[1],req);
+  CHECK(f.finish(1).cached_tokens == 2048);
+  req.prompt_ids.resize(6390,47);
+  f.b->start_round(f.t[1],req);
+  CHECK(pages[1].reserved == 42 && pages.reserved_physical() == 44);
+  CHECK(pages[0].map == map && std::equal(before.begin(),before.end(),pages[1].map.begin()));
+  CHECK(f.finish(1).cached_tokens == 2059 && pages.shared_pages() == 8);
+  f.b->release(f.t[1]);
+  CHECK(!pages.shared_pages() && pages[0].map == map && f.b->slots[0].pos == 2048);
 }
 
 void live_cow(bool donor_first) {
@@ -686,7 +774,11 @@ int main() {
     mixed_rng();
     lifecycle();
     pressure_and_pins();
+    admission_faults();
+    long_decode();
+    std::puts("PASS trimmed and persistent pressure, partial growth rollback, hot retry and 65536-token decode");
     rewind_and_parity();
+    grow_cow();
     live_cow(true);
     live_cow(false);
     std::puts("PASS CoW D2D/H2D rings, rollback, exact capacity, divergent retries, both retirement orders and B=1 parity");

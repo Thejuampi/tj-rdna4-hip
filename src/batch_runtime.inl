@@ -179,7 +179,7 @@ class EngineBatchBackend final : public BatchBackend {
     e.shed_draft();
     for (auto& s : slots) {
       s.draft_on = false;
-      s.draft = {s.pos + WIN + 16};
+      s.draft = {s.pos + WINP};
       for (auto* snap : {&s.checkpoint, &s.replay_anchor}) {
         snap->draft_k.clear();
         snap->draft_v.clear();
@@ -208,7 +208,7 @@ class EngineBatchBackend final : public BatchBackend {
     slots[0].exchange();
     if (!e.draft_) return;
     ++kv.generation;
-    for (auto& s : slots) s.draft = {s.pos + WIN + 16};
+    for (auto& s : slots) s.draft = {s.pos + WINP};
     if (!batch_resident(query_mem_stats(), false)) shed();
   }
   void resume(SequenceState& s, OwnerFiber& owner) {
@@ -291,7 +291,7 @@ class EngineBatchBackend final : public BatchBackend {
           (best && n <= best->aligned_pos) || !snap->valid_windows() || !snap->image_spans.empty() ||
           snap->prefix_ids.size() != size_t(n) ||
           !std::equal(snap->prefix_ids.begin(), snap->prefix_ids.end(), d.prompt_data)) continue;
-      if (e.has_draft() && !peer.draft.retains(n, WIN, WIN + 16) &&
+      if (e.has_draft() && !peer.draft.retains(n, WIN, WINP) &&
           snap->draft_k.empty() && !allow_warmup) continue;
       best = snap;
     }
@@ -318,7 +318,7 @@ class EngineBatchBackend final : public BatchBackend {
       s.target = {n + (WINP - WIN)};
     }
     if (e.has_draft()) {
-      if (peer.draft.retains(n, WIN, WIN + 16) && dst.draft_k[0] && src.draft_k[0]) {
+      if (peer.draft.retains(n, WIN, WINP) && dst.draft_k[0] && src.draft_k[0]) {
         constexpr size_t bytes = disk_kv::draft_words * 2;
         for (size_t l = 0; l < disk_kv::draft_layers; ++l) {
           CK_HIP(hipMemcpyAsync(dst.draft_k[l], src.draft_k[l], bytes, hipMemcpyDeviceToDevice, e.stream_));
@@ -327,9 +327,9 @@ class EngineBatchBackend final : public BatchBackend {
         s.draft = peer.draft;
       } else if (!copy.draft_k.empty()) {
         s.draft_snapshot(copy, true);
-        s.draft = {n + 16};
+        s.draft = {n + (WINP - WIN)};
       } else {
-        s.draft = {n + WIN + 16};
+        s.draft = {n + WINP};
       }
     }
     CK_HIP(hipStreamSynchronize(e.stream_));

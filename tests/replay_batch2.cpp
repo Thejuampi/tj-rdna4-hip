@@ -237,7 +237,7 @@ void batch_replay(const char* model, const char* delta) {
     l.k = l.v = {DraftLinear::Q4_K,nullptr,nullptr,1024,H};
   }
   d.bind_primary(in.slots[0]);
-  CHECK(!d.secondary_ && d.bind_secondary(in.slots[1]) && uploaded.size() == 42270720);
+  CHECK(!d.secondary_ && d.bind_secondary(in.slots[1]) && uploaded.size() == 47185920);
   int out[2][15]{};
   for (int s : {0,1}) {
     auto& slot = in.slots[s];
@@ -247,15 +247,15 @@ void batch_replay(const char* model, const char* delta) {
     }
     for (int first : {0,16}) for (int n = 1; n <= 16; ++n) {
       trace.clear();
-      gpu.inject(slot,2063,n,first);
-      CHECK(pos[0] == 2063 && count("draft_inject_finish") == (n > 1 ? 2 : 0));
+      gpu.inject(slot,2303,n,first);
+      CHECK(pos[0] == 2303 && count("draft_inject_finish") == (n > 1 ? 2 : 0));
       if (n > 1) CHECK(trace.front().buffer == features.data()+first*5*H && trace.size() == 9);
       auto ref = trace;
       before = captures;
       trace.clear(); gpu.inject(slot,255,n,first);
       CHECK(pos[0] == 255 && captures == before && trace == ref);
     }
-    trace.clear(); gpu.propose(slot, s, 2063, out[s]);
+    trace.clear(); gpu.propose(slot, s, 2303, out[s]);
     CHECK(count("draft_qkv16") == 5 && count("draft_head_iq4_xs") == 1);
     int i = 0;
     for (auto& l : trace) if (l.name == "draft_qkv_finish") {

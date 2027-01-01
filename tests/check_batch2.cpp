@@ -9,7 +9,7 @@ namespace {
 using namespace rdna4;
 using Half = _Float16;
 constexpr size_t slide_words = SLIDE_LAYERS*WINP*KV_DIM;
-constexpr size_t draft_words = 2064*1024;
+constexpr size_t draft_words = WINP*1024;
 
 template<class T> void copy_out(T* host, const T* dev, size_t n) {
   CK_HIP(hipMemcpy(host, dev, n*sizeof(T), hipMemcpyDeviceToHost));
@@ -352,14 +352,15 @@ void check_target(Fixture& f, int mask, int width) {
 int main(int argc, char** argv) {
   try {
     Fixture f(argc,argv);
-    constexpr int edge[] = {0,1,15,16,31,32,249,255,256,2047,2048,2063,2064,2299,2303,2304};
+    constexpr int edge[] = {0,1,15,16,31,32,249,255,256,2047,2048,2288,2289,2299,2303,2304};
+    static_assert(std::size(edge) == 16);
     for (int i = 0; i < 16; ++i) {
       f.prefix(edge[i],edge[15-i],i%4);
       check_draft(f);
       for (int mask = 0; mask < 4; ++mask) check_target(f,mask,i+1);
     }
     if (f.long_pos) {
-      f.prefix(f.long_pos,2063,3);
+      f.prefix(f.long_pos,WINP-1,3);
       check_draft(f);
       for (int mask = 0; mask < 4; ++mask) check_target(f,mask,9);
     }

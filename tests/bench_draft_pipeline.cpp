@@ -101,7 +101,7 @@ int main(int argc, char** argv) {
     std::string err;
     if (!e.init(cfg, &err)) throw std::runtime_error(err);
     if (!e.draft() || !e.draft()->ready() || cfg.max_t < 256) throw std::runtime_error("Need MAXT=256 draft");
-    for (int pos : {256, 2063}) bench(e, pos, repeats);
+    for (int pos : {256, 2303}) bench(e, pos, repeats);
     return 0;
   } catch (const std::exception& ex) {
     std::fprintf(stderr, "[ERROR] %s\n", ex.what());

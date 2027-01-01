@@ -127,6 +127,8 @@ private:
   static Band band(const DraftProposal& draft);
   static constexpr std::array<double, Bands> prior_ = {0.52, 0.84, 0.90, 0.97, 0.68, 0.96, 0.94};
   std::array<double, Bands> acceptance_ = prior_;
+  double neural_s_ = prior_[Neural] * 6.0, neural_n_ = 6.0;
+  int neural_misses_ = 0, neural_retry_ = 0;
   double decode_ms_, verify16_ms_, verify32_ms_, draft_ms_;
 };
 

@@ -1150,8 +1150,8 @@ void drafter(Engine& e) {
     for (int slot : {0,0,1}) {
       trace.clear();
       replays = syncs = copies = 0;
-      CHECK(d.propose_tree(e, 0, 2063, batches+slot));
-      CHECK(replays == int(graphs) && syncs == 1 && copies == 3 && staging.pos == 2063);
+      CHECK(d.propose_tree(e, 0, 2303, batches+slot));
+      CHECK(replays == int(graphs) && syncs == 1 && copies == 3 && staging.pos == 2303);
       CHECK(trace.size() == 85 && std::equal(greedy.begin(), greedy.begin()+82, trace.begin()));
       CHECK(!count("draft_pick") && !count("draft_argmax"));
       check(82, "sample_top128_tiles", topk::tiles, 15, 1, topk::threads);
@@ -1178,7 +1178,7 @@ void drafter(Engine& e) {
   auto saved = e.weights_.g_head.type;
   e.weights_.g_head.type = GGML_TYPE_Q4_K;
   CHECK(!d.propose_tree(e, 0, 3, batches));
-  CHECK(trace.empty() && !copies && !syncs && !replays && staging.pos == 2063);
+  CHECK(trace.empty() && !copies && !syncs && !replays && staging.pos == 2303);
   std::puts("PASS compact graph/eager 84 kernels, 13500 bytes, one wait, no writes on fallback");
   trace.clear();
   d.run_propose_body(e);
@@ -1191,9 +1191,9 @@ void drafter(Engine& e) {
     const auto expected = trace;
     trace.clear();
     replays = 0;
-    d.inject(e, 2063, t);
+    d.inject(e, 2303, t);
     CHECK(trace == expected);
-    CHECK(pos[(d.h2d_slot_-1)&1] == 2063);
+    CHECK(pos[(d.h2d_slot_-1)&1] == 2303);
 #ifdef REPLAY_V090
     CHECK(replays == int(t == 1 || t == 16 || t == 256));
 #else
@@ -1233,7 +1233,7 @@ void drafter(Engine& e) {
   // After graph teardown use the direct path, including at a captured width.
   trace.clear();
   replays = 0;
-  d.inject(e, 2063, 7);
+  d.inject(e, 2303, 7);
   CHECK(!d.graph_propose_tree_ && !d.tree_output_ && !replays && trace.size() == 9);
   for (int group : {0, 5, 10}) {
     CHECK(_putenv_s("TJ_DFLASH_GROUPED_INJECT", std::to_string(group).c_str()) == 0);
@@ -1244,7 +1244,7 @@ void drafter(Engine& e) {
       d.ensure_graphs(e);
       for (int t = 2; t <= 16; ++t) {
         trace.clear();
-        d.inject(e, 2063, t);
+        d.inject(e, 2303, t);
         auto graph = trace;
         trace.clear();
         d.run_inject_body(e,t);
@@ -1265,7 +1265,7 @@ void drafter(Engine& e) {
   }
   trace.clear();
   copies = syncs = 0;
-  d.inject(e, 2063, 16);
+  d.inject(e, 2303, 16);
   d.inject(e, 2079, 7, 16);
   CHECK(trace.size() == 14 && copies == 3 && !syncs);
   CHECK(d.propose_tree(e, 0, 2086, batches) && syncs == 1 && trace.size() == 14+85);
@@ -1290,7 +1290,7 @@ void drafter(Engine& e) {
     const auto expected = trace;
     trace.clear();
     replays = 0;
-    d.inject(e, 2063, t);
+    d.inject(e, 2303, t);
     CHECK(trace == expected && replays == int(t != 17));
     CHECK(!count("draft_inject_") && count("draft_store") == 10 && count("draft_norm_rope") == 5);
   }

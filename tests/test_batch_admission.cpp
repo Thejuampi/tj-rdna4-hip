@@ -49,7 +49,7 @@ int main() {
   const auto p = plan_turn(m,b,d);
   CHECK(p.status == AdmitStatus::Granted && p.pages == 32 && p.target == 128);
   CHECK(p.resize_peak == 4 * MiB && p.growth == 110755840);
-  CHECK(p.rings == 92012544 + 42270720 && p.tables == 59904);
+  CHECK(p.rings == 92012544 + 47185920 && p.tables == 59904);
   CHECK(p.additional == p.growth + p.resize_peak + p.rings + 4096*12 + 13*12288 + 52*8192 + 64*MiB);
   m.vram_local_budget = p.additional + kBatchLocalReserve;
   CHECK(plan_turn(m,b,d).status == AdmitStatus::Wait);

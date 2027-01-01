@@ -431,7 +431,7 @@ __device__ __forceinline__ void rope(float v, int i, int t, const float* w, cons
   float ang = float(p)*invf[tid&63], c = cosf(ang), sn = sinf(ang), other = sh[tid^64];
   float y = tid >= 64 ? sh[tid]*c + other*sn : sh[tid]*c - other*sn;
   asm volatile("" : "+v"(y));
-  if (k) k[(p%2064)*1024 + i%1024] = (_Float16)y;
+  if (k) k[(p%2304)*1024 + i%1024] = (_Float16)y;
   else q[i] = y;
 }
 } // namespace draft_fast
@@ -447,7 +447,7 @@ extern "C" __global__ void draft_inject_finish(const float* __restrict__ partial
   auto* dst = bindings.ring[m];
   auto* norm = m < 5 ? bindings.k_norm[m] : nullptr;
   if (norm) draft_fast::rope(v, i, t, norm, invf, nullptr, dst, pos);
-  else dst[((*pos+t)%2064)*1024 + i%1024] = (_Float16)v;
+  else dst[((*pos+t)%2304)*1024 + i%1024] = (_Float16)v;
 }
 
 extern "C" __global__ void draft_sum_rope(const float* __restrict__ part,
@@ -469,7 +469,7 @@ draft_qkv_finish(const float* __restrict__ part, const float* __restrict__ qw,
   bool query = head < 32;
   int i = query ? t*Q_DIM + head*128 + d : t*1024 + (head&7)*128 + d;
   if (head >= 40) {
-    v[((*pos+t)%2064)*1024 + i%1024] = (_Float16)r6::sum26<nk>(part + 8*nq + 26*nk + i);
+    v[((*pos+t)%2304)*1024 + i%1024] = (_Float16)r6::sum26<nk>(part + 8*nq + 26*nk + i);
     return;
   }
   float x = query ? draft_fast::sum(part+i, nq, 8) : r6::sum26<nk>(part + 8*nq + i);
@@ -479,7 +479,7 @@ draft_qkv_finish(const float* __restrict__ part, const float* __restrict__ qw,
 extern "C" __global__ void draft_sum_store(const float* __restrict__ part, _Float16* __restrict__ v,
                                            const int* __restrict__ pos, int splits) {
   int i = blockIdx.x*256 + threadIdx.x;
-  v[((*pos+i/1024)%2064)*1024 + i%1024] = (_Float16)draft_fast::sum(part+i, gridDim.x*256, splits);
+  v[((*pos+i/1024)%2304)*1024 + i%1024] = (_Float16)draft_fast::sum(part+i, gridDim.x*256, splits);
 }
 
 namespace draft_fast {
@@ -494,7 +494,7 @@ struct Range { int slot, len; };
 __device__ __forceinline__ Range range(int pos, int t, int wave) {
   int lo = max(0, pos+t-2047), hi = pos+16, chunk = (hi-lo+7) >> 3;
   int first = lo + wave*chunk;
-  return {first%2064, min(chunk, hi-first)};
+  return {first%2304, min(chunk, hi-first)};
 }
 
 // The original ISA rounds q1*k1, then contracts q0, q2, q3 in order.
@@ -556,7 +556,7 @@ __device__ __forceinline__ void step4(State& s, F4 dots, const Half4* v) {
   }
 }
 
-__device__ __forceinline__ int wrap(int slot) { return slot >= 2064 ? slot-2064 : slot; }
+__device__ __forceinline__ int wrap(int slot) { return slot >= 2304 ? slot-2304 : slot; }
 } // namespace draft_fast
 
 // Two heads per block share a KV stream. Wave-uniform bounds keep the
@@ -581,7 +581,7 @@ extern "C" __global__ void draft_att_half(const float* __restrict__ q,
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
       unsigned off = wrap(first+i)*256u + koff;
-      __builtin_assume(off < 2064u*256);
+      __builtin_assume(off < 2304u*256);
       f.k[i] = keys[off];
       f.v[i] = vals[off];
     }

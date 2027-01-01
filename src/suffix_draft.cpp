@@ -604,7 +604,7 @@ DraftRoute SpeculationGate::choose(const DraftProposal& cpu, bool dflash, int re
   const double raw = expected_tps({}, remaining);
   const double local = expected_tps(cpu, remaining, false, width(cpu, remaining));
   if (local > raw && band(cpu) != Short) return cpu.route;
-  if (dflash) {
+  if (dflash && !neural_retry_) {
     DraftProposal neural;
     neural.route = DraftRoute::DFlash;
     neural.size = 15;
@@ -615,10 +615,12 @@ DraftRoute SpeculationGate::choose(const DraftProposal& cpu, bool dflash, int re
 
 void SpeculationGate::observe_decode(double ms) {
   if (ms > 0) decode_ms_ += 0.15 * (ms - decode_ms_);
-  // Stale negative evidence decays toward the route prior. The next probe
-  // depends on measured break-even cost, not a fixed cooldown.
+  if (neural_retry_) --neural_retry_;
+  neural_s_ += 0.055 * (prior_[Neural] * neural_n_ - neural_s_);
+  acceptance_[Neural] = neural_s_ / neural_n_;
+  // Other routes only decay stale negative evidence.
   for (int i = 0; i < Bands; ++i)
-    if (acceptance_[i] < prior_[i]) acceptance_[i] += 0.055 * (prior_[i] - acceptance_[i]);
+    if (i != Neural && acceptance_[i] < prior_[i]) acceptance_[i] += 0.055 * (prior_[i] - acceptance_[i]);
 }
 
 void SpeculationGate::observe_verify(const DraftProposal& draft, int committed,
@@ -631,9 +633,23 @@ void SpeculationGate::observe_verify(const DraftProposal& draft, int committed,
   if (draft.size && committed > 0) {
     // One row advances even on a miss. The bonus after a fully accepted
     // proposal is not a failed trial. Ignore all unvisited target rows.
-    double& p = acceptance_[band(draft)];
-    const double observed = double(committed - 1) / std::min(committed, draft.size);
-    p += 0.55 * (observed - p);
+    const int trials = std::min(committed, draft.size);
+    const int successes = committed - 1;
+    const Band route = band(draft);
+    if (route == Neural) {
+      // Discount past trials, giving a first-row miss only one vote.
+      neural_s_ = 0.80 * neural_s_ + successes;
+      neural_n_ = 0.80 * neural_n_ + trials;
+      acceptance_[Neural] = neural_s_ / neural_n_;
+      // Prior recovery alone can retry every 2-3 steps on a dead stream.
+      // Wait for eight misses (0.45^8 at 55% acceptance) before spacing
+      // probes by at least five raw steps, until one hits.
+      neural_misses_ = successes ? 0 : neural_misses_ + 1;
+      neural_retry_ = neural_misses_ >= 8 ? 5 : 0;
+    } else {
+      double& p = acceptance_[route];
+      p += 0.55 * (double(successes) / trials - p);
+    }
   }
 }
 

@@ -2291,7 +2291,7 @@ extern "C" __global__ void draft_store(const float* __restrict__ x,
                                        const int* __restrict__ pos0p) {
   int i = blockIdx.x * 256 + threadIdx.x;
   int pos0 = *pos0p;
-  buf[((pos0 + i / 1024) % 2064) * 1024 + (i % 1024)] = (_Float16)x[i];
+  buf[((pos0 + i / 1024) % 2304) * 1024 + (i % 1024)] = (_Float16)x[i];
 }
 
 // Draft attention v2 (reads *pos0p directly -> 100% HIP-Graph safe!)
@@ -2312,7 +2312,7 @@ extern "C" __global__ void draft_att2(const float* __restrict__ q,
   int koff = (h >> 2) * 128 + lane * 4;
   float m = -INFINITY, z = 0.f, y[4] = {};
   for (int j = j0; j < j1; j++) {
-    int slot = j % 2064;
+    int slot = j % 2304;
     union { uint2 u; _Float16 h[4]; } kp, vp;
     kp.u = *(const uint2*)(K + slot * 1024 + koff);
     float s = qv[0] * (float)kp.h[0] + qv[1] * (float)kp.h[1] + qv[2] * (float)kp.h[2] + qv[3] * (float)kp.h[3];

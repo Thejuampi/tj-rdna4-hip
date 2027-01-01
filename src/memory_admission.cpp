@@ -79,7 +79,7 @@ void add_draft_workspace(DeviceAllocations& plan, uint64_t max_t, bool gguf) {
   };
 
   fp32(block, H);  // expanded mask
-  plan.add((WIN + block) * kv_width * sizeof(_Float16), 2 * layers);
+  plan.add(WINP * kv_width * sizeof(_Float16), 2 * layers);
   fp32(1, HD / 2);  // inverse frequencies
   fp32(max_t, feature_width);
   if (gguf) {
@@ -140,7 +140,7 @@ TurnPlan plan_turn(const MemStats& m, const BatchBudget& b, const TurnDemand& de
   DeviceAllocations overhead;
   if (b.need_secondary) {
     constexpr uint64_t slide = uint64_t(SLIDE_LAYERS) * WINP * KV_DIM * sizeof(_Float16);
-    constexpr uint64_t ring = uint64_t(WIN + 16) * 1024 * sizeof(_Float16);
+    constexpr uint64_t ring = uint64_t(WINP) * 1024 * sizeof(_Float16);
     p.rings = 2 * slide + (b.draft ? 10 * ring : 0);
     p.tables = checked_mul(limit, FULL_LAYERS * sizeof(int));
     overhead.add(slide, 2);

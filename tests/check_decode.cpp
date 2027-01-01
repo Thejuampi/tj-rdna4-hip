@@ -237,7 +237,7 @@ void check_inject(Engine& e, int pos, int n) {
   Planes k, v, ref_k, ref_v, got_k, got_v;
   CK_HIP(hipStreamSynchronize(e.stream()));
   d.save_kv_to_host(k,v);
-  for (int start : {0, 2063, 294896, pos}) {
+  for (int start : {0, WINP - 1, 294896, pos}) {
     d.restore_kv_from_host(k,v);
     DraftSweep::sequential(e, start, n);
     d.save_kv_to_host(ref_k,ref_v);
@@ -245,8 +245,8 @@ void check_inject(Engine& e, int pos, int n) {
     d.inject(e, start, n);
     CK_HIP(hipStreamSynchronize(e.stream()));
     d.save_kv_to_host(got_k,got_v);
-    for (int layer = 0; layer < 5; ++layer) for (int slot = 0; slot < 2064; ++slot) {
-      bool written = (slot + 2064 - start%2064)%2064 < n;
+    for (int layer = 0; layer < 5; ++layer) for (int slot = 0; slot < WINP; ++slot) {
+      bool written = (slot + WINP - start%WINP)%WINP < n;
       auto equal = [&](const Planes& actual, const Planes& ref, const Planes& before) {
         auto* row = actual[layer].data()+slot*1024;
         return !std::memcmp(row, ref[layer].data()+slot*1024, 2048) &&
@@ -259,7 +259,7 @@ void check_inject(Engine& e, int pos, int n) {
   }
 }
 
-// Phase 2 only. Force every commit width, crossing the 2064-row ring in
+// Phase 2 only. Force every commit width, crossing the 2304-row ring in
 // the middle of a partial commit. Compare all 15 proposal rows before the
 // teacher reuses its logits buffer, then the teacher scores and final rings.
 void trace_draft(Engine& engine, Trace& trace) {
@@ -268,7 +268,7 @@ void trace_draft(Engine& engine, Trace& trace) {
   if (DraftSweep::supported(engine))
     CK_HIP(hipHostMalloc(reinterpret_cast<void**>(&out), sizeof(*out), hipHostMallocDefault));
   std::unique_ptr<topk::Batch, decltype(&hipHostFree)> pinned(out, hipHostFree);
-  constexpr int start = WIN + 16 - 32;
+  constexpr int start = WINP - 32;
   std::vector<int> prompt(start);
   for (int i = 0; i < start; ++i) prompt[i] = 256 + (7919 * i) % 100000;
   engine.reset();

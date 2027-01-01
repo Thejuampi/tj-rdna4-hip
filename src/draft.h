@@ -89,8 +89,8 @@ private:
   float* output_norm_ = nullptr;
   float* mask_rows_ = nullptr; // [16, H]
   std::array<DraftLayer, 5> layers_;
-  std::array<_Float16*, 5> kvK_{}; // [2064, 1024]
-  std::array<_Float16*, 5> kvV_{}; // [2064, 1024]
+  std::array<_Float16*, 5> kvK_{}; // [WINP, 1024]
+  std::array<_Float16*, 5> kvV_{}; // [WINP, 1024]
   _Float16* secondary_ = nullptr; // one contiguous K/V allocation, owned separately
   float* invf_ = nullptr;
 

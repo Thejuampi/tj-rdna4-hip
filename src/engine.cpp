@@ -30,7 +30,7 @@ static_assert(PAGE_TOKENS == disk_kv::tokens && FULL_LAYERS == disk_kv::layers &
               KVH * PAGE_TOKENS * sizeof(_Float16) == disk_kv::scales &&
               KVPool::bytes_per_page_all() == disk_kv::page_bytes &&
               SLIDE_LAYERS * WINP * KV_DIM == disk_kv::slide_words &&
-              (WIN + 16) * 1024 == disk_kv::draft_words);
+              WINP * 1024 == disk_kv::draft_words);
 static const char* ggml_kernel_suffix(uint32_t type);
 
 namespace {
@@ -2227,7 +2227,7 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
   bool& draft_on = Batch ? seq->draft_on : solo_draft;
   draft_on = draft_ && draft_->ready();
   if constexpr (Batch) if (seq->lane && !seq->gpu) draft_on = false;
-  constexpr int draft_ring = WIN + 16;
+  constexpr int draft_ring = WINP;
   const double prepare_start = now_ms();
   const bool chat_cache = (cfg_.context_cache_mib > 0 || disk_cache_) && !cfg_.strict_memory &&
                           cfg_.max_t == PAGE_TOKENS && !mixed;
@@ -2306,6 +2306,9 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
     if (incoming.full) hot = use_live = false;
   }
 
+  const int prev_pos = pos_;
+  const int prev_ckpt = ckpt_.aligned_pos;
+  const int prev_anchor = replay_anchor_.aligned_pos;
   int cached = 0;
   if (hot) {
     cached = lcp;
@@ -2376,8 +2379,12 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
   }
   const bool track_growth = live_cache && (req.external || last_prompt_ > 0);
   if constexpr (Batch) if (cached < seq->immutable_pos) seq->immutable_pos = 0;
-  last_prompt_ = track_growth ? P : 0;
+  last_prompt_ = track_growth ? (req.external ? P : last_prompt_) : 0;
   res.cached_tokens = cached;
+  if (req.external && cached == 0 && P >= 4096 && prev_pos > 0) {
+    std::fprintf(stderr, "[KV-MISS] P=%d lcp=%d prev_pos=%d ckpt=%d anchor=%d\n",
+                 P, lcp, prev_pos, prev_ckpt, prev_anchor);
+  }
   const bool replayable = chat_cache && (cached == 0 || (use_live && ckpt_.replayable));
 
   // C must leave a prompt row for logits. A later, complete page ending at
@@ -2385,9 +2392,10 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
   const int C = ((P - 1) / PAGE_TOKENS) * PAGE_TOKENS;
   bool need_ckpt = (req.external || track_growth) && C > 0 &&
                    (C != ckpt_.aligned_pos || !checkpoint_matches(ckpt_, prompt, req.image_spans));
+  const int anchor_limit = last_prompt_ > 0 ? last_prompt_ : P;
   auto capture_checkpoint = [&](int boundary, bool cold) {
     // A verification batch can straddle the boundary. Test physical writes,
-    // including rejected rows, independently for the two ring capacities.
+    // including rejected rows, independently for the two rings.
     if (boundary <= 0 || boundary > pos_ || !target_writes_.retains(boundary, WIN, WINP)) return;
     CK_HIP(hipStreamSynchronize(stream_));
     // Keep the shared boundary available even across multiple private
@@ -2397,7 +2405,7 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
       if (ckpt_.aligned_pos == floor && boundary > floor) replay_anchor_ = std::move(ckpt_);
     } else if (cold) replay_anchor_ = {};
     else if (chat_cache && ckpt_.aligned_pos > 0 &&
-             (ckpt_.replayable || (boundary >= P && ckpt_.aligned_pos < P)) &&
+             (ckpt_.replayable || (boundary >= anchor_limit && ckpt_.aligned_pos < anchor_limit)) &&
              (disk_cache_ || ckpt_.host_bytes() <= (size_t(cfg_.context_cache_mib) << 20)))
       replay_anchor_ = std::move(ckpt_);
     ckpt_.full.reset(); // A shorter host mirror has different plane strides.
@@ -2437,7 +2445,7 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
       int end = (need_ckpt && pos_ < C) ? C : P;
       int seg = std::min(cfg_.max_t, end - pos_);
       forward_prompt_slice(prompt.data(), req.image_spans, pos_, seg);
-      // The next snapshot or proposal needs the full ring, including 16 rewind slots.
+      // The next snapshot or proposal needs the full ring, including rewind slack.
       target_writes_.record(pos_ + seg);
       if (draft_on && pos_ + seg > end - draft_ring) {
         if constexpr (Batch) seq->inject(pos_, seg);
@@ -2772,8 +2780,8 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
       if (!allow_wide) candidate.size = std::min(candidate.size, 15);
       const bool draft_ready = draft_on && !draft_disabled && draft_writes_.retains(pos_, WIN, draft_ring);
       auto route = gate.choose(candidate, draft_ready, rem);
-      // One miss halves the linear gate's estimate. A tree covers several
-      // siblings, so don't use that single-chain cooldown for neural rounds.
+      // A tree covers several siblings, so the linear gate's acceptance
+      // estimate and retry delay don't apply to these neural rounds.
       const bool branch = tree_mode && !escaping && draft_ready && !allowed;
       if (branch && (route == DraftRoute::None || (candidate.route == DraftRoute::Suffix && candidate.match < 6)))
         route = DraftRoute::DFlash;

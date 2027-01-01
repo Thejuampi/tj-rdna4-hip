@@ -175,7 +175,7 @@ hipError_t capture_graph(hipGraphExec_t* exec) {
 
 // Shadow the draft ring with absolute positions so gaps and stale wraps fail
 // independently of the engine's high-water accounting.
-std::vector<int> draft_rows(2064, -1);
+std::vector<int> draft_rows(rdna4::WINP, -1);
 int draft_proposals = 0;
 std::vector<std::array<int,3>> injections;
 bool sequential_proposal = false;
@@ -192,12 +192,12 @@ void DFlashDraft::inject(Engine&,int p,int n,int feature_row) {
   CHECK(feature_row == 0 || (feature_row == 16 && n <= 16));
   if (interrupt_tail && feature_row) throw std::runtime_error("interrupted second injection");
   injections.push_back({p,n,feature_row});
-  for (int i=p; i<p+n; ++i) draft_rows[i % 2064] = i;
+  for (int i=p; i<p+n; ++i) draft_rows[i % WINP] = i;
 }
 void DFlashDraft::propose(Engine&,int,int p,int ids[15]) {
-  for (int i=std::max(0,p-WIN); i<p; ++i) CHECK(draft_rows[i % 2064] == i);
+  for (int i=std::max(0,p-WIN); i<p; ++i) CHECK(draft_rows[i % WINP] == i);
   ++draft_proposals;
-  for (int i=p; i<p+16; ++i) draft_rows[i % 2064] = -2;
+  for (int i=p; i<p+16; ++i) draft_rows[i % WINP] = -2;
   for (int i=0;i<15;++i) ids[i] = sequential_proposal ? i+2 : 2;
   if (decline_proposal) ids[0] = STOP_EOS;
 }
@@ -205,7 +205,7 @@ void DFlashDraft::save_kv_to_host(std::vector<std::vector<uint16_t>>& k,
                                     std::vector<std::vector<uint16_t>>& v) const {
   k.resize(5); v.resize(5);
   for (int j=0; j<5; ++j)
-    for (auto* a : {&k[j],&v[j]}) a->resize(2064 * 1024);
+    for (auto* a : {&k[j],&v[j]}) a->resize(WINP * 1024);
   for (size_t i=0;i<draft_rows.size();++i) {
     k[0][i] = uint16_t(draft_rows[i]);
     v[0][i] = uint16_t(uint32_t(draft_rows[i]) >> 16);
@@ -319,8 +319,8 @@ struct Fixture {
     committed.insert(committed.end(),gen.out_ids.begin(),gen.out_ids.end()-1);
     CHECK(e.resident_ids_ == committed);
     if (e.draft_) {
-      const int first = std::max({0, e.pos_-WIN, e.draft_writes_.end - 2064});
-      for (int i=first;i<e.pos_;++i) CHECK(draft_rows[i%2064] == i);
+      const int first = std::max({0, e.pos_-WIN, e.draft_writes_.end - WINP});
+      for (int i=first;i<e.pos_;++i) CHECK(draft_rows[i%WINP] == i);
     }
     return gen;
   }
@@ -351,7 +351,7 @@ int run_cases() {
       Fixture f(true);
       f.wide();
       const bool snapshot = c == 24 || c == 25 || c == 32;
-      const int p = snapshot || c == 1 ? 4088 : 2056; // page crossing or draft ring wrap
+      const int p = snapshot || c == 1 ? 4088 : WINP-8; // page crossing or draft ring wrap
       if (snapshot) f.e.cfg_.context_cache_mib = 384;
       IDs prompt(p, 60);
       // The last 11 prompt IDs + anchor match a unique earlier 12-token suffix.
@@ -374,7 +374,7 @@ int run_cases() {
       for (int j=p;j<p+32;++j) CHECK(target_rows[j % WINP] == j+1);
       if (snapshot) {
         CHECK(f.e.ckpt_.aligned_pos == 4096 && f.e.ckpt_.prefix_ids.size() == 4096);
-        CHECK(f.e.ckpt_.draft_k.empty() == (p+c > 4096+16));
+        CHECK(!f.e.ckpt_.draft_k.empty());
       }
       CHECK(f.e.target_writes_.retains(p,WIN,WINP));
       if (c == 1) {
@@ -383,11 +383,55 @@ int run_cases() {
         CHECK(!f.e.target_writes_.retains(3840,WIN,WINP));
         CHECK(target_rows[(3840-WIN) % WINP] != 3840-WIN+1);
       }
-      CHECK(f.e.draft_writes_.retains(p,WIN,2064) == (c<=16));
+      CHECK(f.e.draft_writes_.retains(p,WIN,WINP));
       prompt.push_back(59);
       const auto rewind = f.run(prompt);
-      CHECK(rewind.cached_tokens == (c<=16 || snapshot ? p : 0));
+      CHECK(rewind.cached_tokens == p);
     }
+  });
+  test("stripping 120 prompt tokens keeps DFlash ready on the first step", [] {
+    Fixture f(true);
+    f.e.cfg_.context_cache_mib = 384;
+    IDs prompt(5000,3);
+    f.run(prompt,true);
+    prompt.resize(5000-120);
+    prompt.push_back(4);
+    CHECK(f.e.draft_writes_.retains(4880,WIN,WINP));
+    f.e.cfg_.use_spec = true;
+    std::fill_n(f.picks,16,2);
+    auto gen = f.run(prompt,true,3);
+    CHECK(gen.cached_tokens == 4880 && draft_proposals == 1 && gen.spec_accepted == 1);
+  });
+  test("wide decode checkpoint restores DFlash on the first step after a deep edit", [] {
+    Fixture f(true);
+    f.wide();
+    f.e.cfg_.context_cache_mib = 384;
+    sequential_proposal = true;
+    IDs prompt(4088,60);
+    for (int i=2;i<=32;++i) prompt[100+i] = i;
+    int emitted = 0;
+    auto gen = f.run(prompt,true,33,{},[&](int id) {
+      CHECK(id == ++emitted);
+      if (emitted == 1) for (int i=0;i<32;++i) f.picks[i] = i+2;
+      return true;
+    });
+    CHECK(gen.spec_accepted == 31 && f.e.draft_writes_.end == 4096+24);
+    CHECK(f.e.ckpt_.aligned_pos == 4096 && !f.e.ckpt_.draft_k.empty());
+    auto branch = f.e.ckpt_.prefix_ids;
+    branch.push_back(59);
+    // Cross the next page in decode, moving the first snapshot to the
+    // replay anchor and overwriting rows needed by the edited prefix.
+    prompt = f.e.resident_ids_;
+    prompt.resize(4344,58);
+    sequential_proposal = false;
+    std::fill_n(f.picks,32,2);
+    f.run(prompt,true,17);
+    CHECK(f.e.pos_ == 4360 && f.e.replay_anchor_.aligned_pos == 4096);
+    CHECK(!f.e.draft_writes_.retains(4096,WIN,WINP));
+    const int before = draft_proposals;
+    gen = f.run(branch,true,3);
+    CHECK(gen.cached_tokens == 4096 && draft_proposals == before+1 && gen.spec_accepted == 1);
+    CHECK(f.e.draft_writes_.end == 4096 + (WINP-WIN));
   });
   test("declined DFlash still overwrites rewind slots", [] {
     Fixture f(true);
@@ -397,8 +441,8 @@ int run_cases() {
     int emitted = 0;
     f.run(prompt, false, 32, {}, [&](int) { return ++emitted < 2; });
     CHECK(draft_proposals == 1 && f.e.target_writes_.end == 4089 && f.e.draft_writes_.end == 4104);
-    CHECK(draft_rows[4089 % 2064] == -2);
-    prompt.back() = 4;
+    CHECK(draft_rows[4089 % WINP] == -2);
+    prompt[3847] = 4; // Only the proposal has overwritten the required window.
     CHECK(f.run(prompt).cached_tokens == 0);
   });
   test("second injection failure invalidates partial commit", [] {
@@ -576,7 +620,7 @@ int run_cases() {
       Fixture f(draft);
       IDs a(5000,3);
       f.run(a);
-      const int slack = draft ? 16 : WINP-WIN;
+      const int slack = WINP-WIN;
       // A rejected verify/proposal can leave 15 more rows than resident_ids_.
       f.e.target_writes_.record(5015);
       if (draft) f.e.draft_writes_.record(5015);
@@ -634,6 +678,59 @@ int run_cases() {
       a[100]=6;
       CHECK(f.run(a,true).cached_tokens == 0);
     });
+    for (int r0_gen : {300, 10}) test("multi-round internal continuations preserve external replay anchor", [=] {
+      Fixture f(draft);
+      f.e.cfg_.context_cache_mib = 384;
+      f.buffers(71, 6144);
+      uint32_t state = 715;
+      auto next_pick = [&](int) {
+        state = state * 1664525u + 1013904223u;
+        f.picks[0] = int(state >> 29);
+        return true;
+      };
+      // Warm turn at P0 = 4080 (C0 = 3840). r0_gen=300 crosses 4096 during round=0;
+      // r0_gen=10 stays below 4096 until round=1 crosses 4096 and 4352.
+      IDs base(4080, 3);
+      f.run(base, true, r0_gen, {}, next_pick);
+      CHECK(f.e.last_prompt_ == 4080);
+      auto r1 = f.e.resident_ids_;
+      r1.insert(r1.end(), {4, 5, 6});
+      f.run(r1, false, 600, {}, next_pick);
+      CHECK(f.e.last_prompt_ == 4080);
+      CHECK(f.e.replay_anchor_.aligned_pos == 3840 && f.e.ckpt_.aligned_pos >= 4352);
+      // Next external turn strips <self> (diverges right at P0 = 4080, >256 behind pos_).
+      auto next = base;
+      next.insert(next.end(), 120, 5);
+      f.e.cfg_.use_spec = draft;
+      std::fill_n(f.picks, 16, 2);
+      const int before_props = draft_proposals;
+      auto gen = f.run(next, true, 5);
+      CHECK(gen.cached_tokens == 3840);
+      if (draft) CHECK(draft_proposals > before_props && gen.spec_accepted > 0);
+    });
+    test("chat switch after multi-round turn archives pre-self anchor", [=] {
+      Fixture f(draft);
+      f.e.cfg_.context_cache_mib = 512;
+      f.buffers(71, 6144);
+      uint32_t state = 919;
+      auto next_pick = [&](int) {
+        state = state * 1664525u + 1013904223u;
+        f.picks[0] = int(state >> 29);
+        return true;
+      };
+      IDs base(4080, 3);
+      f.run(base, true, 300, {}, next_pick);
+      auto r1 = f.e.resident_ids_;
+      r1.insert(r1.end(), {4, 5, 6});
+      f.run(r1, false, 600, {}, next_pick);
+      CHECK(f.e.last_prompt_ == 4080 && f.e.replay_anchor_.aligned_pos == 3840);
+      // Switch to an unrelated chat, forcing archive_prefix() to save both tip and anchor.
+      CHECK(f.run(IDs(32, 6), true).cached_tokens == 0);
+      // Return with <self> stripped at 4080: must recover 3840 from inactive_, never 0.
+      auto next = base;
+      next.insert(next.end(), 120, 5);
+      CHECK(f.run(next, true).cached_tokens == 3840);
+    });
   }
   for (int count : {5,13}) test("speculative writes straddle 4096", [=] {
     Fixture f(true);
@@ -647,7 +744,7 @@ int run_cases() {
     CHECK(s.aligned_pos == boundary && int(s.prefix_ids.size()) == boundary);
     for (int i=boundary-WIN; i<boundary; ++i) {
       CHECK(s.slide_k.at(i%WINP) == i+1 && s.slide_v.at(i%WINP) == i+1);
-      CHECK(s.draft_k.at(0).at(i%2064) == i);
+      CHECK(s.draft_k.at(0).at(i%WINP) == i);
     }
     auto next = f.e.resident_ids_;
     next.resize(4150,5);
@@ -740,14 +837,14 @@ int run_cases() {
       CHECK(f.run(chat,true,5).cached_tokens == 4096);
       CHECK(f.e.has_draft() != shed_again && f.e.pos_ == 4150 && !draft_proposals);
       if (shed_again) return;
-      CHECK(!f.e.draft_writes_.retains(4150,WIN,2064));
+      CHECK(!f.e.draft_writes_.retains(4150,WIN,WINP));
       chat = f.e.resident_ids_;
       chat.resize(6143,6);
       CHECK(f.run(chat,true).cached_tokens == 4150 && f.e.ckpt_.draft_k.empty());
-      CHECK(!f.e.draft_writes_.retains(6143,WIN,2064));
+      CHECK(!f.e.draft_writes_.retains(6143,WIN,WINP));
       chat.push_back(5);
       CHECK(f.run(chat,true).cached_tokens == 6143);
-      CHECK(f.e.draft_writes_.retains(6144,WIN,2064) && !f.e.ckpt_.draft_k.empty());
+      CHECK(f.e.draft_writes_.retains(6144,WIN,WINP) && !f.e.ckpt_.draft_k.empty());
       chat.push_back(7);
       std::fill_n(f.picks,16,2);
       CHECK(f.run(chat,true,9).cached_tokens == 6144 && draft_proposals > 0);
@@ -792,7 +889,7 @@ int run_cases() {
     f.e.cfg_.use_spec = true;
     a.resize(4147,4);
     CHECK(f.run(a,true,5).cached_tokens == 4097 && f.e.has_draft());
-    CHECK(f.e.pos_ == 4151 && !draft_proposals && !f.e.draft_writes_.retains(4151,WIN,2064));
+    CHECK(f.e.pos_ == 4151 && !draft_proposals && !f.e.draft_writes_.retains(4151,WIN,WINP));
   });
   test("a longer disk hit beats an earlier RAM checkpoint", [] {
     CacheDir dir;
@@ -869,7 +966,7 @@ int run_cases() {
     CHECK(f.e.target_writes_.end == 5016 && f.e.draft_writes_.end == 5016);
     a.insert(a.end(),5,2);
     a[edit]=4;
-    CHECK(f.run(a).cached_tokens == (edit < 5000 ? 0 : edit));
+    CHECK(f.run(a).cached_tokens == edit);
   });
   test("draft gap retains earlier snapshot", [] {
     Fixture f(true);

@@ -7,7 +7,7 @@ int main(int argc, char** argv) {
     Fixture f(argc,argv);
     if (!f.e.has_draft()) throw std::invalid_argument("benchmark requires DFlash");
     int ids[2][15], picks[32];
-    for (int p : {256, 2063, f.long_pos}) {
+    for (int p : {256, 2303, f.long_pos}) {
       if (!p) continue;
       f.prefix(p,p == 256 ? 249 : 2303,2);
       auto& in = f.input;

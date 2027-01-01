@@ -475,7 +475,7 @@ void live_cow(bool donor_first) {
   CHECK(b.pos == 2048 && b.immutable_pos == 2048 && b.resident == snap.prefix_ids);
   CHECK(!b.checkpoint.full && b.checkpoint.valid_windows() && b.checkpoint.slide_k == snap.slide_k);
   CHECK(b.target.end == (d2d ? a.target.end : 2048 + 256));
-  CHECK(b.draft.end == (d2d ? a.draft.end : 2048 + 16));
+  CHECK(b.draft.end == (d2d ? a.draft.end : 2048 + (WINP - WIN)));
   CHECK(ring_copies - copies == (d2d ? 12 : 0) && sliding_uploads - uploads == (d2d ? 0 : 2));
   auto check_plane = [&](auto* dst, auto* src, const auto& host, size_t bytes) {
     CHECK(dst != src && !std::memcmp(dst, d2d ? static_cast<const void*>(src) : host.data(), bytes));
@@ -622,7 +622,9 @@ void reverse_cow() {
   auto r = f.req(2070, 2);
   r.external = true;
   f.prefill(1, r);
-  CHECK(!donor.draft.retains(2048, WIN, WIN+16));
+  // Simulate a donor whose draft was reloaded after prefill.
+  donor.draft = {donor.pos + WINP};
+  CHECK(!donor.draft.retains(2048, WIN, WINP));
   const auto d = demand_for(r);
   pages.pin(1);
   CHECK(!f.b->matching_prefix(donor, d));
@@ -638,7 +640,7 @@ void reverse_cow() {
   f.e.cfg_.strict_memory = false;
   f.t[0] = f.grant(3, d);
   CHECK(!f.t[0].slot && pages.shared_pages() == 8 && borrower.target.end == donor.target.end);
-  CHECK(borrower.draft.end == 2048 + WIN + 16);
+  CHECK(borrower.draft.end == 2048 + WINP);
   f.prefill(0, r);
   CHECK(f.finish(0).cached_tokens == 2048);
   f.b->release(f.t[0]);

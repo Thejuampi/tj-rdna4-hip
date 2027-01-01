@@ -30,8 +30,10 @@ CommitInit == [phase |-> Both("prefill"), pos |-> [i \in S |-> Base(i)-512],
                accepted |-> Both(0), rng |-> Both(0), drawn |-> Both(0),
                feature |-> Both(-1), published |-> Both(0), tag |-> Both(<<>>),
                inputs |-> Both(0), cancelled |-> {}, high |-> Both(0)]
+DraftCapacity == IF Bug="smallDraftRing" THEN 2064 ELSE 2304
+DraftSlack == DraftCapacity - 2048
 RingInit == [phase |-> "ready", pos |-> 4088, width |-> 0, rows |-> 0,
-             te |-> 4088, de |-> 4088, tf |-> 4088-2304, df |-> 4088-2064,
+             te |-> 4088, de |-> 4088, tf |-> 4088-2304, df |-> 4088-DraftCapacity,
              saved |-> 3840, draft |-> TRUE]
 SwitchInit == [queue |-> <<1,2,3,4>>, leases |-> {}, done |-> {},
                epoch |-> 1, barrier |-> FALSE, bypass |-> FALSE]
@@ -39,6 +41,10 @@ PressureInit == [phase |-> "admit", budget |-> 6, usage |-> 3, peak |-> 0,
                  draft |-> TRUE, pressure |-> FALSE, launch |-> FALSE]
 CacheInit == [phase |-> "save", ram |-> 0, tips |-> {}, transfer |-> 0,
               visible |-> 0, complete |-> FALSE, id |-> 1]
+\* Multi-round chat turn (round=0 external <self> + internal round=1/2 tool/write
+\* continuations) followed by next external turn stripping <self> back to extPrompt.
+AnchorInit == [phase |-> "r0", extPrompt |-> 4090, lastPrompt |-> 4090,
+               pos |-> 4090, ckpt |-> 3840, anchor |-> 0, replayable |-> FALSE]
 \* Keep the interleaved exclusive launch. The CoW case starts one fence
 \* earlier with a stable donor and two free pages for the private tails.
 JoinedInit(cow) ==
@@ -60,6 +66,7 @@ Init == \/ mode = "joined" /\ \E cow \in BOOLEAN : x = JoinedInit(cow)
         \/ mode = "switch" /\ x = SwitchInit
         \/ mode = "pressure" /\ x = PressureInit
         \/ mode = "cache" /\ x = CacheInit
+        \/ mode = "anchor" /\ x = AnchorInit
 
 \* v3.2.0 contract for BatchPages::reserve/map. Only a live, fenced
 \* donor supplies complete, matching logical pages. Record a denial as a
@@ -173,7 +180,7 @@ Cancel(i) ==
 \* restores the aligned checkpoint. Reload uses a full-capacity sentinel.
 Ring ==
   \/ /\ x.phase = "ready"
-     /\ x' = [x EXCEPT !.phase = "proposal", !.de = x.pos+16, !.df = x.pos+16-2064]
+     /\ x' = [x EXCEPT !.phase = "proposal", !.de = x.pos+16, !.df = x.pos+16-DraftCapacity]
   \/ /\ x.phase = "proposal"
      /\ \E w \in {1,16,32}, n \in {1,8,16,17,32} :
          /\ n <= w
@@ -181,16 +188,31 @@ Ring ==
               !.te = x.pos+(IF Bug="commitOnly" THEN n ELSE w), !.tf = x.pos+w-2304]
   \/ /\ x.phase = "verify"
      /\ x' = [x EXCEPT !.phase = "publish", !.pos = @+x.rows,
-           !.de = Max(@, x.pos+x.rows), !.df = Max(@, x.pos+x.rows-2064)]
+           !.de = Max(@, x.pos+x.rows), !.df = Max(@, x.pos+x.rows-DraftCapacity)]
+  \* Engine::generate: capture the crossed decode boundary, then restore
+  \* after later writes displace the live window. A target-only snapshot
+  \* leaves a full-capacity sentinel, requiring 2048 fresh draft rows.
+  \/ /\ x.phase = "publish" /\ x.draft
+     /\ LET boundary == 4096
+            captured == x.de-boundary <= DraftSlack
+        IN /\ boundary <= x.pos /\ x.de-boundary <= 32
+           /\ x' = [x EXCEPT !.phase = "turnRewind", !.pos = boundary,
+                    !.saved = boundary, !.te = boundary+256, !.tf = boundary-2048,
+                    !.de = boundary + (IF captured THEN DraftSlack ELSE DraftCapacity),
+                    !.df = IF captured THEN boundary-2048 ELSE boundary]
   \/ /\ x.phase = "publish"
      /\ \E p \in {3840,4087,4088,x.pos} :
           x' = [x EXCEPT !.phase = "rewind", !.pos = p,
            !.tf = IF x.te-p > 256 THEN p-2048 ELSE @,
            !.te = IF @-p > 256 THEN p+256 ELSE @]
-  \/ /\ x.phase = "rewind"
+  \* After the in-turn rollback (possibly zero), Pi strips <self> from
+  \* the next prompt. Keep speculative writes past the committed prefix.
+  \/ /\ x.phase = "rewind" /\ x.draft /\ x.pos-120 >= x.saved
+     /\ x' = [x EXCEPT !.phase = "turnRewind", !.pos = @-120]
+  \/ /\ x.phase \in {"rewind","turnRewind"}
      /\ x' = [x EXCEPT !.phase = "shed", !.draft = FALSE, !.df = x.pos]
   \/ /\ x.phase = "shed"
-     /\ x' = [x EXCEPT !.phase = "done", !.draft = TRUE, !.de = x.pos+2064]
+     /\ x' = [x EXCEPT !.phase = "done", !.draft = TRUE, !.de = x.pos+DraftCapacity]
 
 \* FIFO epochs A,A,B,A. A switch must wait for both outstanding leases.
 Model(r) == IF r <= 2 THEN 1 ELSE r-1
@@ -251,6 +273,35 @@ Cache ==
      /\ \E ok \in BOOLEAN :
        x' = [x EXCEPT !.complete = ok, !.phase = "done",
                     !.visible = IF ok \/ Bug="partial" THEN x.transfer ELSE 0]
+
+\* Multi-round capture_checkpoint + external turn anchor retention.
+\* Internal rounds (!req.external) must preserve lastPrompt = extPrompt so
+\* replay_anchor stays < extPrompt when the next turn strips <self>.
+AnchorStep(boundary, limit) ==
+  LET keepAnchor == x.ckpt > 0 /\ (x.replayable \/ (boundary >= limit /\ x.ckpt < limit)) IN
+  [x EXCEPT !.anchor = IF keepAnchor THEN x.ckpt ELSE @,
+            !.ckpt = boundary, !.replayable = FALSE]
+
+Anchor ==
+  \/ /\ x.phase = "r0"
+     /\ \E b \in {0, 4096, 4352} :
+        LET st == IF b = 0 THEN x ELSE AnchorStep(b, x.lastPrompt)
+            p1 == IF b = 0 THEN 4093 ELSE b + 10
+        IN x' = [st EXCEPT !.phase = "r1", !.pos = p1,
+                 !.lastPrompt = IF Bug = "overwriteAnchor" THEN p1 ELSE x.lastPrompt]
+  \/ /\ x.phase = "r1"
+     /\ LET b == IF x.ckpt < 4096 THEN 4096 ELSE x.ckpt + 256
+            limit == IF Bug = "overwriteAnchor" THEN x.pos ELSE x.lastPrompt
+            st == AnchorStep(b, limit)
+        IN x' = [st EXCEPT !.phase = "r2", !.pos = b + 10,
+                 !.lastPrompt = IF Bug = "overwriteAnchor" THEN b + 10 ELSE x.lastPrompt]
+  \/ /\ x.phase = "r2"
+     /\ LET b == x.ckpt + 256
+            limit == IF Bug = "overwriteAnchor" THEN x.pos ELSE x.lastPrompt
+            st == AnchorStep(b, limit)
+        IN x' = [st EXCEPT !.phase = "turnNext", !.pos = b + 20]
+  \/ /\ x.phase = "turnNext"
+     /\ x' = [x EXCEPT !.phase = "done"]
 
 \* Coupled lifetime projection. The two exclusive rows witness opposite
 \* sides of a page edge. CoW retains two full donor pages and submits
@@ -322,6 +373,7 @@ Work == /\ UNCHANGED mode
              [] mode="ring" -> Ring
              [] mode="switch" -> Switch
              [] mode="cache" -> Cache
+             [] mode="anchor" -> Anchor
              [] OTHER -> Pressure
 Next == Work \/ (Terminal /\ UNCHANGED vars)
 Spec == Init /\ [][Next]_vars /\ WF_vars(Work)
@@ -377,7 +429,12 @@ CancellationSafe == IF mode="commit" THEN \A i \in x.cancelled : x.published[i]=
 PublishedMonotonic == IF mode="commit" THEN \A i \in S : x.published[i]<=x.inputs[i] ELSE TRUE
 RNGIsolation == IF mode="commit" THEN x.rng=x.drawn ELSE TRUE
 TargetRingSound == IF mode="ring" THEN x.te-x.pos<=256 => x.tf<=x.pos-2048 ELSE TRUE
-DraftRingSound == IF mode="ring" THEN x.draft /\ x.de-x.pos<=16 => x.df<=x.pos-2048 ELSE TRUE
+DraftRingSound == IF mode="ring" THEN x.draft /\ x.de-x.pos<=DraftSlack => x.df<=x.pos-2048 ELSE TRUE
+\* Safety alone is vacuous when the gate has to block proposals.
+DraftAvailableAfterRewind == IF mode="ring" THEN x.phase="turnRewind" =>
+  x.draft /\ x.de-x.pos<=256 /\ x.de-x.pos<=DraftSlack ELSE TRUE
+AnchorSurvivesInternalRounds == IF mode="anchor" THEN x.phase="turnNext" =>
+  x.anchor > 0 /\ x.anchor < x.extPrompt ELSE TRUE
 CheckpointConsistent == IF mode="ring" THEN x.saved%256=0 /\ x.saved<=x.pos ELSE TRUE
 LeaseSafety == IF mode="switch" THEN \A r \in x.leases : Model(r)=x.epoch ELSE TRUE
 BarrierSafety == IF mode="switch" THEN ~x.bypass ELSE TRUE

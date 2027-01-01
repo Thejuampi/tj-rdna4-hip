@@ -19,11 +19,11 @@ inline constexpr int tokens = 256, layers = 13;
 inline constexpr size_t values = tokens * 256, scales = tokens * 2 * sizeof(uint16_t);
 inline constexpr size_t page_bytes = layers * 2 * (values + scales);
 inline constexpr size_t slide_words = 39ull * 2304 * 256;
-inline constexpr size_t draft_layers = 5, draft_words = 2064ull * 1024;
+inline constexpr size_t draft_layers = 5, draft_words = 2304ull * 1024;
 
 struct Model {
   std::string gguf, patch, draft;
-  std::string kv_mode = "q8-f16sc-vt/slide-f16";
+  std::string kv_mode = "q8-f16sc-vt/slide-f16/draft-2304";
 };
 } // namespace disk_kv
 

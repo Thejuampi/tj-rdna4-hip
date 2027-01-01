@@ -500,7 +500,8 @@ void automaton() {
 void rewind(const Tokenizer& tok) {
   // Compare the production reuse decision with actual physical slot
   // contents, including shorter writes after a partially accepted verify.
-  for (int capacity : {2064, 2304}) {
+  {
+    constexpr int capacity = 2304;
     IDs ring(capacity, -1);
     RingWrites writes;
     auto write = [&](int pos, int count) {
@@ -659,6 +660,40 @@ void hypothetical_paths() {
   std::puts("SAM hypothetical paths: history, rejoin, support, limits, forks and state preservation OK");
 }
 
+void neural_acceptance() {
+  DraftProposal neural;
+  neural.route = DraftRoute::DFlash;
+  neural.size = 15;
+  // Each round ends with one miss. Nine pairs have 22 hits in 40 trials.
+  constexpr int hits[] = {0,2,0,3,0,2,0,4,0,2,0,2,0,3,0,2,0,2};
+  auto probes = [&](int rounds, auto next_hits) {
+    SpeculationGate gate(80*1024);
+    int count = 0;
+    for (int i=0; i<rounds; ++i) {
+      if (gate.choose({}, true, 16) == DraftRoute::DFlash) {
+        const int accepted = next_hits(i);
+        gate.observe_verify(neural, 1 + accepted, 26.26, 5.19);
+        ++count;
+      } else gate.observe_decode(22.54);
+    }
+    return count;
+  };
+  const int enabled = probes(180, [&](int i) { return hits[i % std::size(hits)]; });
+  const int trials = probes(128, [](int) { return 0; });
+  REQUIRE(enabled * 100 >= 95 * 180);
+  REQUIRE(trials > 1 && trials < 32);
+  // Independent token trials also exercise natural clusters of misses.
+  std::mt19937 rng(407);
+  const int varied = probes(10000, [&](int) {
+    int n = 0;
+    while (n < neural.size && rng() % 100 < 55) ++n;
+    return n;
+  });
+  REQUIRE(varied >= 9500);
+  std::printf("80K DFlash: %d/180 alternating, %d/10000 independent at 55%%, %d/128 zero-accept probes\n",
+              enabled, varied, trials);
+}
+
 void economics() {
   SpeculationGate gate(0);
   DraftProposal neural;
@@ -670,10 +705,60 @@ void economics() {
     REQUIRE(std::abs(fresh.expected_tps(neural, 2, true) - 1680 / verify) < 1e-9);
     REQUIRE(std::abs(fresh.expected_tps(neural, 2) - 1680 / (verify + propose)) < 1e-9);
   };
-  check_priors(0, 21.16, 22.95, 4.48);
   check_priors(40, 21.85, 24.605, 4.835);
-  check_priors(80, 22.54, 26.26, 5.19);
   check_priors(142, 23.25, 28.23, 5.21);
+
+  // Pair policies by output position. Each verification consumes a geometric
+  // run of hits (at most 15), then one correction or bonus token.
+  int failures = 0;
+  auto sweep = [&](int context, double decode, double verify, double propose) {
+    check_priors(context / 1024, decode, verify, propose);
+    std::mt19937 rng(407);
+    std::uniform_int_distribution<int> percent(0, 99);
+    constexpr int tokens = 4000;
+    for (int p : {0, 20, 45, 55, 70, 90}) {
+      std::array<bool, tokens> hit;
+      for (auto& h : hit) h = percent(rng) < p;
+      auto committed = [&](int pos) {
+        int n = 1;
+        while (n <= neural.size && pos + n < tokens && hit[pos + n - 1]) ++n;
+        return n;
+      };
+
+      double dflash_ms = 0;
+      for (int pos = 0; pos < tokens; pos += committed(pos))
+        dflash_ms += verify + propose;
+
+      SpeculationGate adaptive(context);
+      double gate_ms = 0;
+      for (int pos = 0; pos < tokens;) {
+        if (adaptive.choose({}, true, tokens - pos) == DraftRoute::DFlash) {
+          const int n = committed(pos);
+          adaptive.observe_verify(neural, n, verify, propose);
+          gate_ms += verify + propose;
+          pos += n;
+        } else {
+          adaptive.observe_decode(decode);
+          gate_ms += decode;
+          ++pos;
+        }
+      }
+      const double raw_tps = 1000.0 / decode;
+      const double dflash_tps = 1000.0 * tokens / dflash_ms;
+      const double best_fixed_tps = std::max(raw_tps, dflash_tps);
+      const double gate_tps = 1000.0 * tokens / gate_ms;
+      std::printf("%dK p=%.2f tok/s: raw=%.6f dflash=%.6f gate=%.6f gate/best=%.6f\n",
+                  context / 1024, p / 100.0, raw_tps, dflash_tps, gate_tps, gate_tps / best_fixed_tps);
+      if (!(gate_tps >= 0.93 * best_fixed_tps)) {
+        std::fprintf(stderr, "%dK p=%.2f below 93%% of best fixed policy\n", context / 1024, p / 100.0);
+        ++failures;
+      }
+    }
+  };
+  sweep(0, 21.16, 22.95, 4.48);
+  sweep(81920, 22.54, 26.26, 5.19);
+  REQUIRE(failures == 0);
+
   DraftProposal weak;
   weak.route = DraftRoute::Suffix;
   weak.size = 1;
@@ -823,6 +908,7 @@ int main(int argc, char** argv) {
     automaton();
     hypothetical_paths();
     rewind(tok);
+    neural_acceptance();
     economics();
     extensions(tok);
     edits(tok);

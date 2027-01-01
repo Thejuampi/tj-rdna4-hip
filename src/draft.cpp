@@ -292,11 +292,12 @@ bool DFlashDraft::load(Engine& eng, const std::string& path, std::string* err) {
     return false;
   }
 
+  constexpr size_t ring_bytes = size_t(WINP) * 1024 * sizeof(_Float16);
   for (int i = 0; i < 5; i++) {
-    kvK_[i] = static_cast< _Float16* >(galloc(2064ull * 1024 * 2, gpu_allocs_));
-    kvV_[i] = static_cast< _Float16* >(galloc(2064ull * 1024 * 2, gpu_allocs_));
-    CK_HIP(hipMemset(kvK_[i], 0, 2064ull * 1024 * 2));
-    CK_HIP(hipMemset(kvV_[i], 0, 2064ull * 1024 * 2));
+    kvK_[i] = static_cast< _Float16* >(galloc(ring_bytes, gpu_allocs_));
+    kvV_[i] = static_cast< _Float16* >(galloc(ring_bytes, gpu_allocs_));
+    CK_HIP(hipMemset(kvK_[i], 0, ring_bytes));
+    CK_HIP(hipMemset(kvV_[i], 0, ring_bytes));
   }
   std::vector<float> h_invf(64);
   for (int i = 0; i < 64; i++) h_invf[i] = static_cast<float>(std::pow(double(ROPE_THETA), -double(i) / 64.0));
@@ -369,9 +370,9 @@ void DFlashDraft::bind_primary(SlotDeviceView& slot) const {
 
 bool DFlashDraft::bind_secondary(SlotDeviceView& slot) {
   if (!ready_) return false;
-  constexpr size_t plane = 2064ull * 1024;
+  constexpr size_t plane = size_t(WINP) * 1024;
   constexpr size_t bytes = 10 * plane * sizeof(_Float16);
-  static_assert(bytes == 42270720);
+  static_assert(bytes == 47185920);
   if (!secondary_) {
     void* ptr = nullptr;
     if (hipMalloc(&ptr, bytes) != hipSuccess) return false;
@@ -793,7 +794,7 @@ bool DFlashDraft::propose_tree(Engine& eng, int anchor_tok, int pos, topk::Batch
 
 void DFlashDraft::save_kv_to_host(std::vector<std::vector<uint16_t>>& dk, std::vector<std::vector<uint16_t>>& dv) const {
   dk.resize(5); dv.resize(5);
-  size_t elems = 2064ull * 1024;
+  constexpr size_t elems = size_t(WINP) * 1024;
   for (int i = 0; i < 5; i++) {
     dk[i].resize(elems); dv[i].resize(elems);
     CK_HIP(hipMemcpy(dk[i].data(), kvK_[i], elems * 2, hipMemcpyDeviceToHost));
@@ -802,7 +803,7 @@ void DFlashDraft::save_kv_to_host(std::vector<std::vector<uint16_t>>& dk, std::v
 }
 
 void DFlashDraft::restore_kv_from_host(const std::vector<std::vector<uint16_t>>& dk, const std::vector<std::vector<uint16_t>>& dv) {
-  size_t elems = 2064ull * 1024;
+  constexpr size_t elems = size_t(WINP) * 1024;
   for (int i = 0; i < 5; i++) {
     CK_HIP(hipMemcpy(kvK_[i], dk[i].data(), elems * 2, hipMemcpyHostToDevice));
     CK_HIP(hipMemcpy(kvV_[i], dv[i].data(), elems * 2, hipMemcpyHostToDevice));

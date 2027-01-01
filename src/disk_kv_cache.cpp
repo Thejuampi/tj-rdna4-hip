@@ -333,6 +333,7 @@ static_assert(sizeof(PageHeader) == 56 && sizeof(TipHeader) == 88);
 
 struct Tip {
   TipHeader header;
+  uint64_t stored_bytes = 0;
   std::vector<Hash> pages;
   fs::file_time_type used;
   Hash id() const {
@@ -458,13 +459,21 @@ bool read_page(const fs::path& path, size_t index, const Hash& hash, uint8_t* pa
   return file.read(page, page_bytes);
 }
 
-bool read_manifest(const fs::path& path, Tip& tip, uint64_t budget) {
+bool read_manifest(const fs::path& path, Tip& tip, uint64_t budget, const Hash& key, const Hash& live_key) {
   Handle file;
   if (!file.open(path)) throw std::runtime_error("cannot read tip manifest");
   auto& h = tip.header;
   if (!file.read(&h, sizeof(h)) || std::memcmp(h.magic, "TJKVT01", 8) || h.schema != version ||
-      !h.aligned || h.aligned > INT32_MAX || h.aligned % tokens || h.has_draft > 1 ||
-      h.bytes() != file.bytes() || h.total() > budget) return false;
+      !h.aligned || h.aligned > INT32_MAX || h.aligned % tokens || h.has_draft > 1) return false;
+  // The directory-wide sweep must count older namespaces without loading
+  // their draft planes or collecting their pages as orphans.
+  tip.stored_bytes = file.bytes();
+  if (tip.stored_bytes != h.bytes()) {
+    constexpr uint64_t legacy_draft_bytes = 42'270'720;
+    if (!h.has_draft || h.model == key || h.model == live_key ||
+        tip.stored_bytes != h.bytes() - 4ull * draft_layers * draft_words + legacy_draft_bytes) return false;
+  }
+  if (tip.stored_bytes + h.count() * page_file_bytes > budget) return false;
   tip.pages.resize(h.count());
   return file.read(tip.pages.data(), tip.pages.size() * sizeof(Hash)) && tip.manifest() == h.manifest;
 }
@@ -529,7 +538,7 @@ struct Store {
     tips.clear();
     entries(root / "tips", L".kvt", [&](const auto& e, const auto& name) {
       Tip tip;
-      if (!read_manifest(e.path(), tip, budget) || hex(tip.id()) != name) {
+      if (!read_manifest(e.path(), tip, budget, key, live_key) || hex(tip.id()) != name) {
         fs::remove(e.path());
         return;
       }
@@ -551,7 +560,7 @@ struct Store {
 
     uint64_t used = 0;
     auto reserve = [&](const Tip& tip) {
-      used += tip.header.bytes();
+      used += tip.stored_bytes;
       for (const auto& hash : tip.pages)
         if (!pages[hex(hash)].refs++) used += page_file_bytes;
     };
@@ -573,7 +582,7 @@ struct Store {
     while (used > budget) {
       const auto& oldest = tips.at(drop++);
       fs::remove(tip_path(oldest));
-      used -= oldest.header.bytes();
+      used -= oldest.stored_bytes;
       ++stats.evictions;
       for (const auto& hash : oldest.pages)
         if (!--pages.at(hex(hash)).refs) used -= page_file_bytes;
@@ -602,6 +611,7 @@ struct Store {
     h.aligned = uint32_t(s.aligned_pos);
     h.has_draft = !s.draft_k.empty();
     if (h.total() > budget) return false;
+    tip.stored_bytes = h.bytes();
     tip.pages = chain(key, s.prefix_ids.data(), h.count());
     auto page = std::make_unique_for_overwrite<uint8_t[]>(page_bytes);
     if (!s.replayable) {

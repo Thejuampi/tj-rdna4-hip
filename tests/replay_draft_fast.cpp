@@ -157,7 +157,7 @@ void attention_ref(int pos, int t, int h, const float* q, const half* keys, cons
   for (int w = 0; w < 8; ++w) {
     m[w] = -INFINITY;
     for (int j = begin+w*chunk; j < min(end, begin+(w+1)*chunk); ++j) {
-      int offset = (j%2064)*1024 + (h/4)*128;
+      int offset = (j%2304)*1024 + (h/4)*128;
       float s[32];
       for (int i = 0; i < 128; i += 4) {
         const half* a = keys+offset+i;
@@ -188,7 +188,7 @@ void attention_ref(int pos, int t, int h, const float* q, const half* keys, cons
 
 Halves attention(int pos, int groups = 256) {
   Floats q(16*Q_DIM);
-  Halves k(2064*1024), v(k.size()), result(q.size());
+  Halves k(2304*1024), v(k.size()), result(q.size());
   for (auto& x : q) x = 2.f*sample();
   for (auto& x : k) x = half(sample());
   for (auto& x : v) x = half(sample());
@@ -393,7 +393,7 @@ void injection(const GgufFile& draft, const Halves& x) {
   Floats norm(5*128), invf(64);
   for (auto& v : norm) v = sample();
   for (auto& v : invf) v = sample();
-  constexpr int ring = 2064*1024;
+  constexpr int ring = 2304*1024;
   constexpr half sentinel = -5432;
   Halves rings(10*ring, sentinel), expected(rings);
   for (int m = 0; m < 10; ++m) {
@@ -417,7 +417,7 @@ void injection(const GgufFile& draft, const Halves& x) {
       }
       for (int j = T*1024; j < nk; ++j) same(dst[j], guard);
     }
-    for (int pos : {175, 2063, 294896}) {
+    for (int pos : {175, 2303, 294896}) {
       std::fill(rings.begin(), rings.end(), sentinel);
       std::fill(expected.begin(), expected.end(), sentinel);
       for (int m = 0; m < 10; ++m) for (int t = 0; t < T; ++t) for (int h = 0; h < 8; ++h) {
@@ -440,7 +440,7 @@ void injection(const GgufFile& draft, const Halves& x) {
           float angle = float(pos+t)*invf[i%64];
           float tap = v[i^64]*sinf(angle);
           float y = m >= 5 ? v[i] : i >= 64 ? v[i]*cosf(angle)+tap : v[i]*cosf(angle)-tap;
-          expected[m*ring + ((pos+t)%2064)*1024 + h*128+i] = half(y);
+          expected[m*ring + ((pos+t)%2304)*1024 + h*128+i] = half(y);
         }
       }
       CHECK(!std::memcmp(rings.data(), expected.data(), rings.size()*sizeof(half)));
@@ -611,7 +611,7 @@ int main(int argc, char** argv) {
     if (!teacher.open(argv[1], &err) || !draft.open(argv[2], &err)) throw std::runtime_error(err);
     const auto& w = teacher.require("output.weight");
     CHECK(w.type == GGML_TYPE_IQ4_XS && w.dims.at(0) == H_DIM && w.dims.at(1) == draft_fast::vocab);
-    for (int pos : {1,9,24,249,2032,2040,2063,16384,81920,145408}) attention(pos, 16);
+    for (int pos : {1,9,24,249,2032,2040,2303,16384,81920,145408}) attention(pos, 16);
     auto cold = attention(0), warm = attention(2048);
     injection(draft, cold);
     projections(draft, cold, 0);

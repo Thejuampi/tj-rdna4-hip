@@ -15,7 +15,7 @@ using namespace rdna4;
 namespace fs = std::filesystem;
 using Paths = std::set<fs::path>;
 constexpr size_t page_file = 1730616; // 56 bytes + 13 * 2 * (65536 + 1024)
-constexpr size_t slide_bytes = 92012544, draft_bytes = 42270720;
+constexpr size_t slide_bytes = 92012544, draft_bytes = 47185920;
 constexpr size_t tip_bytes(size_t pages, bool draft) {
   return 88 + pages * (256 * 4 + 32) + slide_bytes + (draft ? draft_bytes : 0);
 }
@@ -84,8 +84,8 @@ PrefixSnapshot sample(int pages, int branch = 0, bool draft = false) {
   ring(s.slide_v, 39 * 2304 * 256);
   if (draft) {
     for (int i = 0; i < 5; ++i) {
-      ring(s.draft_k.emplace_back(), 2064 * 1024);
-      ring(s.draft_v.emplace_back(), 2064 * 1024);
+      ring(s.draft_k.emplace_back(), 2304 * 1024);
+      ring(s.draft_v.emplace_back(), 2304 * 1024);
     }
   }
   return s;
@@ -163,10 +163,10 @@ struct Suite {
     auto dir = root / "restart";
     auto c = open(dir);
     // Independent hashlib vectors, including a split block at the 4 MiB read boundary.
-    CHECK(hex(c->model_key()) == "23c301518b3e8496c37b81445ef259deb402a907ec53ffb01706c812ec97e1fe");
+    CHECK(hex(c->model_key()) == "0a0bd18ef191314dba265b58b86a79f9bd3cdc4c5273ae75ca58dc03b723f4e0");
     auto s = sample(4);
     CHECK(c->save(s));
-    auto page = dir / "pages" / "16bd4db4df71054e07d9ad2368945770c7f7b3b430ad54dae549b4d3a1d6b0fd.kvp";
+    auto page = dir / "pages" / "92d96cb883d31fa9f42d2a8f7c3197eb41b3263dadba1d72b1284698a122f49d.kvp";
     check_page_layout(page, s);
     CHECK(usage(dir) == 4 * page_file + tip_bytes(4, false));
     c.reset();
@@ -348,6 +348,32 @@ struct Suite {
     exact(s, tight->load(prompt(s), 0, false));
     std::printf("Isolation: 7 namespaces, 7 page files, 7 tips, renamed identical GGUF hit\n");
   }
+  void draft_migration() const {
+    const auto dir = root / "migration";
+    auto current = model;
+    current.draft = (root / "draft.gguf").string();
+    auto legacy = current;
+    legacy.kv_mode = "q8-f16sc-vt/slide-f16";
+    auto s = sample(1, 0, true);
+    auto c = DiskKVCache::open(dir.string(), 512, legacy);
+    CHECK(c && c->save(s));
+    c.reset();
+    // Simulate the earlier tip's file length. Its manifest and page IDs
+    // are intact, and its payload must never be read by the new namespace.
+    const auto old_tip = *files(dir, true).begin();
+    const auto old_page = *files(dir).begin();
+    constexpr size_t old_size = tip_bytes(1, false) + 42'270'720;
+    fs::resize_file(old_tip, old_size);
+    constexpr size_t both = old_size + tip_bytes(1, true) + 2 * page_file;
+    constexpr int budget = (both + (1 << 20) - 1) >> 20;
+    c = DiskKVCache::open(dir.string(), budget, current);
+    CHECK(c);
+    miss(c->load(prompt(s), 0, true));
+    CHECK(c->save(s) && !c->stats().evictions);
+    c = DiskKVCache::open(dir.string(), budget, current);
+    CHECK(c && usage(dir) == both && fs::exists(old_page) && fs::file_size(old_tip) == old_size);
+    exact(s, c->load(prompt(s), 0, true));
+  }
   void corrupt() const {
     auto dir = root / "corrupt";
     auto c = open(dir);
@@ -495,9 +521,10 @@ int main(int argc, char** argv) {
     t.shed_draft();
     t.dedup();
     t.isolation(argv[2]);
+    t.draft_migration();
     t.corrupt();
     t.quota();
-    std::puts("Disk KV: 8 suites passed");
+    std::puts("Disk KV: 9 suites passed");
     if (argc == 5) t.timing(argv[3], argv[4]);
     return 0;
   } catch (const std::exception& e) {

@@ -189,7 +189,7 @@ void DFlashDraft::inject(Engine& e, int pos, int n, int feature_row) {
   replay.injected += n;
 }
 void DFlashDraft::propose(Engine& e, int anchor, int pos, int* ids) {
-  CHECK(e.draft_writes_.retains(pos, WIN, WIN + 16));
+  CHECK(e.draft_writes_.retains(pos, WIN, WINP));
   if (replay.forcing_loop) {
     std::fill_n(ids, 15, 7);
     return;
@@ -229,7 +229,7 @@ void compare(Case test) {
   e.draft_ = std::make_unique<DFlashDraft>();
   e.draft_->ready_ = true;
   GenRequest req;
-  req.prompt_ids.assign(test.loop || test.wrapped ? WIN + 16 : 16, 255);
+  req.prompt_ids.assign(test.loop || test.wrapped ? WINP : 16, 255);
   if (test.mixed) {
     auto image = std::make_shared<ProjectedImage>();
     image->width = H;
@@ -259,7 +259,7 @@ void compare(Case test) {
     CHECK(keep == size_t(std::max(1, test.published)));
     CHECK(e.pos() == replay.prompt + int(keep) - 1);
     if (e.cfg_.use_spec && e.cfg_.spec_sample != SpecSample::Off)
-      CHECK(e.draft_writes_.retains(e.pos(), WIN, WIN + 16) == (test.published == emitted));
+      CHECK(e.draft_writes_.retains(e.pos(), WIN, WINP));
     replay.forcing_loop = false;
     replay.injected = e.pos();
     emitted = int(keep);
@@ -280,10 +280,6 @@ void compare(Case test) {
     auto result = e.generate(req);
     CHECK(emitted == (test.cancel || test.stop ? 4 : req.max_new));
     CHECK(result.escapes == int(test.loop));
-    if (test.loop && test.published < 36 && !(use_spec && sample)) {
-      CHECK(!e.pos() && e.resident_ids_.empty()); // A disabled draft cannot be reused after wrap.
-      return result;
-    }
     CHECK(e.pos() == replay.prompt + emitted - 1 && replay.injected == e.pos());
     CHECK(int(e.resident_ids_.size()) == e.pos());
     CHECK(std::equal(result.out_ids.begin(), result.out_ids.end()-1, e.resident_ids_.begin()+replay.prompt));
@@ -319,7 +315,7 @@ void compare(Case test) {
   }
   if ((test.cancel || test.stop) && test.wrapped) {
     // Cancel again at prefix selection. The three committed inputs can be
-    // reused. An edit one row before the proposal needs overwritten draft KV.
+    // reused. The earliest safe edit is 256 rows behind the physical write end.
     GenRequest next;
     next.prompt_ids = req.prompt_ids;
     next.prompt_ids.insert(next.prompt_ids.end(), on.out_ids.begin(), on.out_ids.end());
@@ -328,6 +324,8 @@ void compare(Case test) {
     next.on_prefill = [](int, int, int, int, double) { return false; };
     CHECK(e.generate(next).cached_tokens == replay.prompt + 3);
     next.prompt_ids[replay.prompt - 1] = 0;
+    CHECK(e.generate(next).cached_tokens == replay.prompt - 1);
+    next.prompt_ids[replay.prompt + 16 - (WINP - WIN) - 1] = 0;
     CHECK(e.generate(next).cached_tokens == 0);
   }
 }

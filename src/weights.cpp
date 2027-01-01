@@ -692,7 +692,7 @@ void KVPool::allocate_secondary(bool draft) {
     for (auto* slab : {&v.slide_k, &v.slide_v})
       alloc(*slab, size_t(SLIDE_LAYERS) * WINP * KV_DIM * sizeof(_Float16));
     if (draft) for (auto* rings : {&v.draft_k, &v.draft_v})
-      for (auto& ring : *rings) alloc(ring, size_t(WIN + 16) * 1024 * sizeof(_Float16));
+      for (auto& ring : *rings) alloc(ring, size_t(WINP) * 1024 * sizeof(_Float16));
   } catch (...) {
     free_secondary();
     throw;

@@ -101,9 +101,9 @@ void convolution_and_silu() {
 }
 
 void ring(int t, int heads, int splits) {
-  int pos = 2063, n = t*heads*128;
+  int pos = 2303, n = t*heads*128;
   Floats p = samples(splits*n), x = reduce(p, splits), w = samples(128), invf = samples(64), q(n);
-  std::vector<half> keys(2064*1024, half(-19)), values = keys;
+  std::vector<half> keys(2304*1024, half(-19)), values = keys;
   gridDim.x = t*heads;
   for (blockIdx.x = 0; blockIdx.x < gridDim.x; ++blockIdx.x) {
     // Populate squares, then normalized rows, then consume both RoPE halves.
@@ -120,7 +120,7 @@ void ring(int t, int heads, int splits) {
       int pn = pos + blockIdx.x / heads;
       float a = pn * invf[i&63], tap = v[i^64] * sinf(a);
       float y = i >= 64 ? v[i]*cosf(a) + tap : v[i]*cosf(a) - tap;
-      if (heads == 8) same(keys[(pn%2064)*1024 + (off+i)%1024], half(y));
+      if (heads == 8) same(keys[(pn%2304)*1024 + (off+i)%1024], half(y));
       else same(q[off+i], y);
     }
   }
@@ -129,9 +129,9 @@ void ring(int t, int heads, int splits) {
   for (blockIdx.x = 0; blockIdx.x < gridDim.x; ++blockIdx.x)
     for (threadIdx.x = 0; threadIdx.x < 256; ++threadIdx.x)
       draft_sum_store(p.data(), values.data(), &pos, splits);
-  for (int i = 0; i < n; ++i) same(values[((pos+i/1024)%2064)*1024 + i%1024], half(x[i]));
+  for (int i = 0; i < n; ++i) same(values[((pos+i/1024)%2304)*1024 + i%1024], half(x[i]));
   // The row on either side of a partial commit must remain intact.
-  for (int c = 0; c < 1024; ++c) for (int i : {(pos+2063)%2064, (pos+t)%2064}) {
+  for (int c = 0; c < 1024; ++c) for (int i : {(pos+2303)%2304, (pos+t)%2304}) {
     same(values[i*1024+c], half(-19));
     same(keys[i*1024+c], half(-19));
   }
@@ -155,7 +155,7 @@ void proposal_epilogues(int pos) {
   constexpr int nq = 16*4096, nk = 16*1024;
   auto p = samples(8*nq + 52*nk), qw = samples(128), kw = samples(128), invf = samples(64);
   Floats q(nq), ref(nq);
-  std::vector<half> k(2064*1024, half(-19)), v = k, kref = k, vref = k;
+  std::vector<half> k(2304*1024, half(-19)), v = k, kref = k, vref = k;
   // Previous three independent consumers, including untouched ring slots.
   for (int heads : {32, 8}) {
     gridDim.x = heads*16;
@@ -242,7 +242,7 @@ int main() {
     ring(16, 32, 8);
     for (int i = 1; i <= 16; ++i) ring(i, 8, 26);
     for (int i : {17,63,127,240,255,256}) ring(i, 8, 4);
-    for (int p : {0,2048,2063,16384,81920}) proposal_epilogues(p);
+    for (int p : {0,2048,2303,16384,81920}) proposal_epilogues(p);
     std::printf("PASS %lld total bit comparisons, CPU arithmetic only\n", checks);
   } catch (const std::exception& e) {
     std::fprintf(stderr, "FAIL %s\n", e.what());

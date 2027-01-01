@@ -76,11 +76,16 @@ if (-not $KernelsOnly) {
   )
   & $clangxx @hArgs
   if ($LASTEXITCODE -ne 0 -or -not (Test-Path $exe)) { throw "Host build failed" }
-  $visionDir = Join-Path $root "vision\build\vision"
-  if (Test-Path -LiteralPath (Join-Path $visionDir "rdna4_vision.dll")) {
-    $visionOut = Join-Path $buildDir "vision"
-    New-Item -ItemType Directory -Force -Path $visionOut | Out-Null
-    Copy-Item -Path (Join-Path $visionDir "*") -Destination $visionOut -Recurse -Force
+  $visionDir = [IO.Path]::GetFullPath((Join-Path $root "build\vision"))
+  $visionOut = [IO.Path]::GetFullPath((Join-Path $buildDir "vision"))
+  $srcDll = Join-Path $visionDir "rdna4_vision.dll"
+  if ($visionOut -ne $visionDir -and (Test-Path -LiteralPath $srcDll)) {
+    $dstDll = Join-Path $visionOut "rdna4_vision.dll"
+    if (-not (Test-Path -LiteralPath $dstDll) -or
+        (Get-Item -LiteralPath $srcDll).LastWriteTimeUtc -gt (Get-Item -LiteralPath $dstDll).LastWriteTimeUtc) {
+      New-Item -ItemType Directory -Force -Path $visionOut | Out-Null
+      Copy-Item -Path (Join-Path $visionDir "*") -Destination $visionOut -Recurse -Force
+    }
   }
   Write-Host ("built {0} ({1} bytes) in {2:N1}s" -f $exe, (Get-Item $exe).Length, $t0.Elapsed.TotalSeconds)
 }

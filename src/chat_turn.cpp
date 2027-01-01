@@ -637,10 +637,11 @@ struct ChatTurn::State {
     retries += gen.escapes;
     const bool stopped = !gen.out_ids.empty() && is_stop_token(gen.out_ids.back());
     std::printf("[HTTP] round=%d rec=%s tok=%zu cached=%d escapes=%d wait=%.0fms pre=%.0fms dec=%.0fms%s "
-                "prompt=%d dflash_rounds=%d dflash_accepted=%d local_accepted=%d\n",
+                "prompt=%d dflash_rounds=%d dflash_accepted=%d local_accepted=%d greedy_tree_rounds=%d\n",
                 round, recipient.c_str(), gen.out_ids.size(), gen.cached_tokens, gen.escapes,
                 stream.queue_wait_ms, gen.prefill_ms, gen.decode_ms, message.hit_budget ? " self_budget" : "",
-                gen.prompt_tokens, gen.dflash_rounds, gen.dflash_accepted, gen.spec_accepted - gen.dflash_accepted);
+                gen.prompt_tokens, gen.dflash_rounds, gen.dflash_accepted, gen.spec_accepted - gen.dflash_accepted,
+                gen.greedy_tree_rounds);
     std::fflush(stdout);
 
     if (structured && recipient == "user" && (!body.empty() || message.hit_stop || gen.aborted_cycle)) {

@@ -78,6 +78,7 @@ struct GenResult {
   // Accepted suffix copies can mask a missing or unproductive neural draft.
   int dflash_rounds = 0;
   int dflash_accepted = 0;
+  int greedy_tree_rounds = 0;
 };
 
 struct RegisteredModelInfo {

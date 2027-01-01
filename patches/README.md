@@ -2,6 +2,12 @@
 
 Low-rank pre-postnorm weight-delta sidecars loaded by `tj-rdna4-hip` via `--weight-delta <file>` or the optional `"weight_delta"` field in `models.config.json`.
 
+## `glimmer-1.5-svd-ultra-v3.patch`
+
+The v3.5.0 server configuration preloads `glimmer obliterated 1.5 ultra`. Ultra uses the same base GGUF, 34 projection records and factor values as the unit patch below. It doubles every active gain. The patch is 853,688 bytes and its SHA-256 is `e3f314d9584c8ec1b84cb8503029de44cbad6d71a0d6cb0e8de4b3bca1cad8b7`.
+
+To use the original projection strength, select `glimmer obliterated 1.5`. To run the unpatched weights, select `glimmer 1.5`. Reasoning effort is a separate request setting.
+
 ## `glimmer-1.5-svd-unit-v1.patch`
 
 - **Size:** 853,688 bytes (`0.81 MiB`)

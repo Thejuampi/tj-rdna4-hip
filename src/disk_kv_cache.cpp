@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <list>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <stdexcept>
 #include <unordered_map>
@@ -236,9 +237,25 @@ bool read_blocks(size_t count, size_t width, Read read, Consume consume) {
   return true;
 }
 
-// Hold read-sharing handles across activation and any later draft reload.
-// Equal metadata alone cannot distinguish a fine-tune with edited tensor bytes.
-Hash fingerprint(const Model& model, Handle (&inputs)[3]) {
+struct ModelInput : Handle {
+  Hash digest{};
+  std::optional<Hash> whole;
+  bool same_file(const ModelInput& old) const {
+    // Both handles deny writes and deletes and overlap in lifetime. A path,
+    // size or timestamp match alone is insufficient for a cache hit.
+    FILE_ID_INFO a{}, b{};
+    return old.h != INVALID_HANDLE_VALUE &&
+           GetFileInformationByHandleEx(h, FileIdInfo, &a, sizeof(a)) &&
+           GetFileInformationByHandleEx(old.h, FileIdInfo, &b, sizeof(b)) &&
+           a.VolumeSerialNumber == b.VolumeSerialNumber &&
+           std::memcmp(&a.FileId, &b.FileId, sizeof(a.FileId)) == 0;
+  }
+};
+
+using ModelInputs = std::array<ModelInput, 3>;
+
+Hash fingerprint(const Model& model, ModelInputs& inputs, const ModelInputs* previous,
+                 uint64_t& bytes_read) {
   Sha256 sha;
   sha.field("TJ-KV-GGUF");
   sha.field(version);
@@ -255,7 +272,16 @@ Hash fingerprint(const Model& model, Handle (&inputs)[3]) {
     auto left = f.bytes();
     if (!left || left == UINT64_MAX) throw std::runtime_error("invalid model size");
     sha.field(left);
-    Sha256 digest;
+    const bool need_whole = path == &model.gguf && model.hash_base_for_patches;
+    const auto* old = previous ? &(*previous)[i-1] : nullptr;
+    if (old && path != &model.patch && (!need_whole || old->whole) && f.same_file(*old)) {
+      f.digest = old->digest;
+      f.whole = old->whole;
+      sha.field(f.digest);
+      continue;
+    }
+    bytes_read += left;
+    Sha256 digest, whole;
     if (path != &model.patch && left > chunk) {
       // Large model files use an ordered list of SHA-256 leaves. Every
       // tensor byte participates, independent of path, timestamp or CPU.
@@ -263,7 +289,11 @@ Hash fingerprint(const Model& model, Handle (&inputs)[3]) {
       auto read = [&](Block& b) {
         b.n = std::min<uint64_t>(left, chunk);
         left -= b.n;
-        return f.read(b.data.get(), b.n);
+        if (!f.read(b.data.get(), b.n)) return false;
+        // GLMDLT01 needs the ordinary SHA-256 of the base. Feed it in
+        // file order before dispatching the independent KV leaf hashes.
+        if (need_whole) whole.add(b.data.get(), b.n);
+        return true;
       };
       if (!read_blocks(leaves.size(), chunk, read, [&](const Block& b) noexcept {
         Sha256 leaf;
@@ -272,6 +302,7 @@ Hash fingerprint(const Model& model, Handle (&inputs)[3]) {
         return true;
       })) throw std::runtime_error("cannot fingerprint model input");
       digest.add(leaves.data(), leaves.size() * sizeof(Hash));
+      if (need_whole) f.whole = whole.finish();
     } else {
       auto block = std::make_unique_for_overwrite<uint8_t[]>(std::min<uint64_t>(left, chunk));
       while (left) {
@@ -281,7 +312,9 @@ Hash fingerprint(const Model& model, Handle (&inputs)[3]) {
         left -= n;
       }
     }
-    sha.field(digest.finish());
+    f.digest = digest.finish();
+    if (need_whole && !f.whole) f.whole = f.digest; // Single chunk.
+    sha.field(f.digest);
   }
   return sha.finish();
 }
@@ -525,7 +558,7 @@ bool read_tip(const fs::path& path, const Tip& tip, const int* ids,
 struct Store {
   fs::path root;
   uint64_t budget = 0;
-  Handle inputs[3];
+  ModelInputs inputs;
   Hash key, live_key;
   std::vector<Tip> tips; // All namespaces count toward the same directory budget.
   fs::file_time_type indexed{};
@@ -792,6 +825,10 @@ void DiskKVCache::drain_io() { worker_.reset(); }
 DiskKVCache::DiskKVCache() : impl_(std::make_unique<disk_kv::Store>()) {}
 DiskKVCache::~DiskKVCache() = default;
 const disk_kv::Hash& DiskKVCache::model_key() const { return impl_->key; }
+const disk_kv::Hash* DiskKVCache::base_sha256() const {
+  const auto& digest = impl_->inputs[0].whole;
+  return digest ? &*digest : nullptr;
+}
 const DiskKVCache::Stats& DiskKVCache::stats() const { return impl_->stats; }
 
 bool DiskKVCache::fits(const PrefixSnapshot& s) const noexcept {
@@ -802,14 +839,16 @@ bool DiskKVCache::fits(const PrefixSnapshot& s) const noexcept {
 }
 
 std::unique_ptr<DiskKVCache> DiskKVCache::open(const std::string& directory, int mib,
-                                              const disk_kv::Model& model) noexcept {
+                                              const disk_kv::Model& model,
+                                              const DiskKVCache* previous) noexcept {
   if (directory.empty() || mib <= 0) return {};
   try {
     auto cache = std::unique_ptr<DiskKVCache>(new DiskKVCache);
     auto& c = *cache->impl_;
     c.root = std::filesystem::absolute(directory);
     c.budget = uint64_t(mib) << 20;
-    c.key = disk_kv::fingerprint(model, c.inputs);
+    c.key = disk_kv::fingerprint(model, c.inputs, previous ? &previous->impl_->inputs : nullptr,
+                                 c.stats.fingerprint_bytes);
     disk_kv::Sha256 live;
     live.field("TJ-KV-LIVE");
     live.field(c.key);

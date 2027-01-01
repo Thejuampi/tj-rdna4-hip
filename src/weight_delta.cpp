@@ -82,7 +82,8 @@ static_assert(sizeof(Header) == 56 && sizeof(Record) == 48);
 
 } // namespace
 
-WeightDeltaFile read_weight_delta(const std::string& path, const std::string& base_path) {
+WeightDeltaFile read_weight_delta(const std::string& path, const std::string& base_path,
+                                  const Digest* pinned_base_sha256) {
   std::ifstream f(path, std::ios::binary | std::ios::ate);
   check(f.good(), "cannot open sidecar");
   const auto length = f.tellg();
@@ -138,7 +139,8 @@ WeightDeltaFile read_weight_delta(const std::string& path, const std::string& ba
     pos += values * 2;
   }
   check(pos == out.payload.size(), "unexpected trailing data");
-  check(file_digest(base_path) == h.base_hash, "wrong Base GGUF (SHA-256 mismatch)");
+  check((pinned_base_sha256 ? *pinned_base_sha256 : file_digest(base_path)) == h.base_hash,
+        "wrong Base GGUF (SHA-256 mismatch)");
   return out;
 }
 

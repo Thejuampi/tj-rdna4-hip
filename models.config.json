@@ -1,5 +1,8 @@
 {
-  "default_model": "glimmer 1.5",
+  "default_model": "glimmer obliterated 1.5 ultra",
+  "sampling": {
+    "reasoning_effort": "xhigh"
+  },
   "models": [
     {
       "id": "glimmer 1.5",
@@ -15,6 +18,14 @@
       "draft": "G:\\models\\Muse-Glimmer-1.5-30B-GGUF\\dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf",
       "max_ctx": 294912,
       "max_output_tokens": 32768
+    },
+    {
+      "id": "glimmer obliterated 1.5 ultra",
+      "model": "G:\\models\\Muse-Glimmer-1.5-30B-GGUF\\Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf",
+      "weight_delta": "patches/glimmer-1.5-svd-ultra-v3.patch",
+      "draft": "G:\\models\\Muse-Glimmer-1.5-30B-GGUF\\dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf",
+      "max_ctx": 294912,
+      "max_output_tokens": 65536
     }
   ]
 }

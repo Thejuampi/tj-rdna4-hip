@@ -29,6 +29,7 @@ struct WeightDeltaFile {
 };
 
 // Entirely CPU-side. Throws before any device allocation on invalid input.
-WeightDeltaFile read_weight_delta(const std::string& path, const std::string& base_path);
+WeightDeltaFile read_weight_delta(const std::string& path, const std::string& base_path,
+                                  const std::array<uint8_t, 32>* pinned_base_sha256 = nullptr);
 
 } // namespace rdna4

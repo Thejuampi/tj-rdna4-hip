@@ -46,6 +46,7 @@ struct Replay {
   bool forcing_loop = false;
   int recovery_rounds = 0, gathers = 0;
   bool draft_batch = false, tree_graph = false;
+  bool weak_draft = false;
   int step(int row) const {
     const auto* v = reinterpret_cast<const VerifyPosition*>(engine->d_pos_);
     return next + (tree_graph ? v->depth[row] : row);
@@ -68,7 +69,7 @@ struct Replay {
       std::fill_n(raw, VOCAB, -100.f);
       const int logical = verify ? step(r) : next+r;
       for (int j = 0; j < 251; ++j) raw[id(logical, j)] = score(j);
-      e.d_pick_ids_[r] = id(next+r, 0);
+      e.d_pick_ids_[r] = id(logical, 0);
     }
     return hipSuccess;
   }
@@ -198,7 +199,8 @@ void DFlashDraft::propose(Engine& e, int anchor, int pos, int* ids) {
   CHECK(replay.oracle.at(at) == anchor);
   replay.draft_batch = e.cfg_.spec_sample == SpecSample::Reject && !e.cfg_.draft_path.empty();
   constexpr int matches[] = {5, 15, 0, 3};
-  const int n = matches[replay.proposals++ % 4];
+  const int n = replay.weak_draft ? 0 : matches[replay.proposals % 4];
+  ++replay.proposals;
   for (int r = 0; r < 15; ++r) {
     const int target = at + r + 1 < int(replay.oracle.size()) ? replay.oracle[at+r+1] : 0;
     ids[r] = r == n ? target + 1 : target;
@@ -212,6 +214,7 @@ struct Case {
   int published = 0;
   bool wrapped = false;
   bool unbounded = false;
+  bool weak_draft = false;
 };
 
 void compare(Case test) {
@@ -246,8 +249,9 @@ void compare(Case test) {
                  .presence=test.penalty ? 0.29 : 0.0, .seed=101, .has_seed=true};
   const IDs allowed = test.stop ? IDs{STOP_EOT} : IDs{253, 254};
   const IDs repeat{7};
-  if (test.cancel || test.stop || test.loop) req.allowed_fn = [&](const IDs& ids) -> const IDs* {
+  if (test.cancel || test.stop || test.loop || test.weak_draft) req.allowed_fn = [&](const IDs& ids) -> const IDs* {
     if (replay.forcing_loop) return &repeat;
+    if (test.weak_draft) return ids.size() == 6 ? &allowed : nullptr;
     return !test.loop && ids.size() == 3 ? &allowed : nullptr;
   };
   int emitted = 0;
@@ -264,7 +268,7 @@ void compare(Case test) {
     replay.injected = e.pos();
     emitted = int(keep);
   };
-  auto run = [&](bool use_spec, bool sample, const IDs& expected, bool tree = false) {
+  auto run = [&](bool use_spec, bool sample, const IDs& expected, bool tree = false, bool weak = false) {
     e.reset();
     e.cfg_.use_spec = use_spec;
     e.weights_.is_gguf = tree;
@@ -275,6 +279,7 @@ void compare(Case test) {
     e.cfg_.spec_sample = tree ? SpecSample::Reject : sample ? SpecSample::Wmma : SpecSample::Off;
     emitted = 0;
     replay = {&e, expected, {}};
+    replay.weak_draft = weak;
     replay.prompt = int(req.prompt_ids.size());
     replay.forcing_loop = test.loop;
     auto result = e.generate(req);
@@ -289,6 +294,18 @@ void compare(Case test) {
   const auto baseline = run(false, true, {});
   CHECK(!replay.verifies && !replay.proposals && !baseline.spec_accepted);
   CHECK(!baseline.dflash_rounds && !baseline.dflash_accepted);
+  if (test.weak_draft) {
+    const auto linear = run(true, false, baseline.out_ids, false, true);
+    CHECK(linear.out_ids == baseline.out_ids && !linear.greedy_tree_rounds && !replay.compact);
+    const auto adaptive = run(true, true, baseline.out_ids, true, true);
+    CHECK(adaptive.out_ids == baseline.out_ids && adaptive.out_ids[6] >= 253);
+    CHECK(adaptive.greedy_tree_rounds > 0 && adaptive.greedy_tree_rounds == replay.compact);
+    CHECK(adaptive.greedy_tree_rounds < adaptive.dflash_rounds && replay.gathers > 0);
+    CHECK(!replay.full && adaptive.dflash_accepted > linear.dflash_accepted);
+    const auto strong = run(true, true, baseline.out_ids, true);
+    CHECK(strong.out_ids == baseline.out_ids && !strong.greedy_tree_rounds && !replay.compact);
+    return;
+  }
   const auto off = run(true, false, baseline.out_ids);
   CHECK(off.out_ids == baseline.out_ids && !replay.compact && !replay.full);
   CHECK(test.greedy && !test.penalty ? replay.verifies > 0 : !replay.verifies && !replay.proposals);
@@ -345,11 +362,12 @@ int main() {
     compare({.cancel=true});
     compare({.stop=true});
     compare({.greedy=true});
+    compare({.greedy=true, .wrapped=true, .weak_draft=true});
     compare({.loop=true});
     compare({.loop=true, .published=7});
     compare({.loop=true, .published=36});
     compare({.cancel=true, .wrapped=true});
-    std::puts("PASS 14 Engine::generate CPU cases including 12 tree replays, modes, masks, stops, mixed input, published rewind, KV and injection");
+    std::puts("PASS Engine::generate CPU replay including adaptive greedy trees, sampled trees, masks, stops, mixed input, published rewind, KV and injection");
     return 0;
   } catch (const std::exception& error) {
     std::fprintf(stderr, "FAIL %s\n", error.what());

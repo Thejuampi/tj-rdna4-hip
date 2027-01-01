@@ -43,6 +43,7 @@ struct EngineConfig {
   int kv_cache_mib = 8192;
   bool conditional_tree = true; // conditional Tree16 scoring in --spec-sample=reject
   int max_slots = 1;
+  bool hash_base_for_patches = false;
 };
 
 class Engine {

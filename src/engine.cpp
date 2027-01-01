@@ -258,7 +258,8 @@ struct Engine::DeviceDelta {
 bool Engine::load_weight_delta(std::string* err) {
   try {
     if (!weights_.is_gguf) throw std::runtime_error("weight deltas require the Base GGUF");
-    auto host = read_weight_delta(cfg_.weight_delta_path, cfg_.model_dir);
+    auto host = read_weight_delta(cfg_.weight_delta_path, cfg_.model_dir,
+                                  disk_cache_ ? disk_cache_->base_sha256() : nullptr);
     auto dev = std::make_unique<DeviceDelta>();
     dev->slots = host.slots;
     dev->residual = host.residual;
@@ -287,8 +288,20 @@ bool Engine::swap_weight_delta(const std::string& new_delta_path, bool new_use_s
   try {
     const double t0 = now_ms();
     if (!weights_.is_gguf) throw std::runtime_error("weight deltas require the Base GGUF");
+    // Pin the incoming patch before reading it. The outgoing namespace
+    // remains live until its last archive has completed.
+    std::unique_ptr<DiskKVCache> next_cache;
+    if (!cfg_.kv_cache_dir.empty() && cfg_.kv_cache_mib > 0 && !cfg_.strict_memory &&
+        cfg_.max_t == PAGE_TOKENS) {
+      disk_kv::Model inputs{cfg_.model_dir, new_delta_path, cfg_.draft_path};
+      inputs.hash_base_for_patches = cfg_.hash_base_for_patches;
+      next_cache = DiskKVCache::open(cfg_.kv_cache_dir, cfg_.kv_cache_mib, inputs, disk_cache_.get());
+    }
+    const double t_cache = now_ms();
     std::optional<WeightDeltaFile> host;
-    if (!new_delta_path.empty()) host = read_weight_delta(new_delta_path, cfg_.model_dir);
+    if (!new_delta_path.empty())
+      host = read_weight_delta(new_delta_path, cfg_.model_dir, next_cache ? next_cache->base_sha256() : nullptr);
+    const double t_patch = now_ms();
 
     if (batch_) {
       batch_->drain();
@@ -301,6 +314,7 @@ bool Engine::swap_weight_delta(const std::string& new_delta_path, bool new_use_s
       archive_prefix(true);
       disk_cache_.reset();
     }
+    const double t_archive = now_ms();
     if (stream_) CK_HIP(hipStreamSynchronize(stream_));
     destroy_graphs();
     graphs_warmed_ = false;
@@ -331,14 +345,13 @@ bool Engine::swap_weight_delta(const std::string& new_delta_path, bool new_use_s
       delta_ = std::move(dev);
     }
 
-    if (!cfg_.kv_cache_dir.empty() && cfg_.kv_cache_mib > 0 && !cfg_.strict_memory &&
-        cfg_.max_t == PAGE_TOKENS) {
-      disk_cache_ = DiskKVCache::open(cfg_.kv_cache_dir, cfg_.kv_cache_mib,
-                                      {cfg_.model_dir, cfg_.weight_delta_path, cfg_.draft_path});
-    }
+    disk_cache_ = std::move(next_cache);
     if (cfg_.max_slots == 2) init_batch();
-    std::printf("[WEIGHT-DELTA] hot-swapped -> %s in %.1f ms (0 base reload)\n",
-                new_delta_path.empty() ? "base (no delta)" : new_delta_path.c_str(), now_ms() - t0);
+    std::printf("[WEIGHT-DELTA] hot-swapped -> %s in %.1f ms (0 base reload) "
+                "cache=%.1fms patch=%.1fms archive=%.1fms fingerprint_bytes=%llu\n",
+                new_delta_path.empty() ? "base (no delta)" : new_delta_path.c_str(), now_ms() - t0,
+                t_cache - t0, t_patch - t_cache, t_archive - t_patch,
+                static_cast<unsigned long long>(disk_cache_ ? disk_cache_->stats().fingerprint_bytes : 0));
     std::fflush(stdout);
     return true;
   } catch (const std::exception& e) {
@@ -381,8 +394,9 @@ bool Engine::init(const EngineConfig& cfg, std::string* err) {
 bool Engine::init_resources(std::string* err) {
   if (!cfg_.kv_cache_dir.empty() && cfg_.kv_cache_mib > 0 && !cfg_.strict_memory &&
       cfg_.max_t == PAGE_TOKENS) {
-    disk_cache_ = DiskKVCache::open(cfg_.kv_cache_dir, cfg_.kv_cache_mib,
-                                   {cfg_.model_dir, cfg_.weight_delta_path, cfg_.draft_path});
+    disk_kv::Model inputs{cfg_.model_dir, cfg_.weight_delta_path, cfg_.draft_path};
+    inputs.hash_base_for_patches = cfg_.hash_base_for_patches;
+    disk_cache_ = DiskKVCache::open(cfg_.kv_cache_dir, cfg_.kv_cache_mib, inputs);
   }
   CK_HIP(hipInit(0));
   CK_HIP(hipSetDevice(0));
@@ -2589,6 +2603,9 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
   const bool sampled_spec = use_spec && cfg_.spec_sample != SpecSample::Off;
   const bool reject = sampled_spec && cfg_.spec_sample == SpecSample::Reject && req.sampler.temp > 0;
   const bool tree_mode = reject && weights_.is_gguf && !cfg_.draft_path.empty() && !req.sampler.has_penalties();
+  const bool greedy_trees = !sampler_active && cfg_.spec_sample == SpecSample::Reject &&
+                            weights_.is_gguf && !cfg_.draft_path.empty();
+  GreedyTreePolicy greedy_policy;
   auto tree_option = [tree_mode](const char* name) {
     char* value = nullptr;
     if (tree_mode) _dupenv_s(&value, nullptr, name);
@@ -2743,6 +2760,7 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
       // Lazily rebuild with only the kept tokens if speculation resumes.
       route_tokens = std::min(route_tokens, keep);
       indexed = 0;
+      greedy_policy = {};
       // During sampled recovery inject each committed row, but let the
       // gate propose only after the entire draft window is resident again.
       if (!live_cache && !sampled_spec && !draft_writes_.retains(pos_, WIN, draft_ring)) draft_disabled = true;
@@ -2822,7 +2840,8 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
       if (branch && (route == DraftRoute::None || (candidate.route == DraftRoute::Suffix && candidate.match < 6)))
         route = DraftRoute::DFlash;
       SampleTree tree;
-      const bool use_tree = branch && route == DraftRoute::DFlash;
+      const bool try_greedy_tree = greedy_trees && !sampling && greedy_policy.use_tree();
+      bool use_tree = (branch || try_greedy_tree) && route == DraftRoute::DFlash;
       double proposal_ms = 0;
       if (route == DraftRoute::DFlash) {
         candidate = {};
@@ -2841,19 +2860,21 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
           else if (seq->gpu) seq->gpu->propose(seq->device, anchor, pos_, candidate.ids.data());
           else draft_->propose(*this, anchor, pos_, candidate.ids.data());
         } else draft_->propose(*this, anchor, pos_, candidate.ids.data());
-        if (use_tree) {
-          const auto& batch = (Batch && seq->proposed) ? seq->top : *read_top128();
-          if (trace_path) trace.emplace_back(pos_, rem, int(route_tokens), 0, start, batch);
-          if (conditional)
-            TreePolicy::build(tree, batch, anchor, pos_, {req.sampler, indexed ? &suffix : nullptr, rem});
-          else tree.build(batch, anchor, pos_, req.sampler.temp);
-        }
         if (allow_wide && indexed) {
           suffix.extend_dflash(candidate);
           // A suffix from a multimodal prompt may reach an image placeholder.
           auto end = std::find_if(candidate.ids.begin() + 15, candidate.ids.begin() + candidate.size,
                                   [](int id) { return id < 0 || id >= VOCAB; });
           candidate.size = int(end - candidate.ids.begin());
+          // Keep long DFlash + suffix continuations on the linear verifier.
+          if (candidate.size > 15) use_tree = false;
+        }
+        if (use_tree) {
+          const auto& batch = (Batch && seq->proposed) ? seq->top : *read_top128();
+          if (trace_path) trace.emplace_back(pos_, rem, int(route_tokens), 0, start, batch);
+          if (conditional || !sampling)
+            TreePolicy::build(tree, batch, anchor, pos_, {req.sampler, indexed ? &suffix : nullptr, rem});
+          else tree.build(batch, anchor, pos_, req.sampler.temp);
         }
         proposal_ms = now_ms() - start;
         // propose() writes the draft ring even if the gate declines verification.
@@ -2908,6 +2929,9 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
           else full = (Batch || reject) ? read_single(0) : read_logit_rows(0, 16);
         } else if (width == 32) {
           verify32(ids, pos_, picks);
+        } else if (use_tree) {
+          submit_verify(ids, pos_, 16, &tree.layout);
+          read_verify(16, picks, nullptr);
         } else {
           verify16(ids, pos_, picks);
         }
@@ -2961,6 +2985,14 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
         gate.observe_verify(candidate, committed, paired ? 0.0 : verify_ms + sample_ms + (now_ms() - inject),
                             Batch && seq->proposed ? 0.0 : proposal_ms);
         if (!sampling) {
+          // Tree rows are in score order. Mirror the GPU gather in the
+          // host history, including the old anchor but not the new one.
+          if (use_tree) {
+            std::copy_n(res.out_ids.end() - committed - 1, committed, ids);
+            ++res.greedy_tree_rounds;
+          }
+          if (greedy_trees && (candidate.route == DraftRoute::DFlash || committed > 2))
+            greedy_policy.observe(committed);
           resident_ids_.insert(resident_ids_.end(), ids, ids + committed);
           if (mixed) {
             for (int j = 0; j < committed; ++j) append_history(ids[j]);

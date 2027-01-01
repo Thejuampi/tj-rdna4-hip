@@ -8,6 +8,7 @@ struct Oracle {
   PairInput input{};
   int pairs = 0, proposals = 0, gathers = 0, invalidations = 0, neural = 0;
   int stops[2]{};
+  int weak_lane = -1;
   int commit[2]{}, offset[2]{}, fail_lane = -1;
   topk::Batch scores{};
 } oracle;
@@ -37,11 +38,23 @@ void BatchGpu::propose(const SlotDeviceView&, int, int, int* out) {
 }
 bool BatchGpu::propose_pair(const PairInput& input, int out[2][15]) {
   for (int i : {0,1}) propose(input.slots[i],input.ids[i*16],input.positions[i].pos,out[i]);
+  if (oracle.weak_lane >= 0) {
+    const int peer = 1-oracle.weak_lane;
+    for (int& token : out[peer]) token += input.positions[peer].pos - 250;
+  }
   ++oracle.proposals;
   return true;
 }
 void BatchGpu::read_picks(int* out) {
   for (int i=0;i<32;++i) out[i] = i%16 + 2;
+  if (oracle.weak_lane >= 0) {
+    const int lane = oracle.weak_lane;
+    for (int i=0;i<16;++i) out[16*(1-lane)+i] += oracle.input.positions[1-lane].pos - 250;
+    // Miss the linear draft in this lane. On its fourth round take
+    // a sibling in the greedy tree, then stop on the verified child.
+    for (int i=0; i<16; ++i)
+      out[16*lane+i] = i ? STOP_EOM : oracle.input.positions[lane].pos - 250 + 20;
+  }
   for (int i : {0,1}) if (oracle.stops[i]) out[16*i+oracle.stops[i]-1] = STOP_EOM;
 }
 void BatchGpu::read_top128(int first, topk::Batch& out) {
@@ -249,6 +262,32 @@ void all_commits() {
   oracle.fail_lane = -1;
   CHECK(fault.completed.size() == 2 && !fault.completed[0].failure && fault.completed[1].failure);
   CHECK(f.b->slots[0].pos == prompt[0]+16 && f.b->slots[1].resident.empty());
+}
+
+void greedy_pair() {
+  for (int weak : {0, 1}) {
+    Owner f;
+    oracle.weak_lane = weak;
+    for (auto& row : oracle.scores.row)
+      for (int j=0;j<128;++j) row.store(j,{j<2 ? 10.f-j*0.01f : -float(j), 22+j});
+    const int before = oracle.gathers;
+    for (int i : {0,1}) f.prefill(i,f.req(250,90));
+    for (int step=0;step<4;++step) {
+      auto result = f.step();
+      CHECK(result.kind == StepKind::PairedVerify);
+      CHECK(oracle.input.tree_mask == (step == 3 ? 1<<weak : 0));
+      if (step < 3) CHECK(result.completed.empty());
+      else {
+        CHECK(result.completed.size() == 1 && oracle.gathers == before+1);
+        const auto& gen = result.completed[0].result;
+        CHECK(gen.greedy_tree_rounds == 1 && gen.out_ids == IDs({1,20,21,22,23,STOP_EOM}));
+        auto& slot = f.b->slots[weak];
+        CHECK(slot.pos == 255 && oracle.commit[weak] == 2);
+        CHECK(std::equal(gen.out_ids.begin(),gen.out_ids.end()-1,slot.resident.begin()+250));
+      }
+    }
+    oracle.weak_lane = -1;
+  }
 }
 
 void mixed_rng() {
@@ -1106,6 +1145,7 @@ int main() {
     hot_turns(true);
     std::puts("PASS solo and paired-to-solo: cached 313, 0 graph recaptures, 0 RAM restores (drained control: 256, 3, 1)");
     mixed_rng();
+    greedy_pair();
     lifecycle();
     pressure_and_pins();
     launch_recovery();

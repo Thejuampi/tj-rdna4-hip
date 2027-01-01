@@ -27,6 +27,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -991,12 +992,17 @@ int CommandLine::run() {
   };
 
   auto& registry = app.registry;
+  std::unordered_set<std::string> patched_bases;
+  if (serve_mode) for (const auto& m : registry.models())
+    if (!m.weight_delta_path.empty()) patched_bases.insert(m.model_path);
   if (!image_paths.empty()) images = read_images(image_paths, registry.default_model());
   rdna4::ModelManager manager(
       std::move(registry),
       [&](const rdna4::ModelEntryConfig& model, std::string& error) -> std::unique_ptr<rdna4::ModelSession> {
         auto session = std::make_unique<EngineSession>();
-        if (!session->init(cfg, model, need_tokenizer, error)) return nullptr;
+        auto config = cfg;
+        config.hash_base_for_patches = patched_bases.contains(model.model_path);
+        if (!session->init(config, model, need_tokenizer, error)) return nullptr;
         return session;
       },
       [&](rdna4::ModelSession& session, const rdna4::ModelEntryConfig& from,

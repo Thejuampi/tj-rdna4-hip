@@ -24,6 +24,7 @@ inline constexpr size_t draft_layers = 5, draft_words = 2304ull * 1024;
 struct Model {
   std::string gguf, patch, draft;
   std::string kv_mode = "q8-f16sc-vt/slide-f16/draft-2304";
+  bool hash_base_for_patches = false;
 };
 } // namespace disk_kv
 
@@ -46,14 +47,17 @@ struct PrefixSnapshot {
 class DiskKVCache {
 public:
   struct Stats {
+    uint64_t fingerprint_bytes = 0;
     uint64_t pages_written = 0, page_bytes_written = 0;
     uint64_t tips_written = 0, tip_bytes_written = 0;
     uint64_t evictions = 0, pages_collected = 0;
   };
   static std::unique_ptr<DiskKVCache> open(const std::string& directory, int mib,
-                                           const disk_kv::Model& model) noexcept;
+                                           const disk_kv::Model& model,
+                                           const DiskKVCache* previous = nullptr) noexcept;
   ~DiskKVCache();
   const disk_kv::Hash& model_key() const;
+  const disk_kv::Hash* base_sha256() const;
   const Stats& stats() const;
   bool fits(const PrefixSnapshot& snapshot) const noexcept;
   bool save(const PrefixSnapshot& snapshot) noexcept;

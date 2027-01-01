@@ -5,6 +5,19 @@
 
 namespace rdna4 {
 
+// A linear round emits one target token even when the draft misses. Switch
+// shapes only after a cumulative shortfall of three tokens vs two per round.
+// A productive round (including a local copy) pays that shortfall back.
+class GreedyTreePolicy {
+  int deficit_ = 0;
+  static constexpr int threshold = 3;
+public:
+  bool use_tree() const { return deficit_ == threshold; }
+  void observe(int committed) {
+    deficit_ = std::clamp(deficit_ + 2 - committed, 0, threshold);
+  }
+};
+
 struct TreePolicyContext {
   const SamplerParams& sampling;
   const SuffixDraft* suffix;

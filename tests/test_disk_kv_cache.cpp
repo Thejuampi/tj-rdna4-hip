@@ -323,17 +323,14 @@ struct Suite {
     exact(s, other->load(prompt(s), 0, false));
     other.reset();
     flip(same.gguf, 3000000);
-    auto v1 = model, ffn = model, fp16 = model, d = model, d2 = model;
+    auto v1 = model, ultra = model, fp16 = model, d = model, d2 = model;
     v1.patch = (repo / "patches/glimmer-1.5-svd-unit-v1.patch").string();
-    ffn.patch = (repo / "patches/experimental/glimmer-1.5-svd-ultra-ffn146.patch").string();
-    // Clean worktrees ship two distinct patches. The experimental patch
-    // is local-only, so use the tracked second identity when absent.
-    if (!fs::exists(ffn.patch)) ffn.patch = (repo / "patches/glimmer-1.5-thinkingless.patch").string();
+    ultra.patch = (repo / "patches/glimmer-1.5-svd-ultra-v3.patch").string();
     fp16.kv_mode = "fp16";
     d.draft = (root / "draft.gguf").string();
     d2.draft = (root / "draft2.gguf").string();
     std::set<disk_kv::Hash> keys{base->model_key()};
-    for (auto m : {v1, ffn, same, fp16, d, d2}) {
+    for (auto m : {v1, ultra, same, fp16, d, d2}) {
       auto cache = DiskKVCache::open(dir.string(), 1024, m);
       CHECK(cache && keys.insert(cache->model_key()).second);
       miss(cache->load(prompt(s), 0, false));
@@ -347,6 +344,52 @@ struct Suite {
     CHECK(tight->stats().evictions == 6 && tight->stats().pages_collected == 6);
     exact(s, tight->load(prompt(s), 0, false));
     std::printf("Isolation: 7 namespaces, 7 page files, 7 tips, renamed identical GGUF hit\n");
+  }
+  void patch_switch() const {
+    const auto dir = (root / "switch").string();
+    auto m = model;
+    m.hash_base_for_patches = true;
+    m.draft = (root / "draft.gguf").string();
+    auto base = DiskKVCache::open(dir, 512, m);
+    CHECK(base && base->stats().fingerprint_bytes == fs::file_size(m.gguf) + fs::file_size(m.draft));
+    const auto base_key = base->model_key();
+    CHECK(base->base_sha256() && hex(*base->base_sha256()) ==
+          "5fd77a8410c9f4ffac0762a7817bd85ed5f911f2837ebed4843a40e868b6141a");
+    auto s = sample(1, 0, true);
+    CHECK(base->save(s));
+    m.patch = (root / "switch.patch").string();
+    put(m.patch, "patch A");
+    auto patched = DiskKVCache::open(dir, 512, m, base.get());
+    CHECK(patched && patched->stats().fingerprint_bytes == 7 && patched->model_key() != base_key);
+    const auto patch_key = patched->model_key();
+    CHECK(patched->base_sha256() && *patched->base_sha256() == *base->base_sha256());
+    miss(patched->load(prompt(s), 0, true));
+    CHECK(patched->save(s));
+    base.reset();
+    m.hash_base_for_patches = false;
+    auto cold = DiskKVCache::open(dir, 512, m);
+    CHECK(cold && !cold->base_sha256());
+    CHECK(cold && cold->model_key() == patch_key);
+    exact(s, cold->load(prompt(s), 0, true));
+    cold.reset();
+    auto clean = m;
+    clean.patch.clear();
+    base = DiskKVCache::open(dir, 512, clean, patched.get());
+    CHECK(base && base->model_key() == base_key && !base->stats().fingerprint_bytes);
+    patched.reset();
+    exact(s, base->load(prompt(s), 0, true));
+    const auto stamp = fs::last_write_time(m.patch);
+    put(m.patch, "patch B");
+    fs::last_write_time(m.patch, stamp);
+    patched = DiskKVCache::open(dir, 512, m, base.get());
+    CHECK(patched && patched->model_key() != patch_key);
+    miss(patched->load(prompt(s), 0, true));
+    clean.draft = (root / "draft2.gguf").string();
+    auto different = DiskKVCache::open(dir, 512, clean, base.get());
+    CHECK(different && different->stats().fingerprint_bytes == fs::file_size(clean.draft));
+    CHECK(different->model_key() != base_key);
+    miss(different->load(prompt(s), 0, true));
+    std::puts("PASS patch switch with pinned GGUF and draft, cold parity, isolation and replacement");
   }
   void draft_migration() const {
     const auto dir = root / "migration";
@@ -521,10 +564,11 @@ int main(int argc, char** argv) {
     t.shed_draft();
     t.dedup();
     t.isolation(argv[2]);
+    t.patch_switch();
     t.draft_migration();
     t.corrupt();
     t.quota();
-    std::puts("Disk KV: 9 suites passed");
+    std::puts("Disk KV: 10 suites passed");
     if (argc == 5) t.timing(argv[3], argv[4]);
     return 0;
   } catch (const std::exception& e) {

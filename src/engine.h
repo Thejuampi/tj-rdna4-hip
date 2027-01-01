@@ -118,6 +118,8 @@ public:
   hipStream_t stream() const { return stream_; }
   hipModule_t module() const { return mod_; }
   const ModelWeights& weights() const { return weights_; }
+  void park_for_vision(size_t bytes);
+  void restore_after_vision() { if (!weights_.parked.empty()) weights_.restore(); }
   const EngineConfig& config() const { return cfg_; }
   KVPool& kv() { return kv_; }
   float* d_logits_batch() const { return d_logits_batch_; }
@@ -273,8 +275,12 @@ private:
   topk::Batch* h_top128_ = nullptr;
   float* h_verify_logits_ = nullptr;
 
-  void prepare_kv(int needed_tokens, bool allow_reload);
-  void check_vram_pressure(int needed_tokens);
+  // Only ordinary text can trade a resident draft for memory headroom.
+  bool can_shed_draft(bool protect_draft) const {
+    return draft_ && !cfg_.strict_memory && !protect_draft;
+  }
+  void prepare_kv(int needed_tokens, bool allow_reload, bool protect_draft);
+  void check_vram_pressure(int needed_tokens, bool protect_draft);
   void shed_draft();
   void maybe_reload_draft();
   void reload_admitted_draft();

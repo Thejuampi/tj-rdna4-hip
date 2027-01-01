@@ -54,7 +54,7 @@ struct Job {
     turn = std::make_unique<ChatTurn>(session, std::move(prompt), input.request,
                                       input.model.context_length, input.limit, input.sampler, events());
     demand = turn->demand();
-    demand.exclusive |= input.model.has_projector || !input.images.empty();
+    demand.exclusive |= input.model.eager_projector() || !input.images.empty();
   }
 
   void observe(GenRequest& req) {
@@ -244,7 +244,7 @@ struct BatchScheduler::Impl {
   // prevent smaller jobs from repeatedly backfilling ahead of that head.
   bool admit(const ModelLease& model, BatchBackend& backend) {
     auto& job = *queue.front();
-    if (busy() && (job.wait_for_drain || job.input.model.has_projector ||
+    if (busy() && (job.wait_for_drain || job.input.model.eager_projector() ||
                    !job.input.images.empty() || model.session().has_projector())) return false;
     try {
       if (!job.turn) {

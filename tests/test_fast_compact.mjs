@@ -338,6 +338,34 @@ test("actual HIP renderer and tokenizer preserve the hot prefix for user, tool a
 	}
 });
 
+test("Ultra xhigh text keeps the exact Pi prefix and fast compact with image input advertised", async t => {
+	const { manager, firstKept } = fixture("tool");
+	const ultra = { ...model, id: "glimmer obliterated 1.5 ultra" };
+	const capable = { ...ultra, input: ["text", "image"] };
+	const ctx = context(manager, { model: capable });
+	const messages = convertToLlm(manager.buildSessionProjection().messages);
+	const payload = m => liveBody(manager, {
+		model: m.id, messages: convertMessages(m, { messages }, {}), reasoning_effort: "xhigh",
+	});
+	const body = payload(capable);
+	assert.deepEqual(body, payload(ultra));
+	const [old] = render(body);
+	const input = old.tokens.length;
+	const cached = Math.floor((input - 1) / 256) * 256;
+	const emit = await fast();
+	await warm(emit, body, ctx, input);
+	const requests = mockRequests(t, ({ body: replay }) => {
+		assert.equal(replay.model, ultra.id);
+		assert.equal(replay.reasoning_effort, "xhigh");
+		const [next] = render(replay);
+		assert.ok(prefixLength(old.tokens, next.tokens) >= cached);
+		return success({ input: next.tokens.length, cached });
+	});
+	const result = await emit(before(manager, prepFor(manager, firstKept)), ctx);
+	assert.equal(requests.length, 1);
+	assert.equal(result?.compaction.details.fastCompact.cachedTokens, cached);
+});
+
 test("parses fragmented CRLF, comments, multiline SSE data, usage-only frames and UTF-8", async t => {
 	const { manager, firstKept } = fixture();
 	const ctx = context(manager);

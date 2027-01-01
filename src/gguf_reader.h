@@ -58,6 +58,8 @@ public:
 
   bool open(const std::string& path, std::string* err = nullptr);
   void close();
+  // Best effort. Retain the CPU tensor and leave all mapped pointers valid.
+  void trim_except(const std::string& tensor_name) const;
 
   const GgufTensor* find(const std::string& name) const;
   const GgufTensor& require(const std::string& name) const;

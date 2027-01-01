@@ -295,6 +295,28 @@ void invalid_flags() {
   rejects("--spec-sample", [] { flags({"--spec-sample","WMMA"}); });
 }
 
+void cpu_vision(const Fixture& f) {
+  auto write = [&](std::string_view opts) {
+    f.write(std::string(R"({"models":[{"id":"a","model":"a.gguf","projector":{"path":"v.gguf",)") +
+            std::string(opts) + "}}]}");
+  };
+  write(R"("device":"cpu","on_demand":true,"image_max_tokens":256)");
+  auto app = load_app_config(f.file);
+  const auto& model = app.registry.default_model();
+  CHECK(model.projector && !model.eager_projector());
+  CHECK(model.projector->image_max_tokens == 256 && model.projector->device == ProjectorDevice::CPU);
+  write(R"("device":"cpu")");
+  CHECK(load_app_config(f.file).registry.default_model().eager_projector());
+  write(R"("device":"gpu","image_max_tokens":256,"on_demand":true)");
+  CHECK(!load_app_config(f.file).registry.default_model().eager_projector());
+  write(R"("device":"gpu","on_demand":true)");
+  rejects("on_demand", [&] { load_app_config(f.file); });
+  write(R"("device":"cpu","on_demand":true)");
+  rejects("on_demand", [&] { load_app_config(f.file); });
+  write(R"("device":"cpu","on_demand":1)");
+  rejects("on_demand", [&] { load_app_config(f.file); });
+}
+
 void model_manager_hot_swap() {
   struct DummySession final : ModelSession {
     std::string tag;
@@ -347,16 +369,36 @@ void model_manager_hot_swap() {
   auto l5 = mgr.lease_model("broken", err);
   CHECK(!l5 && err.find("corrupt patch") != std::string::npos && mgr.server_callbacks().active_model().empty());
 }
+void ultra_text_profile(const fs::path& path) {
+  const auto app = load_app_config(path, {}, flags({"--max-slots", "2", "--spec-sample=reject"}));
+  const auto& ultra = app.registry.default_model();
+  const auto* base = app.registry.find("glimmer 1.5");
+  CHECK(base && ultra.id == "glimmer obliterated 1.5 ultra");
+  CHECK(app.sampling.reasoning_effort == "xhigh" && app.sampling.spec_sample == SpecSample::Reject);
+  CHECK(app.server.max_slots == 2 && app.kv_cache.context_cache_mib > 0);
+  CHECK(ultra.use_spec && ultra.use_graphs && !ultra.draft_path.empty());
+  CHECK(ultra.context_length >= 294912 && ultra.max_output_tokens >= 32768);
+  CHECK(!ultra.weight_delta_path.empty() && base->weight_delta_path.empty());
+  CHECK(base->model_path == ultra.model_path && base->tokenizer_path == ultra.tokenizer_path);
+  CHECK(base->draft_path == ultra.draft_path && base->hsaco_path == ultra.hsaco_path);
+  CHECK(base->context_length == ultra.context_length && base->use_graphs == ultra.use_graphs);
+  // The current eager projector forces strict memory, a single slot and a
+  // cold model switch. Keep that mode out of both text profiles.
+  CHECK(!ultra.eager_projector() && !base->eager_projector());
+  std::puts("PASS Ultra xhigh text profile, DFlash and base hot-swap prerequisites");
+}
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
   try {
+    if (argc == 2) ultra_text_profile(argv[1]);
     Fixture f;
     discovery_and_legacy(f);
     precedence(f);
     cache_and_paths(f);
     invalid_json(f);
     invalid_flags();
+    cpu_vision(f);
     model_manager_hot_swap();
     std::puts("PASS CPU config: discovery, legacy files, paths, precedence, hot-swap and validation");
     return 0;

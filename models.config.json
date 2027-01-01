@@ -21,6 +21,15 @@
     },
     {
       "id": "glimmer obliterated 1.5 ultra",
+      "projector": {
+        "path": "G:/models/Muse-Glimmer-1.5-30B-GGUF/mmproj-Muse-Glimmer-1.5-30B-Compact-IQ4_XS.gguf",
+        "device": "gpu",
+        "on_demand": true,
+        "threads": 8,
+        "image_max_tokens": 1702,
+        "max_images": 8,
+        "max_image_pixels": 9000000
+      },
       "model": "G:\\models\\Muse-Glimmer-1.5-30B-GGUF\\Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf",
       "weight_delta": "patches/glimmer-1.5-svd-ultra-v3.patch",
       "draft": "G:\\models\\Muse-Glimmer-1.5-30B-GGUF\\dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf",

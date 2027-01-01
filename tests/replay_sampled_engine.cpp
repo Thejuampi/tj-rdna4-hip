@@ -167,6 +167,8 @@ HostEmbed::HostEmbed() = default;
 HostEmbed::~HostEmbed() = default;
 void HostEmbed::embed_rows(const int* ids, int n, float*) const { replay.inputs.assign(ids, ids + n); }
 bool ModelWeights::load(const std::string&, hipModule_t, bool, std::string*) { CHECK(false); }
+void ModelWeights::offload(size_t) { CHECK(false); }
+void ModelWeights::restore() { CHECK(false); }
 void ModelWeights::free_all() {}
 void KVPool::init(int, int) { CHECK(false); }
 void KVPool::free_all() {}

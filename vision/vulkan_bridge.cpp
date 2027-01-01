@@ -5,6 +5,9 @@
 
 namespace rv {
 namespace {
+std::mutex lease_mutex;
+size_t leases = 0;
+
 bool matches(vk::PhysicalDevice pd, const rv_config &c) {
     vk::PhysicalDeviceIDProperties id{};
     vk::PhysicalDeviceProperties2 props{};
@@ -47,6 +50,33 @@ void measure_flash(ggml_backend_vk_context *ctx, vk_scratch &sizes, ggml_tensor 
     sizes.include({0, use_mask_opt ? mask_opt_size : 0, split_k_size});
 }
 } // namespace
+
+vulkan_lease::vulkan_lease(bool gpu) : enabled(gpu) {
+    if (!enabled) return;
+    std::lock_guard lock(lease_mutex);
+    ++leases;
+}
+
+vulkan_lease::~vulkan_lease() {
+    if (!enabled) return;
+    std::lock_guard lock(lease_mutex);
+    if (--leases || !vk_instance_initialized) return;
+    // The pinned ggml backend normally keeps its devices for process life.
+    // Both the buffer type and the shared staging buffer own the device.
+    // Break these cycles before unloading the private Vulkan translation unit.
+    for (auto &dev : vk_instance.devices) {
+        if (!dev || !dev->device) continue;
+        ggml_vk_destroy_buffer(dev->sync_staging);
+        delete static_cast<ggml_backend_vk_buffer_type_context *>(dev->buffer_type.context);
+        dev->buffer_type.context = nullptr;
+    }
+    for (auto &dev : vk_instance.devices)
+        if (dev && (dev.use_count() != 1 || !dev->device)) return;
+    for (auto &dev : vk_instance.devices) dev.reset();
+    vk_instance.instance.destroy();
+    vk_instance = {};
+    vk_instance_initialized = false;
+}
 
 int vulkan_index(const rv_config &c) {
     require(c.has_adapter_luid == 1 && c.node_mask, RV_ERR_DEVICE, "GPU mode requires adapter LUID and node mask");

@@ -7,6 +7,19 @@
 size_t rv_device_chunk_bytes(ggml_backend_sched_t, int);
 
 namespace rv {
+// Bound the shared staging allocation even for large attention masks. This
+// graph uses synchronous contiguous tensor transfers and no backend splits.
+constexpr size_t transfer_bytes = 1u << 20;
+static void upload(ggml_tensor *t, const void *data, size_t offset, size_t bytes) {
+    for (size_t i = 0; i < bytes; i += transfer_bytes)
+        ggml_backend_tensor_set(t, static_cast<const uint8_t *>(data) + i, offset + i,
+                                std::min(transfer_bytes, bytes - i));
+}
+static void download(const ggml_tensor *t, void *data, size_t offset, size_t bytes) {
+    for (size_t i = 0; i < bytes; i += transfer_bytes)
+        ggml_backend_tensor_get(t, static_cast<uint8_t *>(data) + i, offset + i,
+                                std::min(transfer_bytes, bytes - i));
+}
 void verify_nodes(clip_ctx *, ggml_backend_sched_t, ggml_cgraph *);
 static void clip_log(ggml_log_level level, const char *message, void *) {
     if (level == GGML_LOG_LEVEL_ERROR || level == GGML_LOG_LEVEL_WARN) std::fputs(message, stderr);
@@ -20,7 +33,11 @@ static clip_hparams &checked_limits(clip_hparams &hp) {
     return hp;
 }
 }
+#define ggml_backend_tensor_set rv::upload
+#define ggml_backend_tensor_get rv::download
 #include "clip.inc"
+#undef ggml_backend_tensor_get
+#undef ggml_backend_tensor_set
 
 namespace rv {
 namespace {
@@ -136,7 +153,7 @@ clip_ctx *open_clip(const rv_config &c, rv_info &info, plan &p) {
     ggml_backend_buffer_set_usage(ctx->buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     each_weight(ctx.get(), [&](ggml_tensor *t) {
         t->buffer = ctx->buf.get();
-        if (params.use_gpu) p.upload = std::max<uint64_t>(p.upload, std::min<size_t>(ggml_nbytes(t), 8u << 20));
+        if (params.use_gpu) p.upload = std::max<uint64_t>(p.upload, std::min(ggml_nbytes(t), transfer_bytes));
     });
     loader.init_ctx(*ctx);
     return ctx.release();
@@ -170,6 +187,7 @@ workspace measure(clip_ctx *ctx, const clip_image_f32_batch &batch, uint32_t thr
         }
     }
     if (gpu) {
+        result.staging = std::min<uint64_t>(result.staging, transfer_bytes);
         for (int i = 0; i < g->n_nodes; ++i) {
             auto *node = g->nodes[i];
             if (!ggml_backend_supports_op(ctx->backend, node))

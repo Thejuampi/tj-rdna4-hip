@@ -71,6 +71,14 @@ struct plan {
     workspace peak;
 };
 
+struct vulkan_lease {
+    explicit vulkan_lease(bool enabled);
+    ~vulkan_lease();
+    vulkan_lease(const vulkan_lease &) = delete;
+    vulkan_lease &operator=(const vulkan_lease &) = delete;
+private:
+    bool enabled;
+};
 int vulkan_index(const rv_config &c);
 void verify_vulkan(ggml_backend_t backend, const rv_config &c);
 vk_scratch measure_vulkan(ggml_backend_t backend, ggml_cgraph *graph);

@@ -22,6 +22,7 @@ struct SequenceState {
   int horizon = 0;
   int cold_pages = 0; // Smaller admitted window, usable only after archiving the outgoing prefix.
   bool exclusive = false, cancelled = false, started = false;
+  bool protect_draft = false;
   bool pressure_stop = false, clean_stop = false;
   int pos = 0, last_prompt = 0;
   int immutable_pos = 0; // Published prefill boundary, never advanced by decode.
@@ -212,7 +213,7 @@ class EngineBatchBackend final : public BatchBackend {
     }
     m = trim_and_query_vram(e.stream_);
     if (batch_resident(m, pair)) return true;
-    if (e.draft_ && !e.cfg_.strict_memory) {
+    if (e.can_shed_draft(s.protect_draft)) {
       shed("pressure before launch", m);
       m = trim_and_query_vram(e.stream_);
       if (batch_resident(m, pair)) return true;
@@ -228,9 +229,9 @@ class EngineBatchBackend final : public BatchBackend {
                  static_cast<unsigned long long>(kMaxNonLocalVramBytes), m.dxgi_ok, m.hip_luid_matched, 1);
     return false;
   }
-  bool resident_after_trim(bool pair, const char* reason) {
+  bool resident_after_trim(bool pair, bool protect_draft, const char* reason) {
     if (batch_resident(trim_and_query_vram(e.stream_), pair)) return true;
-    if (pair || !e.draft_ || e.cfg_.strict_memory) return false;
+    if (pair || !e.can_shed_draft(protect_draft)) return false;
     shed(reason);
     return batch_resident(trim_and_query_vram(e.stream_), pair);
   }
@@ -424,7 +425,7 @@ class EngineBatchBackend final : public BatchBackend {
       drop_secondary();
       plan = plan_turn(query_mem_stats(), budget, remaining);
     }
-    if (plan.status != AdmitStatus::Granted && e.draft_ && !e.cfg_.strict_memory) {
+    if (plan.status != AdmitStatus::Granted && e.can_shed_draft(s.protect_draft)) {
       shed("KV extension plan");
       budget.draft = false;
       plan = plan_turn(query_mem_stats(), budget, remaining);
@@ -435,7 +436,7 @@ class EngineBatchBackend final : public BatchBackend {
       try { kv.grow_physical(plan.target); }
       catch (...) { refresh(); trim_default_pool(); throw; }
       refresh();
-      if (!resident_after_trim(pair, "pressure after KV extension"))
+      if (!resident_after_trim(pair, s.protect_draft, "pressure after KV extension"))
         throw std::runtime_error("pressure after KV extension");
     }
     if (!pages.reserve(i, plan.pages)) throw std::logic_error("KV extension unavailable");
@@ -527,8 +528,16 @@ public:
     slots[0].exchange();
   }
 
+  void invalidate_for_vision() override {
+    if (live(0) || live(1) || draining) throw std::logic_error("Decoder busy");
+    std::printf("[VISION] retaining KV pos=%d,%d pages=%d generation=%llu draft=%d\n",
+                slots[0].pos, slots[1].pos, kv.cap_pages, (unsigned long long)kv.generation, e.has_draft());
+    invalidate();
+  }
+
   Admission admit(uint64_t id, const TurnDemand& d) override {
     RecoverHip recover;
+    e.restore_after_vision();
     if (draining) return {AdmitStatus::Rejected, {}, "model draining"};
     for (auto& s : slots) if (live(s.lane) && s.ticket.request_id == id)
       return {AdmitStatus::Rejected, {}, "duplicate active request"};
@@ -554,7 +563,7 @@ public:
           drop_secondary();
         }
         plan = plan_turn(trim_and_query_vram(e.stream_), b, d);
-        if (!pair && plan.status != AdmitStatus::Granted && e.draft_ && !e.cfg_.strict_memory) {
+        if (!pair && plan.status != AdmitStatus::Granted && e.can_shed_draft(d.protect_draft)) {
           shed("KV admission plan");
           b.draft = false;
           plan = plan_turn(query_mem_stats(), b, d);
@@ -591,7 +600,8 @@ public:
       }
       if (!pair) reload_at_boundary();
       refresh();
-      if (!batch_resident(query_mem_stats(), pair) && !resident_after_trim(pair, "pressure after KV allocation"))
+      if (!batch_resident(query_mem_stats(), pair) &&
+          !resident_after_trim(pair, d.protect_draft, "pressure after KV allocation"))
         throw std::runtime_error("pressure after KV allocation");
       if (snap) copy_prefix(s, peer, *snap);
       if (previous > keep) pages.trim(i, keep);
@@ -607,6 +617,7 @@ public:
     s.ticket = {epoch, id, ++serial, uint8_t(i)};
     s.horizon = plan.end;
     s.exclusive = d.exclusive;
+    s.protect_draft = d.protect_draft;
     s.cancelled = s.started = false;
     s.pressure_stop = s.clean_stop = false;
     s.failure = {};
@@ -627,6 +638,9 @@ public:
       throw std::length_error("round exceeds admitted turn");
     RecoverHip recover;
     s.pressure_stop = s.clean_stop = false;
+    // A later round can add an image to an exclusive turn. Never downgrade
+    // the protection when a subsequent round carries only feedback.
+    s.protect_draft |= !req.image_spans.empty();
     // Inserted feedback can cross a page.
     if (!ensure_window(s, int(req.prompt_ids.size())))
       throw std::runtime_error("insufficient WDDM headroom for KV extension");
@@ -795,6 +809,7 @@ public:
     s.pressure_stop = s.clean_stop = false;
     s.horizon = 0;
     s.exclusive = false;
+    s.protect_draft = false;
   }
   void drain() override {
     if (draining) return;

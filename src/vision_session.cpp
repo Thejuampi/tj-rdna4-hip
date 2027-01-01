@@ -6,6 +6,7 @@
 #endif
 #include <windows.h>
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <stdexcept>
 #include <system_error>
@@ -230,5 +231,130 @@ const VisionProbeInfo& VisionSession::info() const noexcept {
 }
 
 bool VisionSession::is_active() const noexcept { return state_ && state_->active; }
+
+bool OnDemandVision::prepare(const Tokenizer& tokenizer, int width, int context, const RenderedPrompt& prompt,
+                             const std::vector<MultimodalImageInput>& images, const Admit& admit,
+                             EncodedPrompt& out, std::string& error, bool& client_error,
+                             VisionDecoder decoder, const Check& check) {
+  out = {};
+  error.clear();
+  client_error = false;
+  auto fail = [&](const char* why, bool client = false) {
+    error = why;
+    client_error = client;
+    return false;
+  };
+  const bool gpu = config_.device == VisionDevice::GPU;
+  if (config_.image_max_tokens <= 0 || width <= 0 || (gpu && (!decoder.has_adapter_luid || !check)))
+    return fail("Invalid on-demand projector or missing GPU identity");
+  if (images.empty() || images.size() != prompt.sites.size() || images.size() > size_t(config_.max_images))
+    return fail("Invalid image count", true);
+
+  VisionSession session;
+  EncodedPrompt result;
+  result.ids.push_back(tokenizer.bos_id());
+  auto append_text = [&](std::string_view text) {
+    if (text.empty()) return;
+    auto ids = tokenizer.encode(std::string(text), false);
+    result.ids.insert(result.ids.end(), ids.begin(), ids.end());
+  };
+  size_t cursor = 0;
+  const std::string_view text = prompt.text;
+  for (size_t i = 0; i < images.size(); ++i) {
+    const auto& site = prompt.sites[i];
+    if (site.image_index != i || site.byte_begin < cursor || site.byte_end <= site.byte_begin ||
+        site.byte_end > text.size()) return fail("Invalid rendered image site", true);
+    append_text(text.substr(cursor, site.byte_begin - cursor));
+    cursor = site.byte_end;
+    const auto& raw = images[i].bytes;
+    auto hit = std::find_if(cache_.begin(), cache_.end(), [&](const Entry& entry) {
+      return entry.chunk.image_spans.front().image->raw_bytes == raw;
+    });
+    EncodedPrompt fresh;
+    const EncodedPrompt* part;
+    if (hit != cache_.end()) {
+      cache_.splice(cache_.begin(), cache_, hit);
+      part = &cache_.front().chunk;
+    } else {
+      if (!session.is_active()) {
+        decoder.input_width = width;
+        decoder.rope_type = RV_ROPE_NEOX;
+        if (!session.probe(config_, decoder, tokenizer, error)) return false;
+        const auto& info = session.info();
+        if (info.projector_name != "muse-glimmer-1.5" || info.required_caps ||
+            info.actual_device != config_.device || bool(info.total_peak.vram_local) != gpu ||
+            (!gpu && info.total_peak.vram_nonlocal))
+          return fail("Expected a Muse Glimmer 1.5 projector on the configured device");
+        // Include the owned embedding and image copies outside DLL workspace.
+        uint64_t extra = std::min<uint64_t>(context, images.size() * config_.image_max_tokens) *
+                         uint64_t(width) * sizeof(float);
+        for (const auto& image : images) extra += image.bytes.size();
+        if (extra > UINT64_MAX - info.total_peak.host_ram) return fail("Vision estimate overflow");
+        auto peak = info.total_peak;
+        peak.host_ram += extra;
+        if (!admit(peak, error) || !session.activate(error)) return false;
+        if (gpu && !check("activated", error)) return false;
+      }
+      const auto input = VisionInputPart::image(raw);
+      VisionPreparedPrompt prepared;
+      if (!session.prepare({&input, 1}, prepared, error)) {
+        client_error = error.starts_with("Vision error " + std::to_string(RV_ERR_INVALID_IMAGE) + " ");
+        return false;
+      }
+      if (result.ids.size() + prepared.rows >= size_t(context)) return fail("context full", true);
+      auto image = std::make_shared<ProjectedImage>();
+      image->width = width;
+      image->raw_bytes = raw;
+      image->digest = 14695981039346656037ull;
+      for (uint8_t byte : raw) image->digest = (image->digest ^ byte) * 1099511628211ull;
+      for (uint32_t j = 0; j < prepared.chunks.size(); ++j) {
+        const auto& c = prepared.chunks[j];
+        if (!c.rows || c.flags || c.position_advance != c.rows) return fail("Invalid vision layout");
+        if (c.kind == VisionChunk::Kind::Text) {
+          if (c.token_ids.size() != c.rows || !std::all_of(c.token_ids.begin(), c.token_ids.end(),
+              [&](int id) { return id >= 0 && id < tokenizer.vocab_size(); }))
+            return fail("Invalid vision delimiter");
+          fresh.ids.insert(fresh.ids.end(), c.token_ids.begin(), c.token_ids.end());
+          continue;
+        }
+        if (c.kind != VisionChunk::Kind::Image || c.image_index ||
+            c.rows > uint32_t(config_.image_max_tokens - image->rows)) return fail("Invalid image rows");
+        std::span<const float> values;
+        if (!session.encode(j, values, error)) return false;
+        if (gpu && !check("encoded", error)) return false;
+        if (values.size() != size_t(c.rows) * width ||
+            !std::all_of(values.begin(), values.end(), [](float x) { return std::isfinite(x); }))
+          return fail("Invalid image embeddings");
+        fresh.image_spans.push_back({uint32_t(fresh.ids.size()), c.rows, uint32_t(image->rows), image});
+        fresh.ids.insert(fresh.ids.end(), c.rows, kImageRow);
+        image->fp32.insert(image->fp32.end(), values.begin(), values.end());
+        image->rows += c.rows;
+      }
+      if (!image->rows) return fail("Missing image rows");
+      session.clear_request();
+      const size_t bytes = raw.size() + image->fp32.capacity() * sizeof(float) + fresh.ids.size() * sizeof(int);
+      constexpr size_t limit = 64ull << 20;
+      if (bytes <= limit) {
+        while (cache_.size() >= 8 || bytes_ + bytes > limit) {
+          bytes_ -= cache_.back().bytes;
+          cache_.pop_back();
+        }
+        cache_.push_front({std::move(fresh), bytes});
+        bytes_ += bytes;
+        part = &cache_.front().chunk;
+      } else part = &fresh;
+    }
+    if (result.ids.size() + part->ids.size() >= size_t(context)) return fail("context full", true);
+    for (auto span : part->image_spans) {
+      span.begin += uint32_t(result.ids.size());
+      result.image_spans.push_back(std::move(span));
+    }
+    result.ids.insert(result.ids.end(), part->ids.begin(), part->ids.end());
+  }
+  append_text(text.substr(cursor));
+  if (result.ids.size() >= size_t(context)) return fail("context full", true);
+  out = std::move(result);
+  return true;
+}
 
 } // namespace rdna4

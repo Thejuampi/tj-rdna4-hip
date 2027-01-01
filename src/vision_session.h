@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstdint>
+#include <list>
 #include <memory>
 #include <span>
 #include <string>
@@ -90,6 +91,28 @@ public:
 private:
   struct State;
   std::unique_ptr<State> state_;
+};
+
+// Only the projected rows and the projector's own delimiter tokens survive
+// the request. Dropping the model session also drops this bounded CPU cache.
+class OnDemandVision {
+public:
+  explicit OnDemandVision(ProjectorConfig config) : config_(std::move(config)) {}
+  VisionDevice device() const { return config_.device; }
+  using Admit = std::function<bool(VisionMemoryEstimate, std::string& error)>;
+  using Check = std::function<bool(const char*, std::string&)>;
+  bool prepare(const Tokenizer&, int width, int context, const RenderedPrompt&,
+               const std::vector<MultimodalImageInput>&, const Admit&,
+               EncodedPrompt&, std::string& error, bool& client_error,
+               VisionDecoder decoder = {}, const Check& check = {});
+private:
+  struct Entry {
+    EncodedPrompt chunk;
+    size_t bytes = 0;
+  };
+  ProjectorConfig config_;
+  std::list<Entry> cache_;
+  size_t bytes_ = 0;
 };
 
 } // namespace rdna4

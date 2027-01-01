@@ -148,6 +148,139 @@ struct Owner : Fixture {
   ~Owner() { e.shutdown(); }
 };
 
+GenRequest image_request(int count) {
+  auto image = std::make_shared<ProjectedImage>();
+  image->width = H;
+  image->rows = 1;
+  image->raw_bytes = {7};
+  image->fp32.assign(H, 0.5f);
+  GenRequest r;
+  r.prompt_ids = {3, kImageRow, 4};
+  r.image_spans.push_back({1, 1, 0, image});
+  r.max_new = count;
+  return r;
+}
+
+void vision_draft_protection() {
+  // An image on the synchronous batch API must carry the same protection
+  // as the HTTP request, even when admission rejects it before start_round.
+  for (bool direct : {false, true}) {
+    Owner f(true, true);
+    f.b->release(f.t[0]);
+    auto r = image_request(1);
+    auto* draft = f.e.draft_.get();
+    simulated_memory.vram_local_usage = simulated_memory.vram_local_budget - (250ull << 20);
+    if (direct) {
+      bool rejected = false;
+      try { (void)f.e.generate(r); }
+      catch (const std::runtime_error& ex) {
+        rejected = std::string_view(ex.what()) == "insufficient WDDM headroom for turn";
+      }
+      CHECK(rejected);
+    } else {
+      auto d = TurnDemand::for_prompt(r.prompt_ids, r.image_spans, 1, 0, false);
+      CHECK(d.exclusive && d.protect_draft && !d.prompt_data);
+      CHECK(f.b->admit(3, d).status == AdmitStatus::Rejected);
+    }
+    CHECK(draft && f.e.draft_.get() == draft && f.e.draft_reload_after_ms_ == 0);
+  }
+
+  enum class Scenario { Admission, Slow, SlowUnderPressure };
+  for (auto scenario : {Scenario::Admission, Scenario::Slow, Scenario::SlowUnderPressure}) {
+    Fixture f(true);
+    f.wide();
+    f.e.cfg_.spec_sample = SpecSample::Reject;
+    simulated_memory.dxgi_ok = true;
+    simulated_memory.vram_local_budget = 4ull << 30;
+    auto* draft = f.e.draft_.get();
+    const auto low = simulated_memory.vram_local_budget - (250ull << 20);
+    const bool slow = scenario != Scenario::Admission;
+    auto r = image_request(slow ? 3 : 1);
+    auto refused = [&](auto&& call) {
+      try { call(); }
+      catch (const std::runtime_error& ex) {
+        return std::string_view(ex.what()).find("DFlash resident") != std::string_view::npos;
+      }
+      return false;
+    };
+    if (slow) {
+      const IDs allowed{2};
+      int emitted = 0;
+      r.sampler.temp = 0;
+      r.allowed_fn = [&](const IDs&) { return &allowed; };
+      r.on_token = [&](int) {
+        if (++emitted < 3) replay_clock.next_sync_ms = 53;
+        if (scenario == Scenario::SlowUnderPressure && emitted == 2) simulated_memory.vram_local_usage = low;
+        return true;
+      };
+      if (scenario == Scenario::SlowUnderPressure) {
+        CHECK(refused([&] { f.e.generate(r); }) && emitted == 2);
+        CHECK(f.e.resident_ids_.empty() && f.e.resident_spans_.empty());
+        simulated_memory.vram_local_usage = 0;
+        CHECK(f.run({3, 4}, true).out_ids.size() == 1);
+      } else {
+        const auto g = f.e.generate(r);
+        CHECK(g.decode_ms == 106 && emitted == 3 && g.out_ids == IDs(3, 2));
+      }
+    } else {
+      const IDs prefix(313, 3);
+      f.run(prefix, true);
+      const auto pos = f.e.pos_;
+      const auto ids = f.e.resident_ids_;
+      const auto generation = f.e.kv_.generation;
+      simulated_memory.vram_local_usage = low;
+      CHECK(refused([&] { f.e.generate(r); }));
+      CHECK(refused([&] { f.e.prepare_kv(f.e.kv_.cap_pages * PAGE_TOKENS + 1, false, true); }));
+      CHECK(f.e.pos_ == pos && !ids.empty() && f.e.resident_ids_ == ids);
+      CHECK(f.e.kv_.generation == generation);
+      simulated_memory.vram_local_usage = 0;
+      CHECK(f.run(prefix, true).cached_tokens == 312);
+    }
+    CHECK(draft && f.e.draft_.get() == draft && f.e.draft_reload_after_ms_ == 0);
+  }
+}
+
+void vision_offload() {
+  Owner f(true, true);
+  auto& w = f.e.weights_;
+  auto& layer = w.layers.front();
+  for (auto* m : {&layer.g_mlp_gate, &layer.g_mlp_up, &w.g_head}) {
+    void* p = nullptr;
+    CHECK(allocate_plane(&p, 80) == hipSuccess);
+    w.gpu_allocs.push_back(p);
+    m->data = static_cast<uint8_t*>(p);
+    m->allocation_bytes = 80;
+    std::memset(p, int(w.gpu_allocs.size()), 80);
+  }
+  auto* head = w.g_head.data;
+  CHECK(w.plan_offload(81) == 160);
+  bool busy = false;
+  try { f.e.park_for_vision(160); } catch (const std::logic_error&) { busy = true; }
+  CHECK(busy && w.parked.empty());
+  f.b->start_round(f.t[0], f.req(313, 1));
+  f.finish(0);
+  f.b->release(f.t[0]);
+  auto& slot = f.b->slots[0];
+  const auto ids = slot.resident;
+  const auto map = f.e.kv_.shared->pages[0].map;
+  const auto generation = f.e.kv_.generation;
+  auto* draft = f.e.draft_.get();
+  f.e.park_for_vision(160);
+  CHECK(!slot.graphs.dec && !layer.g_mlp_gate.data && !layer.g_mlp_up.data && w.g_head.data == head);
+  CHECK(!w.gpu_allocs[0] && !w.gpu_allocs[1] && w.parked.size() == 2);
+  fail_after = 1;
+  bool failed = false;
+  try { f.e.restore_after_vision(); } catch (const std::runtime_error&) { failed = true; }
+  fail_after = -1;
+  CHECK(failed && w.parked.size() == 1);
+  f.e.restore_after_vision();
+  CHECK(w.parked.empty() && draft == f.e.draft_.get() && w.g_head.data == head);
+  CHECK(layer.g_mlp_gate.data == w.gpu_allocs[0] && layer.g_mlp_up.data == w.gpu_allocs[1]);
+  for (int i = 0; i < 80; ++i) CHECK(layer.g_mlp_gate.data[i] == 1 && layer.g_mlp_up.data[i] == 2);
+  CHECK(slot.resident == ids && !ids.empty() && map == f.e.kv_.shared->pages[0].map);
+  CHECK(generation == f.e.kv_.generation);
+}
+
 void hot_turns(bool pair) {
   Owner f(pair, true);
   auto& primary = f.b->slots[0];
@@ -412,21 +545,21 @@ void post_grow_pressure() {
   }
   // A paired attempt must leave its peer's draft intact. Persistent
   // solo pressure must still roll back even when shedding is allowed.
-  for (int mode : {0,1,2}) {
-    const bool strict = mode == 1, pair = mode == 2;
+  for (int mode : {0,1,2,3}) {
+    const bool strict = mode == 1, pair = mode == 2, image = mode == 3;
     Owner f(true, true);
     if (!pair) f.b->release(f.t[0]);
     const auto old = f.e.kv_.shared->pages[0].map;
     f.e.cfg_.strict_memory = strict;
     hold_replaced = true;
     release_on_trim = false;
-    const auto a = f.b->admit(3,{5300,1});
+    const auto a = f.b->admit(3,{5300,1,0,image,nullptr,0,image});
     hold_replaced = false;
     release_on_trim = true;
     simulated_memory.vram_local_usage = 0;
     CHECK(a.status == (pair ? AdmitStatus::Wait : AdmitStatus::Rejected));
     CHECK(a.error == "pressure after KV allocation");
-    CHECK(bool(f.e.draft_) == (strict || pair) && f.e.kv_.shared->pages[0].map == old);
+    CHECK(bool(f.e.draft_) == (strict || pair || image) && f.e.kv_.shared->pages[0].map == old);
     CHECK(f.e.kv_.shared->pages[1].map.empty());
   }
 }
@@ -1141,6 +1274,9 @@ void paired_write_guard(int lane) {
 int main() {
   try {
     all_commits();
+    vision_offload();
+    vision_draft_protection();
+    std::puts("PASS vision DFlash retention on direct and scheduled admission, solo pressure and watchdog");
     hot_turns(false);
     hot_turns(true);
     std::puts("PASS solo and paired-to-solo: cached 313, 0 graph recaptures, 0 RAM restores (drained control: 256, 3, 1)");

@@ -286,6 +286,7 @@ bool Engine::load_weight_delta(std::string* err) {
 
 bool Engine::swap_weight_delta(const std::string& new_delta_path, bool new_use_spec, std::string* err) {
   try {
+    restore_after_vision();
     const double t0 = now_ms();
     if (!weights_.is_gguf) throw std::runtime_error("weight deltas require the Base GGUF");
     // Pin the incoming patch before reading it. The outgoing namespace
@@ -2124,7 +2125,7 @@ void Engine::shed_draft() {
   defer_draft_reload();
 }
 
-void Engine::check_vram_pressure(int needed_tokens) {
+void Engine::check_vram_pressure(int needed_tokens, bool protect_draft) {
   if (cfg_.strict_memory || !draft_ || !draft_->ready()) return;
   const int pages = kv_.grow_target_pages(needed_tokens) - kv_.cap_pages;
   const size_t extra_bytes = pages * KVPool::bytes_per_page_all();
@@ -2132,6 +2133,8 @@ void Engine::check_vram_pressure(int needed_tokens) {
   if (!draft_pressure(ms, extra_bytes)) return;
   ms = trim_and_query_vram(stream_);
   if (!draft_pressure(ms, extra_bytes)) return;
+  if (!can_shed_draft(protect_draft))
+    throw std::runtime_error("Insufficient VRAM for image request with DFlash resident");
   shed_draft();
   std::printf("[VRAM-GUARD] shed DFlashDraft to avoid WDDM PCIe spill (ctx=%d, headroom=%.2f GiB, nonlocal=%.2f GiB, need=%.2f GiB); prompt-lookup stays active\n",
               needed_tokens, local_headroom(ms) / kGiB, ms.vram_nonlocal_usage / kGiB, extra_bytes / kGiB);
@@ -2159,14 +2162,14 @@ void Engine::reload_admitted_draft() {
   std::fflush(stdout);
 }
 
-void Engine::prepare_kv(int needed_tokens, bool allow_reload) {
+void Engine::prepare_kv(int needed_tokens, bool allow_reload, bool protect_draft) {
   if (needed_tokens > kv_.cap_pages * PAGE_TOKENS) {
-    check_vram_pressure(needed_tokens);
+    check_vram_pressure(needed_tokens, protect_draft);
     if (kv_.ensure_tokens(needed_tokens)) destroy_graphs();
   }
   // Measure reload eligibility against the final allocation. Loading can capture graphs itself.
   if (allow_reload) maybe_reload_draft();
-  check_vram_pressure(needed_tokens);
+  check_vram_pressure(needed_tokens, protect_draft);
   ensure_graphs();  // Generation-checked, after both KV and draft pointers have settled.
 }
 
@@ -2195,6 +2198,15 @@ void BatchGpu::invalidate(uint64_t) {}
 #endif
 #include "batch_runtime.inl"
 
+void Engine::park_for_vision(size_t bytes) {
+  RecoverHip recover;
+  CK_HIP(hipDeviceSynchronize());
+  if (batch_) batch_->invalidate_for_vision();
+  destroy_graphs();
+  weights_.offload(bytes);
+  trim_default_pool();
+}
+
 void Engine::reset() {
   if (running_) running_->immutable_pos = 0;
   pos_ = 0;
@@ -2212,6 +2224,7 @@ void Engine::forget_live_checkpoint() {
 }
 
 GenResult Engine::generate(const GenRequest& req) {
+  restore_after_vision();
   if (batch_) {
     // A synchronous caller on an opt-in session must still hold a lease.
     last_spec = {};
@@ -2221,7 +2234,8 @@ GenResult Engine::generate(const GenRequest& req) {
       result.prompt_tokens = int(req.prompt_ids.size());
       return result;
     }
-    auto a = batch_->admit(0, {uint32_t(req.prompt_ids.size()), uint32_t(req.max_new), 0, true});
+    auto a = batch_->admit(0, TurnDemand::for_prompt(req.prompt_ids, req.image_spans,
+                                                    uint32_t(req.max_new), 0, true));
     if (a.status != AdmitStatus::Granted) throw std::runtime_error(a.error.empty() ? "engine busy" : a.error);
     RoundCompletion done;
     try {
@@ -2268,11 +2282,18 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
   bool& draft_on = Batch ? seq->draft_on : solo_draft;
   draft_on = draft_ && draft_->ready();
   if constexpr (Batch) if (seq->lane && !seq->gpu) draft_on = false;
+  const int initial_window = P + std::min(max_new, 1024);
+  // Refuse before changing the live text prefix. Recheck at actual allocation
+  // because a disk lookup or a prefix switch can change the budget.
+  if constexpr (!Batch) if (mixed && draft_on) check_vram_pressure(initial_window, true);
   constexpr int draft_ring = WINP;
   const double prepare_start = now_ms();
-  const bool chat_cache = (cfg_.context_cache_mib > 0 || disk_cache_) && !cfg_.strict_memory &&
-                          cfg_.max_t == PAGE_TOKENS && !mixed;
-  const bool live_cache = chat_cache && !cfg_.cold_prefix_only;
+  const bool cache_enabled = (cfg_.context_cache_mib > 0 || disk_cache_) && !cfg_.strict_memory &&
+                             cfg_.max_t == PAGE_TOKENS;
+  const bool chat_cache = cache_enabled && !mixed;
+  // Live reuse also applies to images. A target-only text snapshot is safe
+  // while the draft refills, since proposals require a complete draft ring.
+  const bool live_cache = cache_enabled && !cfg_.cold_prefix_only;
   // A peer can join or retire at any decode suspension, including just
   // before a rewind. Consult the current mapping at every recovery.
   auto shared_floor = [&]() -> int {
@@ -2313,29 +2334,36 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
   bool use_live = !hot && usable(ckpt_);
   // An edit can invalidate the newest snapshot while its earlier aligned
   // anchor still matches. Both reference the same untouched full KV pages.
-  const bool use_anchor = !hot && !use_live && (shared || chat_cache) && usable(replay_anchor_);
+  const bool use_anchor = !hot && !use_live && (shared || cache_enabled) && usable(replay_anchor_);
   if (shared && (lcp < shared || (!hot && !use_live && !use_anchor)))
     throw std::logic_error("shared CoW prefix unavailable");
   PrefixSnapshot incoming;
   uint64_t disk_bytes = 0;
   double disk_start = 0;
-  if (!shared && chat_cache && req.external && (!inactive_.empty() || disk_cache_)) {
+  if (!shared && cache_enabled && req.external && (!inactive_.empty() || disk_cache_)) {
     int local = hot ? lcp : 0;
     if (use_live) local = ckpt_.aligned_pos;
     if (use_anchor) local = replay_anchor_.aligned_pos;
-    incoming = take_prefix(prompt, local, draft_on);
+    // Archived snapshots contain only text. Both lookup APIs leave one
+    // token unconsumed, so the first image row is an exclusive boundary.
+    const int limit = mixed ? int(req.image_spans.front().begin) : P - 1;
+    std::vector<int> prefix;
+    if (mixed && local < limit / PAGE_TOKENS * PAGE_TOKENS)
+      prefix.assign(prompt.begin(), prompt.begin() + limit + 1);
+    const auto& lookup = mixed ? prefix : prompt;
+    if (!lookup.empty()) incoming = take_prefix(lookup, local, draft_on);
     const int floor = std::max(local, incoming.aligned_pos);
-    if (disk_cache_ && floor < (P - 1) / PAGE_TOKENS * PAGE_TOKENS) {
+    if (disk_cache_ && floor < limit / PAGE_TOKENS * PAGE_TOKENS) {
       disk_start = now_ms();
       PrefixSnapshot disk;
       if constexpr (Batch) {
-        seq->lookup = disk_cache_->lookup_async(prompt, floor, draft_on, cfg_.cold_prefix_only);
+        seq->lookup = disk_cache_->lookup_async(lookup, floor, draft_on, cfg_.cold_prefix_only);
         seq->yield(Phase::Prefill);
         seq->lookup->ready.wait(false);
         disk_bytes = seq->lookup->bytes;
         disk = std::move(seq->lookup->snapshot);
         seq->lookup.reset();
-      } else disk = disk_cache_->load(prompt, floor, draft_on, &disk_bytes, cfg_.cold_prefix_only);
+      } else disk = disk_cache_->load(lookup, floor, draft_on, &disk_bytes, cfg_.cold_prefix_only);
       if (disk.full) {
         if (incoming.full) {
           if constexpr (Batch) evict_for(incoming.host_bytes());
@@ -2344,6 +2372,7 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
         incoming = std::move(disk);
       }
     }
+    if (mixed && !live_cache && draft_on && incoming.draft_k.empty()) incoming = {};
     if (incoming.full) hot = use_live = false;
   }
 
@@ -2358,7 +2387,7 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
       // immediately recreate this page. Avoid duplicating it on every retry.
       const bool same = ckpt_.aligned_pos == P && lcp == P - 1 &&
                         resident_ids_.size() >= prompt.size() && resident_ids_[lcp] == prompt[lcp];
-      if (!shared && chat_cache && !same) archive_snapshot(ckpt_, false);
+      if (!shared && cache_enabled && !same) archive_snapshot(ckpt_, false);
       ckpt_ = {};
       if (lcp < replay_anchor_.aligned_pos) replay_anchor_ = {};
       if (shared && replay_anchor_.aligned_pos == shared) {
@@ -2375,7 +2404,9 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
     use_live = true;
   } else if (!use_live) {
     // Save before shrinking, reusing, or overwriting any page of the outgoing chat.
-    if (chat_cache) archive_prefix();
+    // Preserve outgoing text even when the incoming request contains an image.
+    // archive_prefix itself excludes mixed snapshots.
+    if (cache_enabled) archive_prefix();
     reset();
     forget_live_checkpoint();
     if constexpr (Batch) {
@@ -2389,7 +2420,7 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
   }
 
   if constexpr (Batch) ensure_graphs();
-  else prepare_kv(P + std::min(max_new, 1024), !draft_on);
+  else prepare_kv(initial_window, !draft_on, mixed);
   // A reload has no old draft rows. A conservative high-water mark blocks
   // proposals and draft snapshots until WIN new contiguous rows are injected.
   if (hot && !draft_on && draft_ && draft_->ready()) draft_writes_ = {pos_ + draft_ring};
@@ -2424,7 +2455,7 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
     target_writes_ = {pos_ + (WINP - WIN)};
     draft_writes_ = {pos_ + (restore_draft ? draft_ring - WIN : draft_ring)};
   }
-  const bool track_growth = live_cache && (req.external || last_prompt_ > 0);
+  const bool track_growth = live_cache && !mixed && (req.external || last_prompt_ > 0);
   if constexpr (Batch) if (cached < seq->immutable_pos) seq->immutable_pos = 0;
   last_prompt_ = track_growth ? (req.external ? P : last_prompt_) : 0;
   res.cached_tokens = cached;
@@ -2480,7 +2511,7 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
       if (mixed) resident_spans_ = clip_spans(resident_spans_, pos_);
       return res;
     }
-    const double t_pre0 = (!hot && chat_cache) ? prepare_start : now_ms();
+    const double t_pre0 = (!hot && cache_enabled) ? prepare_start : now_ms();
 
     bool cancelled = false;
     bool skipped_draft = false;
@@ -2671,7 +2702,14 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
     if (cfg_.strict_memory || !draft_on || !draft_) return;
     if (step_ms > limit_ms) {
       if (++slow_steps >= 2) {
-        // Two slow steps override even a healthy or unavailable DXGI reading.
+        // On image turns latency alone is not a reason to discard DFlash.
+        // Recheck memory before continuing, including on the verify path.
+        if (!can_shed_draft(mixed)) {
+          check_vram_pressure(pos_, mixed);
+          slow_steps = 0;
+          return;
+        }
+        // Preserve the text watchdog even with healthy or unavailable DXGI.
         const auto ms = trim_and_query_vram(stream_);
         shed_draft();
         draft_on = false;
@@ -2692,7 +2730,7 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
       return;
     }
     if (draft_on && pos_ + rows > kv_.cap_pages * PAGE_TOKENS) {
-      prepare_kv(pos_ + rows, false);
+      prepare_kv(pos_ + rows, false, mixed);
       draft_on = draft_ && draft_->ready();
     }
   };

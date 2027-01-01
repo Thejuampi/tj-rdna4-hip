@@ -193,6 +193,11 @@ struct Fixture {
     info.id = model;
     info.context_length = 8192;
     info.has_projector = model == "vision";
+    if (model == "a") {
+      // Even with image input advertised, normal text must still pair.
+      info.has_projector = true;
+      info.on_demand = true;
+    }
     auto req = json::parse(R"({"stream":true,"messages":[{"role":"user","content":"test"}]})");
     req.set("reasoning_effort", reasoning ? "high" : "off");
     return scheduler.submit({info, std::move(req), {}, limit, {}});

@@ -168,7 +168,8 @@ ProjectorConfig read_projector(const json::Value& obj, const std::filesystem::pa
       }
       field = static_cast<T>(value.as_int());
     };
-    if (key == "image_min_tokens") positive(p.image_min_tokens);
+    if (key == "on_demand") p.on_demand = bool_field(obj, "on_demand", false);
+    else if (key == "image_min_tokens") positive(p.image_min_tokens);
     else if (key == "image_max_tokens") positive(p.image_max_tokens);
     else if (key == "threads") positive(p.threads);
     else if (key == "max_images") positive(p.max_images);
@@ -187,6 +188,8 @@ void validate_projector(const ProjectorConfig& p, const std::string& label) {
   if (p.device != ProjectorDevice::CPU && p.device != ProjectorDevice::GPU) {
     throw std::invalid_argument(label + ".device must be CPU or GPU");
   }
+  if (p.on_demand && p.image_max_tokens <= 0)
+    throw std::invalid_argument(label + ".on_demand requires an explicit image_max_tokens limit");
   // Match GGML_MAX_N_THREADS without introducing a ggml header dependency.
   if (p.threads < 1 || p.threads > 512) {
     throw std::invalid_argument(label + ".threads must be in [1, 512]");
@@ -524,6 +527,7 @@ ServerCallbacks ModelManager::server_callbacks() {
                              model.sampling_defaults};
     if (model.projector) {
       info.has_projector = true;
+      info.on_demand = model.projector->on_demand;
       info.max_images = static_cast<uint32_t>(model.projector->max_images);
       info.max_image_bytes = model.projector->max_image_bytes;
     }

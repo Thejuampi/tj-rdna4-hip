@@ -18,6 +18,8 @@ import sys
 import threading
 from urllib.request import Request, build_opener, ProxyHandler
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # support python -I
+import text_guard
 
 ROOT = Path(__file__).resolve().parents[1]
 HIDDEN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -58,7 +60,7 @@ def gpu_memory(pid):
     return json.loads(data or b"[]")
 
 
-def verify_long_draft(log):
+def verify_long_draft(log, expected=None):
     # muse_speculative includes local suffix copies, even after DFlash is gone.
     # Group the self/tool/answer rounds of each sequential HTTP request.
     turns = []
@@ -72,6 +74,9 @@ def verify_long_draft(log):
                 turns.append([prompt, 0])
             if turns:
                 turns[-1][1] += rounds
+    if expected is not None:
+        if [p for p, _ in turns] != expected or any(n == 0 for _, n in turns[:-2]):
+            raise RuntimeError(f"Incomplete HTTP trace or missing DFlash rounds: {turns}")
     long_turns = [(p, n) for p, n in turns if p >= 200000]
     if not long_turns or any(n == 0 for _, n in long_turns):
         raise RuntimeError(f"Missing neural draft rounds at 200K+ tokens: {long_turns}")
@@ -88,7 +93,19 @@ def main():
     parser.add_argument("--require-draft", action="store_true", help="Fail if the server sheds DFlash")
     parser.add_argument("--long", action="store_true", help="Require Ultra xhigh DFlash through 224K tokens")
     parser.add_argument("--pi", action="store_true", help="Also test a short Pi conversation after the long one")
+    guard = parser.add_mutually_exclusive_group()
+    guard.add_argument("--text-reference", action="store_true", help="Record a validated Ultra text reference")
+    guard.add_argument("--compare-text", type=Path, help="Require parity with a previous reference directory")
     args = parser.parse_args()
+    reference = None
+    if args.compare_text:
+        reference = json.loads((args.compare_text / "text.json").read_text(encoding="utf-8"))
+        text_guard.validate(reference)
+    text_test = args.text_reference or reference is not None
+    if text_test:
+        if args.pi or args.dump or args.trace:
+            parser.error("Run the text comparison separately from Pi, dumps and tracing")
+        args.long = args.code = True
     if os.name != "nt":
         parser.error("This replay needs WDDM on Windows")
     check_idle()
@@ -108,7 +125,7 @@ def main():
         env["RDNA4_TREE_TRACE"] = str(out / "trees.bin")
     words = "read write item key value update list data add set get time file line size name".split()
     # Cross both old growth boundaries (768 and 800 pages) in separate turns.
-    sizes = ((71000, 128000, 191000, 197000, 205000, 224000) if args.long else
+    sizes = (text_guard.SIZES if args.long else
              (38000, 42000, 50000, 58000, 66000, 74000, 83000, 91000,
               99000, 108000, 116000, 125000, 128000))
     context = random.Random(7089).choices(words, k=max(sizes)) if args.code else None
@@ -135,7 +152,24 @@ def main():
     try:
         if not ready.wait(90) or not loaded.is_set() or proc.poll() is not None:
             raise RuntimeError(f"Startup failed, see {out / 'server.log'}")
+        rows = []
         with (out / "usage.jsonl").open("w", encoding="utf-8") as results:
+            if text_test:
+                sizes = ()  # workload() drives the full growth sequence and hot repeats.
+                for name, body in text_guard.workload(context):
+                    check_idle()
+                    row = text_guard.measure(http, port, name, body)
+                    gpu = gpu_memory(proc.pid)
+                    if not gpu or shed.is_set():
+                        raise RuntimeError(f"{name}: missing GPU telemetry or DFlash shed")
+                    row["local"] = sum(g["LocalUsage"] for g in gpu)
+                    row["nonlocal"] = sum(g["NonLocalUsage"] for g in gpu)
+                    rows.append(row)
+                    print(json.dumps(row), file=results, flush=True)
+                    print(name, row, flush=True)
+                    text_guard.validate(rows, partial=True)
+                    if reference is not None:
+                        text_guard.check_turn(reference[len(rows)-1], row)
             for size in sizes:
                 check_idle()
                 prompt = ("Ignore the following padding.\n" + " test" * size +
@@ -176,7 +210,16 @@ def main():
             proc.terminate()
         proc.wait(timeout=30)
         reader.join(timeout=10)
-    if args.long:
+    if text_test:
+        log = (out / "server.log").read_bytes()
+        text_guard.check_log(log)
+        verify_long_draft(log, [r["prompt"] for r in rows[1:]])
+        text_guard.validate(rows)
+        if reference is not None:
+            text_guard.compare(reference, rows)
+        (out / "text.json").write_text(json.dumps(rows, indent=2), encoding="utf-8")
+        print("PASS Ultra text reference" if reference is None else "PASS Ultra text comparison")
+    elif args.long:
         verify_long_draft((out / "server.log").read_bytes())
 
 

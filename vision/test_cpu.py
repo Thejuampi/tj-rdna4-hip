@@ -172,7 +172,10 @@ def run(api, path, real=False, rope=0, tiled=False):
         print(f'{info.name.decode()} width={info.width} caps={info.caps} CPU weights={info.weights.host} '
               f'compute_peak={info.peak.host} total_peak={info.total.host}', flush=True)
         if real:
-            assert info.name == b'muse-glimmer-1.5' and info.weights.host >= 2055251968
+            assert info.name == b'muse-glimmer-1.5'
+            # Compact IQ4_XS and Q8_0 store the same layers at different
+            # widths. Account for the GGUF header and tensor alignment.
+            assert abs(info.weights.host - path.stat().st_size) < 1024 * 1024
             return
         out, count = ct.POINTER(Chunk)(), U()
 

@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -26,6 +27,15 @@ struct TurnDemand {
   // Borrowed for admission only. A null pointer disables prefix matching.
   const int* prompt_data = nullptr;
   size_t prompt_len = 0;
+  bool protect_draft = false; // Reject an image turn before sacrificing the text draft.
+
+  static TurnDemand for_prompt(const std::vector<int>& ids, const std::vector<ImageSpan>& images,
+                               uint32_t generated, uint32_t inserted, bool solo) {
+    const bool mixed = !images.empty();
+    const bool exclusive = solo || mixed;
+    return {uint32_t(ids.size()), generated, inserted, exclusive,
+            exclusive || ids.empty() ? nullptr : ids.data(), ids.size(), mixed};
+  }
 };
 
 enum class AdmitStatus : uint8_t {
@@ -65,6 +75,7 @@ struct StepResult {
 class BatchBackend {
 public:
   virtual ~BatchBackend() = default;
+  virtual void invalidate_for_vision() { throw std::logic_error("No support for decoder offload"); }
 
   virtual Admission admit(uint64_t request_id, const TurnDemand& demand) = 0;
   virtual void start_round(SlotTicket ticket, GenRequest req) = 0;

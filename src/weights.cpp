@@ -294,6 +294,7 @@ bool ModelWeights::load_gguf(const std::string& gguf_path, hipModule_t mod, std:
     CK_HIP(hipMalloc(&p, dst_bytes + 16));
     gpu_allocs.push_back(p);
     dst.data = static_cast<uint8_t*>(p);
+    dst.allocation_bytes = dst_bytes + 16;
 
     hipFunction_t lane_fn = nullptr;
     for (const auto& repack : lane_repacks) {
@@ -566,7 +567,64 @@ bool ModelWeights::load(const std::string& model_dir, hipModule_t mod, bool fp32
   return true;
 }
 
+size_t ModelWeights::plan_offload(size_t needed) const {
+  size_t total = 0;
+  if (!parked.empty()) throw std::logic_error("Decoder weights still in RAM");
+  for (const auto& layer : layers) {
+    for (auto* w : {&layer.g_mlp_gate, &layer.g_mlp_up, &layer.g_mlp_down}) {
+      if (total >= needed) return total;
+      if (w->data) total += w->allocation_bytes;
+    }
+  }
+  if (total < needed) throw std::runtime_error("Not enough decoder FFN weights for vision");
+  return total;
+}
+
+void ModelWeights::offload(size_t needed) {
+  RecoverHip recover;
+  parked.reserve(3 * layers.size());
+  for (auto& layer : layers) {
+    for (auto* w : {&layer.g_mlp_gate, &layer.g_mlp_up, &layer.g_mlp_down}) {
+      if (!needed) return;
+      if (!w->data || !w->allocation_bytes) continue;
+      const auto it = std::find(gpu_allocs.begin(), gpu_allocs.end(), w->data);
+      if (it == gpu_allocs.end()) throw std::logic_error("Unowned decoder allocation");
+      const size_t n = w->allocation_bytes;
+      auto copy = std::make_unique_for_overwrite<uint8_t[]>(n);
+      CK_HIP(hipMemcpy(copy.get(), w->data, n, hipMemcpyDeviceToHost));
+      CK_HIP(hipFree(w->data));
+      parked.push_back({w, size_t(it - gpu_allocs.begin()), std::move(copy)});
+      *it = w->data = nullptr;
+      needed -= std::min(needed, n);
+    }
+  }
+  if (needed) throw std::logic_error("Offload plan changed");
+}
+
+void ModelWeights::restore() {
+  RecoverHip recover;
+  while (!parked.empty()) {
+    auto& p = parked.back();
+    const auto n = p.weight->allocation_bytes;
+    void* ptr = nullptr;
+    CK_HIP(hipMalloc(&ptr, n));
+    try {
+      CK_HIP(hipMemcpy(ptr, p.bytes.get(), n, hipMemcpyHostToDevice));
+      auto check = std::make_unique_for_overwrite<uint8_t[]>(n);
+      CK_HIP(hipMemcpy(check.get(), ptr, n, hipMemcpyDeviceToHost));
+      if (std::memcmp(check.get(), p.bytes.get(), n))
+        throw std::runtime_error("Restored FFN weights differ from original");
+    } catch (...) {
+      (void)hipFree(ptr);
+      throw;
+    }
+    gpu_allocs[p.owner] = p.weight->data = static_cast<uint8_t*>(ptr);
+    parked.pop_back();
+  }
+}
+
 void ModelWeights::free_all() {
+  parked.clear();
   for (void* p : gpu_allocs) { if (p) (void)hipFree(p); }
   gpu_allocs.clear();
   embed.close();

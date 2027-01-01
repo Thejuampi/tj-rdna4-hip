@@ -1073,6 +1073,97 @@ int run_cases() {
     auto r=f.e.generate(req);
     CHECK(r.escapes == 1 && keep == 36 && r.out_ids.size() == sent && f.e.pos_ == 2536);
   });
+  for (int cache_mib : {0, 384}) test("text after image: exact rewind, DFlash and clean text checkpoint", [=] {
+    Fixture f(true);
+    f.e.cfg_.context_cache_mib = cache_mib;
+    if (cache_mib) f.buffers(55, 2816);
+    IDs text(2620, 3);
+    CHECK(f.run(text, true).cached_tokens == 0);
+    // Straddle a page boundary after wrapping the sliding ring.
+    auto image = std::make_shared<ProjectedImage>();
+    image->width = H;
+    image->rows = 4;
+    image->raw_bytes = {1};
+    image->fp32.assign(4 * H, 0.5f);
+    GenRequest mixed;
+    mixed.external = true;
+    mixed.max_new = 1;
+    mixed.prompt_ids = text;
+    std::fill_n(mixed.prompt_ids.begin() + 2558, 4, kImageRow);
+    mixed.image_spans.push_back({2558, 4, 0, image});
+    CHECK(f.e.generate(mixed).cached_tokens == 2558);
+    CHECK(f.e.ckpt_.image_spans.size() == 1 && f.e.ckpt_.image_spans[0].count == 2);
+    auto other = std::make_shared<ProjectedImage>(*image);
+    mixed.image_spans[0].image = other;
+    CHECK(f.e.generate(mixed).cached_tokens == 2619);
+    // Same digest and row layout, different bytes. A stale row would corrupt all later logits.
+    auto changed = std::make_shared<ProjectedImage>(*image);
+    changed->raw_bytes = {2};
+    changed->fp32.assign(4 * H, -0.5f);
+    mixed.image_spans[0].image = changed;
+    CHECK(f.e.generate(mixed).cached_tokens == 2558);
+    f.e.cfg_.use_spec = true;
+    std::fill_n(f.picks, 16, 2);
+    auto back = f.run(text, true, 3);
+    // A saved text checkpoint can restore two more rows than live rewind.
+    CHECK(back.cached_tokens == (cache_mib ? 2560 : 2558) && draft_proposals == 1 && back.spec_accepted == 1);
+    CHECK(f.e.resident_spans_.empty() && f.e.ckpt_.image_spans.empty());
+    CHECK(f.e.ckpt_.aligned_pos == 2560 && !f.e.ckpt_.draft_k.empty());
+    CHECK(f.run(text, true).cached_tokens == 2619);
+  });
+  for (int cache_mib : {0, 384}) for (bool target_only : {false, true})
+  test("image restores archived text up to its first row", [=] {
+    CacheDir dir;
+    Fixture f(true);
+    f.disk(dir.path, cache_mib, 47, 1536);
+    f.run(IDs(1025, 3), true);
+    if (target_only) {
+      f.e.ckpt_.draft_k.clear();
+      f.e.ckpt_.draft_v.clear();
+    }
+    f.run(IDs(32, 6), true);
+    auto image = std::make_shared<ProjectedImage>();
+    image->width = H;
+    image->rows = 1;
+    image->raw_bytes = {7};
+    image->fp32.assign(H, 0.5f);
+    GenRequest req;
+    req.external = true;
+    req.max_new = 1;
+    req.prompt_ids.assign(1300, 3);
+    req.prompt_ids[1024] = kImageRow;
+    req.image_spans.push_back({1024, 1, 0, image});
+    CHECK(f.e.generate(req).cached_tokens == 1024);
+    CHECK(f.e.ckpt_.image_spans.size() == 1);
+    CHECK(f.e.ckpt_.draft_k.empty() == target_only);
+    CHECK(f.e.has_draft());
+    CHECK(f.e.generate(req).cached_tokens == 1299);
+    f.run(IDs(32, 6), true);
+    CHECK(f.e.inactive_.empty());
+    CHECK(dir.tips() == (cache_mib ? 0 : 1));
+  });
+  test("rejected image preserves hot text and draft", [] {
+    Fixture f(true);
+    IDs text(2305, 3);
+    f.run(text, true);
+    GenRequest bad;
+    bad.external = true;
+    bad.max_new = 1;
+    bad.prompt_ids = text;
+    bad.prompt_ids[64] = kImageRow;
+    auto image = std::make_shared<ProjectedImage>();
+    image->width = H;
+    image->rows = 1;
+    image->fp32.assign(H, 0.0f);
+    image->fp32.back() = std::numeric_limits<float>::quiet_NaN();
+    bad.image_spans.push_back({64, 1, 0, image});
+    bool caught = false;
+    try { f.e.generate(bad); } catch (const std::invalid_argument&) { caught = true; }
+    CHECK(caught && f.e.resident_ids_ == text && f.e.resident_spans_.empty());
+    f.e.cfg_.use_spec = true;
+    std::fill_n(f.picks, 16, 2);
+    CHECK(f.run(text, true, 3).cached_tokens == 2304 && draft_proposals == 1);
+  });
   test("invalid ids before cache writes", [] {
     Fixture f;
     for (int id : {-1,-2,VOCAB}) {

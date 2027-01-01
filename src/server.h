@@ -89,6 +89,8 @@ struct RegisteredModelInfo {
   bool has_projector = false;
   uint32_t max_images = 8;
   uint64_t max_image_bytes = 16777216;
+  bool on_demand = false;
+  bool eager_projector() const { return has_projector && !on_demand; }
 };
 
 class BatchBackend;

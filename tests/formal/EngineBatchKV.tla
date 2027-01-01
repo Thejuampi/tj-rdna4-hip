@@ -66,6 +66,8 @@ JoinedInit(cow) ==
 \* Owner projection. One page represents one bounded extension. At each
 \* edge the next verify32 crosses the current mapping. The second lane
 \* may own the same immutable first page, with no writes to either ring.
+\* strict also represents a turn that protects a resident draft (an image
+\* request). Both policies must roll back rather than shed under pressure.
 WindowInit(cow, strict) ==
   [PageInit EXCEPT !.map[0] = <<1>>, !.reserved[0] = 1,
     !.map[1] = IF cow THEN <<1>> ELSE <<>>, !.reserved[1] = IF cow THEN 1 ELSE 0,

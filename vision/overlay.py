@@ -173,8 +173,13 @@ emit("mtmd-image.cpp", image()
 # Omit buffer dereferences, descriptor requests, allocations and dispatches.
 # The 2,000-line generated shader registration function takes minutes in the
 # LLVM optimizer. Keep the actual shaders and the execution paths optimized.
-emit("vulkan.inc", vk(1, 3583) + "                  vk::MemoryPropertyFlagBits::eDeviceLocal});\n" +
-     vk(3586, 4159) + "[[clang::optnone]]\n" + vk(4160))
+# This private Vulkan backend only serves the projector. Keep its accumulation
+# path independent of process-wide environment changes. The native FP16 path
+# on gfx1201 produced large per-row deviations on Compact IQ4_XS.
+vulkan = (vk(1, 3583) + "                  vk::MemoryPropertyFlagBits::eDeviceLocal});\n" +
+          vk(3586, 4159) + "[[clang::optnone]]\n" + vk(4160))
+vulkan = vulkan.replace('getenv("GGML_VK_DISABLE_F16")', '"1"')
+emit("vulkan.inc", vulkan)
 emit("matmul.inc", vk(9153, 9161) + vk(9189, 9247))
 emit("matvec.inc", vk(9507, 9582))
 emit("flash.inc", vk(10761, 10866) + vk(10884, 10895) + vk(10897, 10920) + vk(10929, 10930))

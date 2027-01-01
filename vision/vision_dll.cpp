@@ -35,6 +35,7 @@ std::vector<int32_t> tokenize(const rv_config &c, const std::string &text, bool 
 #include "mtmd.inc"
 
 struct rv_context {
+    rv::vulkan_lease lease; // destroyed after scheduler, weights and backends
     rv_config config;
     std::string path;
     rv_info info{};
@@ -47,7 +48,8 @@ struct rv_context {
     std::vector<rv_chunk> chunks;
     std::vector<float> output;
 
-    explicit rv_context(const rv_config &c) : config(c), path(c.path_utf8) { config.path_utf8 = path.c_str(); }
+    explicit rv_context(const rv_config &c)
+        : lease(c.device == RV_DEVICE_GPU), config(c), path(c.path_utf8) { config.path_utf8 = path.c_str(); }
 
     void clear() noexcept {
         prompt.entries.clear();

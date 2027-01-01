@@ -237,6 +237,23 @@ bool GgufFile::open(const std::string& path, std::string* err) {
   return true;
 }
 
+void GgufFile::trim_except(const std::string& tensor_name) const {
+  const auto* keep = find(tensor_name);
+  if (!view_ || !keep || !keep->nbytes) return;
+  const size_t offset = keep->data - view_;
+  if (offset >= file_size_ || keep->nbytes > file_size_ - offset) return;
+  SYSTEM_INFO info{};
+  GetSystemInfo(&info);
+  const size_t page = info.dwPageSize;
+  const size_t before = offset / page * page;
+  const size_t after = (offset + keep->nbytes + page - 1) / page * page;
+  // VirtualUnlock on unlocked pages trims the working set and returns
+  // ERROR_NOT_LOCKED by design. Never count on a specific amount reclaimed.
+  auto* base = const_cast<uint8_t*>(view_);
+  if (before) (void)VirtualUnlock(base, before);
+  if (after < file_size_) (void)VirtualUnlock(base + after, file_size_ - after);
+}
+
 const GgufTensor* GgufFile::find(const std::string& name) const {
   auto it = tensors_.find(name);
   return it == tensors_.end() ? nullptr : &it->second;

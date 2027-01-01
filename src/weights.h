@@ -21,6 +21,7 @@ struct GgufWeight {
   uint32_t type = 0;
   int rows = 0;
   int K = 0;
+  size_t allocation_bytes = 0;
 };
 
 // P2PERM ternary weight: 100% BIT-EXACT to FP32 scales, ZERO LUT LDS!
@@ -89,6 +90,18 @@ struct ModelWeights {
   float* invf = nullptr;        // [64] fp32
 
   std::vector<void*> gpu_allocs;
+
+  // Only decoder FFNs are eligible. Keep the sole copy alive even if a
+  // subsequent HIP allocation fails and restoration must be retried.
+  struct Parked {
+    GgufWeight* weight;
+    size_t owner;
+    std::unique_ptr<uint8_t[]> bytes;
+  };
+  std::vector<Parked> parked;
+  size_t plan_offload(size_t needed) const;
+  void offload(size_t needed);
+  void restore();
 
   static void upload_constants(hipModule_t mod);
   bool load(const std::string& model_path, hipModule_t mod, bool fp32_q4_scales, std::string* err = nullptr);

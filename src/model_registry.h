@@ -21,6 +21,7 @@ struct ProjectorConfig {
   int max_images = 8;
   uint64_t max_image_pixels = 16777216;
   uint64_t max_image_bytes = 16777216;
+  bool on_demand = false;
 };
 
 struct ModelEntryConfig {
@@ -38,6 +39,7 @@ struct ModelEntryConfig {
   bool use_graphs = true;
   SamplerParams sampling_defaults;
   std::optional<ProjectorConfig> projector;
+  bool eager_projector() const { return projector && !projector->on_demand; }
 };
 
 class ModelRegistryConfig {

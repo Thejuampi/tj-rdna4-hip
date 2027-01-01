@@ -1,7 +1,8 @@
 param(
   [string]$Tokenizer,
   [string]$Rocm = (Join-Path $env:LOCALAPPDATA 'Programs\Python\Python315\Lib\site-packages\_rocm_sdk_core'),
-  [string]$OutDir = 'build'
+  [string]$OutDir = 'build',
+  [switch]$CheckUltra
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -28,7 +29,8 @@ try {
   # common.h supplies context limits. Only SDK headers are needed, no HIP library.
   & $compiler @flags -D__HIP_PLATFORM_AMD__=1 -isystem (Join-Path $Rocm 'include') @configFiles -o $configTest
   if ($LASTEXITCODE) { throw 'CPU config test build failed' }
-  & $configTest
+  if ($CheckUltra) { & $configTest (Join-Path $root 'models.config.json') }
+  else { & $configTest }
   if ($LASTEXITCODE) { throw 'CPU config tests failed' }
 
   & $compiler @flags @files -lws2_32 -o $exe

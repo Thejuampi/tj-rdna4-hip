@@ -1,6 +1,7 @@
 // CPU only. Link server.cpp, chat_template.cpp, sampler.cpp and tokenizer.cpp.
 // Pass the local Muse-Glimmer-1.5 tokenizer.json as the sole argument.
 #include "chat_template.h"
+#include "chat_turn.h"
 #include "server.h"
 #include "tokenizer.h"
 
@@ -94,13 +95,14 @@ struct Scripted final : ModelSession {
   std::string fallback = "high";
   std::string wire, failure;
   bool projected = false;
+  bool vision_available = true;
   std::shared_ptr<ProjectedImage> image = std::make_shared<ProjectedImage>();
 
   explicit Scripted(std::vector<Step> script) : steps(std::move(script)) {}
 
   IDs encode(const std::string& text, bool bos) const override { return tok.encode(text, bos); }
   std::string decode(const IDs& ids, bool skip) const override { return tok.decode(ids, skip); }
-  bool has_projector() const override { return true; }
+  bool has_projector() const override { return vision_available; }
   bool prepare_multimodal(const RenderedPrompt& prompt, const std::vector<MultimodalImageInput>& images,
                           EncodedPrompt& out, std::string&, bool&) override {
     CHECK(images.size() == 1 && prompt.sites.size() == 1);
@@ -123,6 +125,9 @@ struct Scripted final : ModelSession {
     if (projected) {
       CHECK(gen.image_spans.size() == 1 && gen.image_spans[0].image == image);
       CHECK(gen.prompt_ids.at(gen.image_spans[0].begin) == kImageRow);
+    } else {
+      CHECK(gen.image_spans.empty());
+      CHECK(std::find(gen.prompt_ids.begin(), gen.prompt_ids.end(), kImageRow) == gen.prompt_ids.end());
     }
     if (gen.on_prefill) {
       CHECK(round == 0);
@@ -180,7 +185,7 @@ struct Scripted final : ModelSession {
     RegisteredModelInfo model;
     model.id = "qa";
     model.context_length = context;
-    model.has_projector = true;
+    model.has_projector = has_projector();
     cb.models.push_back(model);
     cb.with_model = [&](std::string_view id, const auto& use, std::string&) {
       CHECK(id == "qa");
@@ -322,6 +327,23 @@ void prompts() {
     CHECK(render_plain(nested) == rendered);
   }
   for (const auto* s : {"low","medium","high","xhigh"}) CHECK(valid_default_effort(s));
+  // Pi can send content parts even on text-only turns. Enabling image input
+  // must leave both the xhigh prompt and the reasoning handoff unchanged.
+  auto parts = json::parse(R"({"messages":[{"role":"user","content":[{"type":"text","text":"2+"},{"type":"text","text":"2?"}]}]})");
+  auto ultra = golden;
+  ultra[35] = 14274;
+  for (bool stream : {false,true}) {
+    Scripted plain({thought("Add"), answer("4")}), capable({thought("Add"), answer("4")});
+    plain.vision_available = false;
+    plain.fallback = capable.fallback = "xhigh";
+    const auto a = response(plain, request(), stream);
+    const auto b = response(capable, parts, stream);
+    CHECK(!plain.projected && !capable.projected);
+    CHECK(a.content == b.content && a.reasoning == b.reasoning && a.finish == b.finish);
+    CHECK(plain.calls.size() == 2 && capable.calls.size() == 2);
+    CHECK(plain.calls[0].prompt == ultra && capable.calls[0].prompt == ultra);
+    CHECK(plain.calls[1].prompt == capable.calls[1].prompt);
+  }
   for (const auto* s : {"","off","none","minimal","max","1024"}) CHECK(!valid_default_effort(s));
   CHECK(ServerCallbacks{}.default_reasoning_effort == "high");
   auto req = request();
@@ -367,6 +389,16 @@ void plain_turns() {
     Scripted mm({thought("Inspect"), answer("4")});
     CHECK(response(mm, multimodal, stream).content == "4" && mm.projected);
     check_handoff(mm, 0);
+    // The on-demand session has no persistent projector. Only the actual
+    // image rows distinguish this turn from a shareable text request.
+    mm.vision_available = false;
+    EncodedPrompt mixed{{3, kImageRow, 4}, {{1, 1, 0, mm.image}}};
+    ChatTurn image_turn(mm, std::move(mixed), multimodal, mm.context, 128, {}, {});
+    auto demand = image_turn.demand();
+    CHECK(demand.protect_draft && demand.exclusive && !demand.prompt_data);
+    ChatTurn text_turn(mm, EncodedPrompt{{3, 4}, {}}, multimodal, mm.context, 128, {}, {});
+    demand = text_turn.demand();
+    CHECK(!demand.protect_draft && !demand.exclusive && demand.prompt_data);
     for (auto level : {"none","off"}) {
       Scripted off({tok.encode("OK<|eot|>")});
       auto direct = response(off, request(level, 2), stream);

@@ -163,7 +163,7 @@ public:
     // All registry activations, including lazy HTTP switches, use this session's vocabulary.
     config.tokenizer = load_tokenizer ? &tokenizer : nullptr;
     std::optional<rdna4::AdmissionRequest> projector_plan;
-    if (model.projector) {
+    if (model.eager_projector()) {
       config.max_slots = 1;
       try {
         if (!probe_and_admit(model, config, projector_plan.emplace(), error)) return false;
@@ -179,7 +179,8 @@ public:
       error = "Engine init failed: " + error;
       return false;
     }
-    if (model.projector && !activate_projector(*model.projector, *projector_plan, error)) return false;
+    if (model.eager_projector() && !activate_projector(*model.projector, *projector_plan, error)) return false;
+    configure_on_demand_vision(model);
     std::printf("[MODEL] loaded %s (ctx=%d, draft=%s, spec=%s, spec-sample=%s)\n", model.id.c_str(), config.max_ctx,
                 engine.has_draft() ? config.draft_path.c_str() : "none", config.use_spec ? "on" : "off",
                 !config.use_spec || config.spec_sample == rdna4::SpecSample::Off ? "off" :
@@ -202,6 +203,14 @@ public:
   }
 
   bool has_projector() const override { return vision_ && vision_->is_active(); }
+
+  void configure_on_demand_vision(const rdna4::ModelEntryConfig& model) {
+    on_demand_.reset();
+    if (model.projector && model.projector->on_demand) {
+      on_demand_.emplace(*model.projector);
+      vision_model_ = model.id;
+    }
+  }
 
   std::string media_marker() const override {
     return has_projector() && !vision_->info().default_marker.empty()
@@ -302,6 +311,8 @@ private:
       const rdna4::VisionPreparedPrompt& prepared, std::string& error);
 
   std::unique_ptr<rdna4::VisionSession> vision_;
+  std::optional<rdna4::OnDemandVision> on_demand_;
+  std::string vision_model_;
   std::list<Projection> projections_;
   size_t projection_bytes_ = 0;
   bool engine_started_ = false;
@@ -366,6 +377,104 @@ bool EngineSession::prepare_multimodal(const rdna4::RenderedPrompt& prompt,
   out = {};
   error.clear();
   is_client_error = false;
+  if (on_demand_) {
+    if (!engine.weights().is_gguf || !engine.weights().embed.is_bf16) {
+      error = "Image projection requires a compatible GGUF decoder";
+      return false;
+    }
+    const auto start = now_ms();
+    bool loaded = false;
+    const bool gpu = on_demand_->device() == VisionDevice::GPU;
+    const char* device = gpu ? "gpu" : "cpu";
+    VisionDecoder decoder;
+    engine.restore_after_vision();
+    if (gpu) {
+      const auto live = query_mem_stats();
+      decoder.has_adapter_luid = live.luid_ok && live.hip_luid_matched;
+      decoder.node_mask = live.adapter_node_mask;
+      std::copy_n(live.adapter_luid, decoder.adapter_luid.size(), decoder.adapter_luid.begin());
+    }
+    auto check = [&](const char* phase, std::string& why) {
+      auto m = query_mem_stats();
+      std::printf("[VISION] %s LOCAL=%.1f/%.1f MiB NON_LOCAL=%.2f MiB draft=%d t=%.1fms\n",
+                  phase, m.vram_local_usage / 1048576., m.vram_local_budget / 1048576.,
+                  m.vram_nonlocal_usage / 1048576., engine.has_draft(), now_ms() - start);
+      std::fflush(stdout);
+      return check_post_load_residency(m, vision_model_, device, engine.max_ctx(), why);
+    };
+    auto admit = [&](VisionMemoryEstimate peak, std::string& why) {
+      AdmissionRequest plan;
+      plan.model_id = vision_model_;
+      plan.device_label = device;
+      plan.max_ctx = engine.max_ctx();
+      plan.has_draft = engine.has_draft();
+      plan.phase_name = "image_encode";
+      auto live = query_mem_stats();
+      size_t park = 0;
+      if (gpu) {
+        // Allow for Vulkan pipelines, driver allocations and changing desktop usage.
+        constexpr uint64_t margin = kVramSafetyReserveBytes + (160ull << 20);
+        if (!live.dxgi_ok || live.vram_local_usage > live.vram_local_budget ||
+            peak.vram_local > UINT64_MAX - margin) {
+          why = "No reliable local GPU budget for vision";
+          return false;
+        }
+        const auto free = live.vram_local_budget - live.vram_local_usage;
+        if (peak.vram_local + margin > free)
+          park = engine.weights().plan_offload(peak.vram_local + margin - free);
+        plan.add_vram_nonlocal = peak.vram_nonlocal;
+        std::printf("[VISION] available=%.1f peak=%.1f park=%.1f MiB NON_LOCAL=%.2f+%.2f MiB\n",
+                    free / 1048576., peak.vram_local / 1048576., park / 1048576.,
+                    live.vram_nonlocal_usage / 1048576., peak.vram_nonlocal / 1048576.);
+      }
+      if (peak.host_ram > UINT64_MAX - park) { why = "Vision RAM estimate overflow"; return false; }
+      const auto bytes = peak.host_ram + park;
+      plan.add_host_ram = bytes;
+      if (live.ram_ok && (live.ram_avail_phys_bytes < kRamSafetyReserveBytes ||
+                          live.ram_avail_phys_bytes - kRamSafetyReserveBytes < bytes)) {
+        // The decoder only reads the embedding table on CPU after upload.
+        engine.weights().embed.gguf.trim_except("token_embd.weight");
+        const auto before = live.ram_avail_phys_bytes;
+        live = query_mem_stats();
+        std::printf("[VISION] trimmed GGUF, available RAM %.1f -> %.1f MiB\n",
+                    before / 1048576., live.ram_avail_phys_bytes / 1048576.);
+      }
+      if (park) {
+        if (!check_memory_admission(live, plan, why)) return false;
+        engine.park_for_vision(park);
+        live = query_mem_stats();
+        std::printf("[VISION] parked LOCAL=%.1f MiB draft=%d t=%.1fms\n",
+                    live.vram_local_usage / 1048576., engine.has_draft(), now_ms() - start);
+        plan.add_host_ram = peak.host_ram;
+      }
+      plan.add_vram_local = peak.vram_local;
+      loaded = check_memory_admission(live, plan, why);
+      return loaded;
+    };
+    bool ok = false;
+    try {
+      ok = on_demand_->prepare(tokenizer, H, engine.max_ctx(), prompt, images, admit, out,
+                               error, is_client_error, decoder, check);
+    } catch (...) {
+      engine.restore_after_vision();
+      throw;
+    }
+    // prepare owns the DLL, so all Vulkan allocations are gone before H2D.
+    engine.restore_after_vision();
+    if (gpu && loaded) {
+      std::string why;
+      if (!check("restored", why)) {
+        error = why;
+        is_client_error = false;
+        return false;
+      }
+    }
+    if (!ok) return false;
+    std::printf("[VISION] %s images=%zu cache=%s prepare=%.1fms\n", device, images.size(),
+                loaded ? "miss" : "hit", now_ms() - start);
+    std::fflush(stdout);
+    return true;
+  }
   if (!vision_) return ModelSession::prepare_multimodal(prompt, images, out, error, is_client_error);
   struct ClearRequest {
     VisionSession& session;
@@ -784,6 +893,16 @@ int CommandLine::run() {
   }
   auto app = models_config_path ? rdna4::load_app_config(*models_config_path, defaults, overrides)
                                 : rdna4::resolve_app_config(defaults, overrides);
+  // On Windows the HIP resource cache otherwise retains hipFree'd VRAM,
+  // making it unavailable to Vulkan. Set before the first HIP call.
+  for (const auto& model : app.registry.models()) {
+    if (model.projector && model.projector->on_demand &&
+        model.projector->device == rdna4::ProjectorDevice::GPU) {
+      if (_putenv_s("GPU_RESOURCE_CACHE_SIZE", "0"))
+        throw std::runtime_error("Cannot disable HIP resource cache for GPU vision");
+      break;
+    }
+  }
   // If this build has no batch runtime at all, even --max-slots 2 takes
   // the original path without starting an owner thread or allocating channels.
   const int slots = has_batch_adapter<rdna4::Engine> ? app.server.max_slots : 1;
@@ -1011,13 +1130,14 @@ int CommandLine::run() {
         if (from.model_path != to.model_path || from.tokenizer_path != to.tokenizer_path ||
             from.draft_path != to.draft_path || from.hsaco_path != to.hsaco_path ||
             from.context_length != to.context_length || from.use_graphs != to.use_graphs ||
-            from.projector || to.projector || eng_session.has_projector() ||
+            from.eager_projector() || to.eager_projector() || eng_session.has_projector() ||
             !eng_session.engine.weights().is_gguf) {
           return rdna4::ModelManager::HotSwapStatus::Incompatible;
         }
         if (!eng_session.engine.swap_weight_delta(to.weight_delta_path, to.use_spec, &error)) {
           return rdna4::ModelManager::HotSwapStatus::Failed;
         }
+        eng_session.configure_on_demand_vision(to);
         std::printf("[MODEL] hot-swapped %s -> %s (ctx=%d, spec=%s)\n",
                     from.id.c_str(), to.id.c_str(), to.context_length, to.use_spec ? "on" : "off");
         std::fflush(stdout);

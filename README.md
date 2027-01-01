@@ -4,9 +4,11 @@ Native C++20 + HIP (`gfx1201`) inference engine for **Meta Muse-Glimmer-1.5-30B*
 
 [![Watch the 15s launch trailer](docs/promo_thumb_v2_1.jpg)](https://github.com/Thejuampi/tj-rdna4-hip/releases/download/v2.1.0/tj_rdna4_hip_v2_1_promo.mp4)
 
-[Watch the 15s trailer (1080p 60fps MP4)](https://github.com/Thejuampi/tj-rdna4-hip/releases/download/v2.1.0/tj_rdna4_hip_v2_1_promo.mp4) · [Release v3.5.0](https://github.com/Thejuampi/tj-rdna4-hip/releases/tag/v3.5.0)
+[Watch the 15s trailer (1080p 60fps MP4)](https://github.com/Thejuampi/tj-rdna4-hip/releases/download/v2.1.0/tj_rdna4_hip_v2_1_promo.mp4) · [Release v3.5.1](https://github.com/Thejuampi/tj-rdna4-hip/releases/tag/v3.5.1)
 
 The bundled [server configuration](models.config.json) now preloads **glimmer obliterated 1.5 ultra** and defaults to **xhigh** reasoning. Point the GGUF paths at your local files and keep the [Ultra patch](patches/README.md) alongside the configuration. Set `default_model` to `glimmer 1.5` for the base model. Clients that send `model` or `reasoning_effort` explicitly override the corresponding setting. A multi-model HTTP request still requires a model ID.
+
+For long solo chats, the server now reserves KV capacity up to the configured context when the GPU budget allows. On an RX 9070 XT, Ultra xhigh kept DFlash active at **226,539 prompt tokens**. The server still maps at most 4K tokens of lookahead plus speculative slack. See the [memory replay](tests/repro_dflash_memory.py) to reproduce the growth test.
 
 ## Performance
 

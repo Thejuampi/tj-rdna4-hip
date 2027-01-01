@@ -115,6 +115,45 @@ void captured_growth(MemStats m) {
   }
 }
 
+void long_solo_growth(MemStats m) {
+  // Ultra on RX 9070 XT. The former 768-page tier forced replacements
+  // at 193717 and 201634. The latter shed DFlash at 14.5636/14.4079 GiB.
+  constexpr double GiB = 1073741824.;
+  constexpr auto page = KVPool::bytes_per_page_all();
+  m.vram_local_usage = uint64_t(11.372 * GiB);
+  m.vram_local_budget = uint64_t(14.365 * GiB);
+  m.vram_nonlocal_usage = 97914880;
+  for (int initial : {64, 159}) { // startup and post-compaction reclaim
+    BatchBudget b{294912,initial};
+    b.draft = true;
+    auto live = m;
+    int changes = 0;
+    for (uint32_t prompt : {71350,191740,193717,199719,201634,215511,223880,290900}) {
+      const auto p = plan_turn(live,b,{prompt,32768});
+      CHECK(p.status == AdmitStatus::Granted && p.target == 1152);
+      CHECK(p.pages == std::min(1152u,(prompt+4096+31+255)/256));
+      if (p.growth) {
+        ++changes;
+        live.vram_local_usage += p.target * page;
+        CHECK(batch_resident(live,true,198ull<<20));
+        b.capacity = p.target;
+      } else CHECK(!p.additional);
+    }
+    CHECK(changes == 1);
+  }
+  // Smaller budget: preserve the secondary and runtime reserves, still
+  // cover 200K + lookahead. No spare allocation near the NON_LOCAL cap.
+  BatchBudget b{294912,64};
+  b.draft = true;
+  m.vram_local_budget = uint64_t(13.530 * GiB);
+  const auto p = plan_turn(m,b,{71350,32768});
+  CHECK(p.status == AdmitStatus::Granted && p.target >= 798 && p.target < 1152);
+  CHECK(batch_resident(m,true,p.target * page + (198ull<<20)));
+  m.vram_nonlocal_usage = kMaxNonLocalVramBytes;
+  auto tight = plan_turn(m,b,{71350,32768});
+  CHECK(tight.status == AdmitStatus::Granted && tight.target == tight.pages);
+}
+
 void live_admission(MemStats m) {
   // task-7061, lines 6 and 16-18. Rounding of the DXGI log cannot
   // change the decision, even when the requested output is just one row.
@@ -175,6 +214,7 @@ int main() {
   live_admission(m);
   sustained_chat(m);
   captured_growth(m);
+  long_solo_growth(m);
   shared_admission(m);
   BatchBudget b{DEFAULT_MAX_CTX, 64, 33, 8192, false, true, true};
   TurnDemand d{4000,4096,0,false};

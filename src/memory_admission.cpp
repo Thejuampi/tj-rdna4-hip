@@ -163,20 +163,24 @@ TurnPlan plan_turn(const MemStats& m, const BatchBudget& b, const TurnDemand& de
   // entering long solo sessions, amortize the 52 replacements and graph
   // captures. Buy spare capacity only if the ENTIRE new pool fits alongside
   // the old one, a future secondary and the larger concurrent reserves.
-  // No slot owns or maps the spare pages. Skip this optimization on retry
-  // with a large pool, or if even the concurrent NON_LOCAL margin is tight.
+  // No slot owns or maps the spare pages. The pair limit constrains two
+  // active requests, not the lifetime of a solo chat. A reclaimed pool
+  // after compaction can also start above 128 pages.
   if (grow && !pair && b.draft && !b.need_secondary && !b.pending_local &&
-      b.capacity <= 128 && required > 128) {
+      required > 128 && p.target < limit) {
     auto spare = overhead;
     spare.add(slide, 2);
     spare.add(ring, 10);
     spare.add(limit * sizeof(int), FULL_LAYERS);
-    const int ceiling = std::min(limit, 2 * ((pair_limit + PAGE_TOKENS - 1) / PAGE_TOKENS));
-    for (int n = ceiling / 32 * 32; n > p.target; n -= 32) {
-      if (batch_resident(m, true, n * page + spare.total + kBatchRuntimeAllowance, b.pending_nonlocal)) {
+    // Bound the search even for very large configured contexts. A failed
+    // elective plan leaves the ordinary stepped/exact fallback unchanged.
+    int hi = limit;
+    while (p.target < hi) {
+      const int n = p.target + (hi - p.target + 1) / 2;
+      if (batch_resident(m, true, n * page + spare.total + kBatchRuntimeAllowance, b.pending_nonlocal))
         p.target = n;
-        break;
-      }
+      else
+        hi = n - 1;
     }
   }
   p.growth = checked_mul(p.target - b.capacity, page);

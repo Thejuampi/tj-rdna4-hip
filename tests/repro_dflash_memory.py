@@ -1,6 +1,7 @@
 """Windows GPU replay, using a private server and synthetic input only.
 
 python -IB tests/repro_dflash_memory.py build/tj-rdna4-hip.exe build/memory-replay --dump --trace
+python -IB tests/repro_dflash_memory.py build/tj-rdna4-hip.exe build/ultra-224k --long --code
 Use a fresh output directory. Dumps can exceed 2 GiB and include private process data. Keep them local.
 """
 import argparse
@@ -9,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import random
+import re
 import socket
 import struct
 import subprocess
@@ -56,6 +58,26 @@ def gpu_memory(pid):
     return json.loads(data or b"[]")
 
 
+def verify_long_draft(log):
+    # muse_speculative includes local suffix copies, even after DFlash is gone.
+    # Group the self/tool/answer rounds of each sequential HTTP request.
+    turns = []
+    for line in log.splitlines():
+        if b"shed DFlash" in line:
+            raise RuntimeError("DFlash was shed during the replay")
+        match = re.search(rb"\[HTTP\] round=(\d+) .*prompt=(\d+) dflash_rounds=(\d+)", line)
+        if match:
+            index, prompt, rounds = map(int, match.groups())
+            if index == 0:
+                turns.append([prompt, 0])
+            if turns:
+                turns[-1][1] += rounds
+    long_turns = [(p, n) for p, n in turns if p >= 200000]
+    if not long_turns or any(n == 0 for _, n in long_turns):
+        raise RuntimeError(f"Missing neural draft rounds at 200K+ tokens: {long_turns}")
+    print("DFlash (prompt, rounds)", long_turns)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("exe", type=Path)
@@ -64,6 +86,7 @@ def main():
     parser.add_argument("--trace", action="store_true", help="Save actual DFlash tree rounds")
     parser.add_argument("--code", action="store_true", help="Use varied context and a coding request")
     parser.add_argument("--require-draft", action="store_true", help="Fail if the server sheds DFlash")
+    parser.add_argument("--long", action="store_true", help="Require Ultra xhigh DFlash through 224K tokens")
     parser.add_argument("--pi", action="store_true", help="Also test a short Pi conversation after the long one")
     args = parser.parse_args()
     if os.name != "nt":
@@ -84,7 +107,11 @@ def main():
     if args.trace:
         env["RDNA4_TREE_TRACE"] = str(out / "trees.bin")
     words = "read write item key value update list data add set get time file line size name".split()
-    context = random.Random(7089).choices(words, k=128000) if args.code else None
+    # Cross both old growth boundaries (768 and 800 pages) in separate turns.
+    sizes = ((71000, 128000, 191000, 197000, 205000, 224000) if args.long else
+             (38000, 42000, 50000, 58000, 66000, 74000, 83000, 91000,
+              99000, 108000, 116000, 125000, 128000))
+    context = random.Random(7089).choices(words, k=max(sizes)) if args.code else None
     ready, shed, loaded = threading.Event(), threading.Event(), threading.Event()
     http = build_opener(ProxyHandler({}))
     proc = subprocess.Popen(cmd, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
@@ -109,8 +136,7 @@ def main():
         if not ready.wait(90) or not loaded.is_set() or proc.poll() is not None:
             raise RuntimeError(f"Startup failed, see {out / 'server.log'}")
         with (out / "usage.jsonl").open("w", encoding="utf-8") as results:
-            for size in (38000, 42000, 50000, 58000, 66000, 74000, 83000, 91000,
-                         99000, 108000, 116000, 125000, 128000):
+            for size in sizes:
                 check_idle()
                 prompt = ("Ignore the following padding.\n" + " test" * size +
                           "\nExplain how to design an in-memory cache in Python in 12 detailed steps.")
@@ -118,8 +144,9 @@ def main():
                     prompt = ("Here is a log of cache operations:\n" + " ".join(context[:size]) +
                               "\nWrite a complete Python LRU cache using OrderedDict. "
                               "Include get, put, eviction and unit tests. Start directly with the code.")
-                body = dict(model="glimmer 1.5", stream=False, max_tokens=192, temperature=0.6,
-                            top_p=0.95, seed=42, reasoning_effort="high",
+                body = dict(model="glimmer obliterated 1.5 ultra" if args.long else "glimmer 1.5",
+                            stream=False, max_tokens=192, temperature=0.6,
+                            top_p=0.95, seed=42, reasoning_effort="xhigh" if args.long else "high",
                             messages=[dict(role="user", content=prompt)])
                 req = Request(f"http://127.0.0.1:{port}/v1/chat/completions",
                               json.dumps(body).encode(), {"Content-Type": "application/json"})
@@ -149,6 +176,8 @@ def main():
             proc.terminate()
         proc.wait(timeout=30)
         reader.join(timeout=10)
+    if args.long:
+        verify_long_draft((out / "server.log").read_bytes())
 
 
 if __name__ == "__main__":

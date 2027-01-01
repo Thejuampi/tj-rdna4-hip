@@ -34,6 +34,7 @@ public:
   void assert_writable(int s, int first_page, int page_count) const;
   const Slot& operator[](int s) const { return slots_.at(s); }
   void grow(int capacity);
+  void shrink(int capacity);
   bool reserve(int s, int count);
   bool reserve_and_share(int dst, int src, int total_logical, int shared_count);
   void map(int s, int count);

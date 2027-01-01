@@ -21,6 +21,8 @@ uint64_t estimate_gguf_weights_vram_bytes(const std::string& path, uint64_t* loa
 // DFlash weights, KV rings and device workspace. Graph/runtime costs are separate.
 uint64_t estimate_draft_vram_bytes(const std::string& path, int max_t = DEFAULT_MAXT);
 
+// Two active slots need extra LOCAL headroom. Pending NON_LOCAL charges
+// also retain the guard even if only one slot is active.
 inline constexpr uint64_t kBatchLocalReserve = 328ull << 20;
 inline constexpr uint64_t kBatchNonLocalReserve = 4ull << 20;
 inline constexpr uint64_t kBatchRuntimeAllowance = 64ull << 20;

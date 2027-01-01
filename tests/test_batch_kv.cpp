@@ -1,5 +1,6 @@
 #define RDNA4_KV_REPLAY
 #include "test_prefix_replay.cpp"
+#include <bit>
 #include <set>
 
 namespace {
@@ -193,6 +194,59 @@ void rollback() {
   }
 }
 
+void shrink_recovery() {
+  RecoverHip recover;
+  BatchPages fragmented(5);
+  CHECK(fragmented.reserve(1,2));
+  fragmented.map(1,2);
+  CHECK(fragmented.reserve(0,2));
+  fragmented.map(0,2);
+  expect_logic_error([&] { fragmented.shrink(4); }); // live peer
+  fragmented.retire(1);
+  CHECK(fragmented[0].map == IDs({2,3}));
+  expect_logic_error([&] { fragmented.shrink(2); }); // logical count misses ID 3
+  fragmented.pin(0);
+  expect_logic_error([&] { fragmented.shrink(4); });
+  fragmented.unpin(0);
+  fragmented.shrink(4);
+  CHECK(fragmented[0].map == IDs({2,3}) && fragmented.available() == 2);
+  check_pool(fragmented,0);
+
+  for (int failure = 0; failure < 52; ++failure) {
+    KVPool kv;
+    kv.max_pages = 4;
+    kv.shared = std::make_unique<KVPool::Shared>(0);
+    kv.grow_physical(4);
+    auto& pages = kv.shared->pages;
+    CHECK(pages.reserve(0,2));
+    pages.map(0,2);
+    for (int i=0; i<13; ++i) {
+      kv.full_k[i][131071] = 10+i; kv.full_v[i][65536] = 30+i;
+      kv.full_ks[i][1023] = std::bit_cast<_Float16>(uint16_t(0x3100+i));
+      kv.full_vs[i][512] = std::bit_cast<_Float16>(uint16_t(0xb100+i));
+    }
+    auto intact = [&] {
+      CHECK(pages[0].map == IDs({0,1}) && simulated_planes.size() == 52);
+      for (int i=0; i<13; ++i)
+        CHECK(kv.full_k[i][131071] == 10+i && kv.full_v[i][65536] == 30+i &&
+              std::bit_cast<uint16_t>(kv.full_ks[i][1023]) == 0x3100+i &&
+              std::bit_cast<uint16_t>(kv.full_vs[i][512]) == 0xb100+i);
+    };
+    const auto epoch = kv.generation;
+    fail_after = failure;
+    CHECK(!kv.shrink_physical(2));
+    fail_after = -1;
+    CHECK(kv.cap_pages == 2 && pages.capacity() == 2 && !pages.reserve(0,3));
+    CHECK(kv.generation == epoch + (failure > 0));
+    for (int i=0; i<52; ++i) CHECK(kv.shared->plane_pages[i] == (i < failure ? 2 : 4));
+    intact();
+    if (failure % 2) CHECK(kv.shrink_physical(2));
+    kv.grow_physical(3);
+    CHECK(pages.capacity() == 3 && pages.available() == 1);
+    intact();
+  }
+}
+
 void mapped_snapshot() {
   CacheDir tmp;
   Fixture f;
@@ -246,6 +300,8 @@ int main() {
   share_guards_and_trim();
   fragmented();
   rollback();
+  shrink_recovery();
+  std::puts("PASS free-tail shrink, fragmented map, peer/pin guards and all 52 partial shrink failures with regrowth");
   mapped_snapshot();
   CHECK(simulated_planes.empty());
   std::puts("PASS shared prefix, trim, retirement, write guards, 3000 fragmented operations, dual pins, 52 growth failures/retries, mapped RAM and disk bytes");

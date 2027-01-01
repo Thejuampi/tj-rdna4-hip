@@ -436,7 +436,7 @@ void Engine::shutdown() {
   destroy_graphs();
   d_draft_feats_ = nullptr;
   draft_.reset();
-  draft_reload_after_ms_ = 0;
+  draft_reload_after_ms_ = draft_cooldown_ms_ = draft_backoff_reset_ms_ = 0;
   delta_.reset();
   graphs_warmed_ = false;
   reset();
@@ -2050,7 +2050,7 @@ void Engine::bench_draft(int pos0) {
 
 namespace {
 constexpr double kGiB = 1073741824.0;
-constexpr double kDraftCooldownMs = 30000.0;
+constexpr double kDraftStableMs = 60000.0;
 
 constexpr int64_t local_headroom(const MemStats& ms) {
   return static_cast<int64_t>(ms.vram_local_budget) - static_cast<int64_t>(ms.vram_local_usage);
@@ -2077,6 +2077,17 @@ MemStats trim_and_query_vram(hipStream_t stream) {
 }
 } // namespace
 
+void Engine::defer_draft_reload() {
+  const double now = now_ms();
+  // Only time spent resident counts toward recovery, including at the 60s cap.
+  if (draft_backoff_reset_ms_ && now >= draft_backoff_reset_ms_) draft_cooldown_ms_ = 0;
+  draft_backoff_reset_ms_ = 0;
+  if (draft_cooldown_ms_ == 0) draft_cooldown_ms_ = 10000.0;
+  else if (draft_cooldown_ms_ == 10000.0) draft_cooldown_ms_ = 30000.0;
+  else draft_cooldown_ms_ = 60000.0;
+  draft_reload_after_ms_ = now + draft_cooldown_ms_;
+}
+
 void Engine::shed_draft() {
   // The caller drained the stream. Invalidate graphs before freeing their feature buffer.
   set_draft_feats(nullptr);
@@ -2084,7 +2095,7 @@ void Engine::shed_draft() {
   ckpt_.draft_k.clear();
   ckpt_.draft_v.clear();
   trim_default_pool();
-  draft_reload_after_ms_ = now_ms() + kDraftCooldownMs;
+  defer_draft_reload();
 }
 
 void Engine::check_vram_pressure(int needed_tokens) {
@@ -2105,15 +2116,20 @@ void Engine::check_vram_pressure(int needed_tokens) {
 void Engine::maybe_reload_draft() {
   if (cfg_.strict_memory || cfg_.draft_path.empty() || draft_ || now_ms() < draft_reload_after_ms_) return;
   if (!draft_fits(query_mem_stats())) return;
+  reload_admitted_draft();
+}
+
+void Engine::reload_admitted_draft() {
   draft_ = std::make_unique<DFlashDraft>();
   std::string err;
   if (!draft_->load(*this, cfg_.draft_path, &err)) {
     std::fprintf(stderr, "[VRAM-GUARD] draft reload failed: %s\n", err.c_str());
     set_draft_feats(nullptr);
     draft_.reset();
-    draft_reload_after_ms_ = now_ms() + kDraftCooldownMs;
+    defer_draft_reload();
     return;
   }
+  draft_backoff_reset_ms_ = now_ms() + kDraftStableMs;
   std::printf("[VRAM-GUARD] reloaded DFlashDraft\n");
   std::fflush(stdout);
 }
@@ -2337,7 +2353,13 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
     if (chat_cache) archive_prefix();
     reset();
     forget_live_checkpoint();
-    if (!cfg_.strict_memory && P <= cfg_.initial_kv_tokens && kv_.shrink_to(cfg_.initial_kv_tokens))
+    if constexpr (Batch) {
+      if (seq->cold_pages && !draft_on &&
+          int64_t(seq->cold_pages) * PAGE_TOKENS >= std::min(cfg_.max_ctx, P + 32)) {
+        seq->yield(Phase::Cold);
+        draft_on = draft_ && draft_->ready();
+      }
+    } else if (!cfg_.strict_memory && P <= cfg_.initial_kv_tokens && kv_.shrink_to(cfg_.initial_kv_tokens))
       destroy_graphs();
   }
 
@@ -2669,7 +2691,10 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
   };
 
   while (cont) {
-    if constexpr (Batch) seq->yield(Phase::Decode);
+    if constexpr (Batch) {
+      seq->yield(Phase::Decode);
+      if (seq->pressure_stop) break; // Pending anchor has not been written.
+    }
     // Invariant here: resident_ids_.size() == P + res.out_ids.size() - 1 == pos_
     const int cyc_p = detect_cycle(res.out_ids);
     const int distance = cyc_p ? cyc_p : detect_ngram_loop(res.out_ids);
@@ -2983,7 +3008,10 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
 
   res.decode_ms = now_ms() - t_dec0;
   if (trace_path) flush_trace();
-  if constexpr (Batch) seq->stats = spec;
+  if constexpr (Batch) {
+    seq->stats = spec;
+    if (seq->pressure_stop) return res; // Keep the committed windows exactly as fenced.
+  }
   else last_spec = spec;
   // Serving can retain a complete target while the draft window warms across turns.
   if (draft_on && (draft_disabled || (!live_cache && !draft_writes_.retains(pos_, WIN, draft_ring)))) {

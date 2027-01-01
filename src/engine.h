@@ -275,7 +275,11 @@ private:
   void check_vram_pressure(int needed_tokens);
   void shed_draft();
   void maybe_reload_draft();
+  void reload_admitted_draft();
+  void defer_draft_reload();
   double draft_reload_after_ms_ = 0;
+  double draft_cooldown_ms_ = 0;
+  double draft_backoff_reset_ms_ = 0;
 
   int pos_ = 0;
   std::vector<int> resident_ids_;

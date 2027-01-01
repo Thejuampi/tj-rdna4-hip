@@ -23,6 +23,11 @@ $cases = [ordered]@{
   writeShared = 'SharedReadOnly'; freeShared = 'PageConservation'; doubleCharge = 'AdmissionExact'
   smallDraftRing = 'DraftAvailableAfterRewind'; overwriteAnchor = 'AnchorSurvivesInternalRounds'
   eager = 'WindowBound'; skipMap = 'WindowMapped'; wipeHot = 'HotRollback'; untrimmed = 'TrimBeforeCheck'
+  skipShed = 'PostGrowRecovery'; skipRecheck = 'PostGrowRecovery'
+  ignoreHardCap = 'PressureStopsLaunch'; skipLaunchRecheck = 'PressureStopsLaunch'
+  wipeCleanStop = 'CleanStopPreservesKV'
+  earlyTrim = 'ReclaimSafe'; logicalOnly = 'ReclaimSafe'; lateBound = 'ReclaimSafe'
+  projectedReload = 'ReloadRechecked'
 }
 $names = if ($BaselineOnly) { 'none' } else { $cases.Keys }
 # Each case has its own TLC working files. Check the first counterexample

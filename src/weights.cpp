@@ -585,22 +585,26 @@ int KVPool::grow_target_pages(int needed_tokens) const {
 }
 
 // Publish each replacement only after both the copy and initialization
-// succeed. On failure the old capacity is still valid across ALL planes.
-// A retry skips already expanded planes and never recaptures a stale graph.
-static void resize_full_kv(KVPool& pool, int pages, bool preserve) {
+// succeed. Every plane always covers the advertised capacity, even after
+// a partial growth or shrink. Only an optional shrink can decline on OOM.
+enum class KVResize { Grow, Shrink, Discard };
+static bool resize_full_kv(KVPool& pool, int pages, KVResize mode) {
+  const bool preserve = mode != KVResize::Discard;
   int plane = 0;
   bool changed = false;
   auto resize = [&]<class T>(T*& ptr, size_t width) {
     int* actual = pool.shared ? &pool.shared->plane_pages[plane++] : nullptr;
-    if (actual && *actual >= pages && preserve) return;
+    if (actual && (*actual == pages || (*actual > pages && mode == KVResize::Grow))) return true;
     const size_t old = preserve ? size_t(pool.cap_pages) * PAGE_TOKENS * width : 0;
     const size_t count = size_t(pages) * PAGE_TOKENS * width;
     if (!preserve && ptr) { (void)hipFree(ptr); ptr = nullptr; }
     T* next = nullptr;
-    CK_HIP(hipMalloc(reinterpret_cast<void**>(&next), count * sizeof(T)));
+    const auto status = hipMalloc(reinterpret_cast<void**>(&next), count * sizeof(T));
+    if (mode == KVResize::Shrink && status == hipErrorOutOfMemory) return false;
+    CK_HIP(status);
     try {
       if (old) CK_HIP(hipMemcpy(next, ptr, old * sizeof(T), hipMemcpyDeviceToDevice));
-      CK_HIP(hipMemset(next + old, 0, (count - old) * sizeof(T)));
+      if (count > old) CK_HIP(hipMemset(next + old, 0, (count - old) * sizeof(T)));
     } catch (...) {
       (void)hipFree(next);
       throw;
@@ -609,16 +613,16 @@ static void resize_full_kv(KVPool& pool, int pages, bool preserve) {
     if (ptr) (void)hipFree(ptr);
     ptr = next;
     if (actual) *actual = pages;
+    return true;
   };
   for (int i = 0; i < FULL_LAYERS; ++i) {
-    resize(pool.full_k[i], KV_DIM);
-    resize(pool.full_v[i], KV_DIM);
-    resize(pool.full_ks[i], KVH);
-    resize(pool.full_vs[i], KVH);
+    if (!resize(pool.full_k[i], KV_DIM) || !resize(pool.full_v[i], KV_DIM) ||
+        !resize(pool.full_ks[i], KVH) || !resize(pool.full_vs[i], KVH)) return false;
   }
   CK_HIP(hipDeviceSynchronize());
   if (pool.shared) pool.shared->pages.grow(pages);
   pool.cap_pages = pages;
+  return true;
 }
 
 bool KVPool::shrink_to(int target_tokens) {
@@ -628,7 +632,7 @@ bool KVPool::shrink_to(int target_tokens) {
   if (cap_pages <= std::max(128, target_pages * 2)) return false;
   int old_pages = cap_pages;
   CK_HIP(hipDeviceSynchronize());
-  resize_full_kv(*this, target_pages, false);
+  resize_full_kv(*this, target_pages, KVResize::Discard);
   std::printf("[KVPOOL] shrunk full KV %d -> %d pages (%d tok)\n", old_pages, cap_pages, cap_pages * PAGE_TOKENS);
   std::fflush(stdout);
   return true;
@@ -644,7 +648,7 @@ bool KVPool::ensure_tokens(int needed_tokens) {
   if (need_pages > max_pages) throw std::length_error("KV launch exceeds page table");
   int new_pages = grow_target_pages(needed_tokens);
   double t0 = now_ms();
-  resize_full_kv(*this, new_pages, true);
+  resize_full_kv(*this, new_pages, KVResize::Grow);
   {
     hipMemPool_t pool = nullptr;
     if (hipDeviceGetDefaultMemPool(&pool, 0) == hipSuccess && pool) (void)hipMemPoolTrimTo(pool, 0);
@@ -674,7 +678,17 @@ void KVPool::restore_sliding_from_host(const std::vector<uint16_t>& src_k, const
 
 void KVPool::grow_physical(int pages) {
   if (!shared || pages > 2 * max_pages) throw std::length_error("invalid physical pool size");
-  if (pages > cap_pages) resize_full_kv(*this, pages, true);
+  if (pages > cap_pages) resize_full_kv(*this, pages, KVResize::Grow);
+}
+
+bool KVPool::shrink_physical(int pages) {
+  if (!shared || shared->bound || pages <= 0 || pages > cap_pages)
+    throw std::logic_error("invalid physical KV shrink");
+  // Lower the common bound BEFORE replacing the first plane. A failed
+  // allocation leaves a mix of old and new planes, all safe at this bound.
+  shared->pages.shrink(pages);
+  cap_pages = pages;
+  return resize_full_kv(*this, pages, KVResize::Shrink);
 }
 
 void KVPool::allocate_secondary(bool draft) {

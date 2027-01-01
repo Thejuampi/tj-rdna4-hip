@@ -37,8 +37,12 @@ RingInit == [phase |-> "ready", pos |-> 4088, width |-> 0, rows |-> 0,
              saved |-> 3840, draft |-> TRUE]
 SwitchInit == [queue |-> <<1,2,3,4>>, leases |-> {}, done |-> {},
                epoch |-> 1, barrier |-> FALSE, bypass |-> FALSE]
-PressureInit == [phase |-> "admit", budget |-> 6, usage |-> 3, peak |-> 0,
-                 draft |-> TRUE, pressure |-> FALSE, launch |-> FALSE]
+hardCap == 107374182
+Committed == [pos |-> 512, checkpoint |-> 512, anchor |-> 256, map |-> <<2,1,3>>]
+PressureInit == Committed @@
+  [phase |-> "admit", budget |-> 6, usage |-> 3, peak |-> 0, nonlocal |-> 0,
+   pair |-> FALSE, draft |-> TRUE, rechecked |-> TRUE, retries |-> 0,
+   launch |-> FALSE, cleanStop |-> FALSE]
 CacheInit == [phase |-> "save", ram |-> 0, tips |-> {}, transfer |-> 0,
               visible |-> 0, complete |-> FALSE, id |-> 1]
 \* Multi-round chat turn (round=0 external <self> + internal round=1/2 tool/write
@@ -62,16 +66,25 @@ JoinedInit(cow) ==
 \* Owner projection. One page represents one bounded extension. At each
 \* edge the next verify32 crosses the current mapping. The second lane
 \* may own the same immutable first page, with no writes to either ring.
-WindowInit(cow) ==
+WindowInit(cow, strict) ==
   [PageInit EXCEPT !.map[0] = <<1>>, !.reserved[0] = 1,
     !.map[1] = IF cow THEN <<1>> ELSE <<>>, !.reserved[1] = IF cow THEN 1 ELSE 0,
     !.shared = Both(IF cow THEN 1 ELSE 0), !.free = Pages \ {1},
     !.ref[1] = IF cow THEN 2 ELSE 1] @@
   [phase |-> "plan", capacity |-> 1, pos |-> 256, wanted |-> 0,
    checkpoint |-> 256, trimmed |-> FALSE, epoch |-> 1, bound |-> 1,
-   high |-> 0, rejected |-> FALSE, wasHot |-> ~cow]
+   high |-> 0, rejected |-> FALSE, wasHot |-> ~cow, strict |-> strict,
+   draft |-> TRUE, pressure |-> FALSE, rechecked |-> FALSE]
+\* Solo reload projection. Two representative planes stand for the 52
+\* independently replaced arrays. Cold drops the old tail only after
+\* archive + reset. A hot continuation retains both IDs even across holes.
+ReclaimInit(cold, last) ==
+  [phase |-> "boundary", cold |-> cold, last |-> last, archived |-> FALSE,
+   map |-> <<1,last>>, capacity |-> 4, planes |-> <<4,4>>, next |-> 1,
+   draft |-> FALSE, fits |-> FALSE, nonlocal |-> hardCap]
 Init == \/ mode = "joined" /\ \E cow \in BOOLEAN : x = JoinedInit(cow)
-        \/ mode = "window" /\ \E cow \in BOOLEAN : x = WindowInit(cow)
+        \/ mode = "reclaim" /\ \E cold \in BOOLEAN, last \in {2,3} : x = ReclaimInit(cold,last)
+        \/ mode = "window" /\ \E cow, strict \in BOOLEAN : x = WindowInit(cow, strict)
         \/ mode = "pool" /\ x = PoolInit
         \/ mode = "commit" /\ x = CommitInit
         \/ mode = "ring" /\ x = RingInit
@@ -244,12 +257,13 @@ Switch ==
   \/ \E r \in x.leases :
        x' = [x EXCEPT !.leases = @ \ {r}, !.done = @ \cup {r}]
 
-\* plan_turn, grow_physical, post-trim telemetry, map/upload and launch.
+\* admit and ensure_window: model map publication at commit, hiding
+\* provisional uploads. Each trimmed telemetry read is an environment choice.
 \* A failed first admission keeps its previous mapping. Later failures
 \* stop the lane before another write. The peer map never moves.
 Window ==
   \/ /\ x.phase = "plan"
-     /\ x' = [x EXCEPT !.phase = "resize", !.trimmed = FALSE,
+     /\ x' = [x EXCEPT !.phase = "resize", !.trimmed = FALSE, !.rechecked = FALSE,
                !.wanted = IF Bug="eager" THEN N ELSE Len(x.map[0])+1]
   \/ /\ x.phase = "resize"
      /\ \E ok \in BOOLEAN :
@@ -257,7 +271,15 @@ Window ==
                !.epoch = @+1, !.capacity = IF ok THEN x.wanted ELSE @]
   \/ /\ x.phase = "check"
      /\ \E pressure \in BOOLEAN :
-        x' = [x EXCEPT !.trimmed = Bug # "untrimmed", !.bound = x.epoch,
+        x' = [x EXCEPT !.trimmed = Bug # "untrimmed", !.bound = x.epoch, !.pressure = pressure,
+               !.phase = IF ~pressure THEN "map"
+                         ELSE IF x.reserved[1]=0 /\ x.draft /\ ~x.strict /\ Bug # "skipShed"
+                              THEN "shed" ELSE "rollback"]
+  \/ /\ x.phase = "shed"
+     /\ x' = [x EXCEPT !.draft = FALSE, !.phase = IF Bug="skipRecheck" THEN "map" ELSE "recheck"]
+  \/ /\ x.phase = "recheck"
+     /\ \E pressure \in BOOLEAN :
+        x' = [x EXCEPT !.pressure = pressure, !.rechecked = TRUE,
                !.phase = IF pressure THEN "rollback" ELSE "map"]
   \/ /\ x.phase = "rollback"
      /\ LET drop == Bug="wipeHot" /\ x.wasHot /\ x.pos=256 IN
@@ -280,9 +302,53 @@ WindowMapped == IF mode="window" THEN
 HotRollback == IF mode="window" THEN x.wasHot /\ x.rejected =>
   x.pos>=256 /\ x.checkpoint=256 /\ x.map[0][1]=1 ELSE TRUE
 TrimBeforeCheck == IF mode="window" THEN x.phase="map" => x.trimmed ELSE TRUE
+PostGrowRecovery == IF mode="window" THEN
+  /\ (x.phase="rollback" /\ x.pressure /\ x.wasHot /\ ~x.strict => ~x.draft)
+  /\ (~x.draft => x.wasHot /\ ~x.strict)
+  /\ (x.phase="map" => ~x.pressure)
+  /\ (x.rechecked /\ x.phase="rollback" => x.pressure)
+  ELSE TRUE
 
-\* Normalized LOCAL units after safety margin. Concurrent growth costs
-\* two units plus a replacement plane, with a final recheck before launch.
+\* Phase::Cold is an owner fence. Model only reloads that need reclaim.
+\* A plane copy publishes its pointer atomically or fails with OOM. The
+\* post-trim LOCAL/DXGI verdict is independent of the projected saving.
+Reclaim ==
+  \/ /\ x.phase="boundary"
+     /\ x' = [x EXCEPT !.phase="size", !.archived=x.cold /\ Bug # "earlyTrim",
+                       !.map=IF x.cold THEN <<1>> ELSE @]
+  \/ /\ x.phase="size"
+     /\ x' = [x EXCEPT !.phase="copy", !.capacity=IF Bug="logicalOnly" THEN Len(x.map)
+                        ELSE IF Bug="lateBound" THEN @ ELSE x.map[Len(x.map)]]
+  \/ /\ x.phase="copy"
+     /\ \/ x' = [x EXCEPT !.phase="sample"]
+        \/ x' = [x EXCEPT !.planes[x.next]=IF Bug="logicalOnly" THEN Len(x.map) ELSE x.map[Len(x.map)],
+                          !.next=@+1, !.phase=IF x.next=2 THEN "sample" ELSE "copy"]
+  \/ /\ x.phase="sample"
+     /\ \E ok \in BOOLEAN, n \in {hardCap,hardCap+1} :
+        x' = [x EXCEPT !.fits=ok, !.nonlocal=n, !.phase="done",
+                       !.draft=Bug="projectedReload" \/ (ok /\ n<=hardCap)]
+ReclaimSafe == IF mode="reclaim" THEN
+  /\ (x.archived \/ x.map = <<1,x.last>>)
+  /\ Range(x.map) \subseteq 1..x.capacity
+  /\ \A j \in 1..2 : x.capacity <= x.planes[j]
+  ELSE TRUE
+ReloadRechecked == IF mode="reclaim" THEN x.draft => x.fits /\ x.nonlocal<=hardCap ELSE TRUE
+
+\* EngineBatchBackend::step at a fenced Decode boundary. LOCAL is normalized
+\* after reserves. NON_LOCAL straddles the exact byte cap. Each query can
+\* change independently. draft denotes a draft eligible for shedding.
+LaunchSample ==
+  /\ x.phase \in {"running","trim","postShed","retry"}
+  /\ \E b \in {3,4,6}, n \in {hardCap,hardCap+1} :
+     LET ok == x.usage <= b /\ (Bug="ignoreHardCap" \/ n <= hardCap)
+         next == CASE ok -> "done"
+                   [] x.phase="running" -> "trim"
+                   [] x.phase="retry" -> "retire"
+                   [] x.draft -> "shed"
+                   [] OTHER -> "wait"
+     IN x' = [x EXCEPT !.budget = b, !.nonlocal = n, !.rechecked = TRUE,
+              !.launch = ok, !.phase = next, !.cleanStop = next="retire" /\ ~x.pair]
+
 Pressure ==
   \/ /\ x.phase = "admit"
      /\ \E b \in {4,5,6} :
@@ -290,17 +356,23 @@ Pressure ==
        x' = [x EXCEPT !.budget = b, !.peak = IF fits THEN 6 ELSE 3,
                   !.phase = IF fits THEN "grow" ELSE "done"]
   \/ /\ x.phase = "grow"
-     /\ \E ok \in BOOLEAN :
+     /\ \E ok, pair, draft \in BOOLEAN :
        x' = [x EXCEPT !.usage = IF ok THEN 5 ELSE 3, !.peak = 0,
+                       !.pair = pair, !.draft = draft,
                        !.phase = IF ok THEN "running" ELSE "done"]
-  \/ /\ x.phase = "running"
-     /\ \E b \in {3,4,6} :
-       x' = [x EXCEPT !.budget = b, !.pressure = b < x.usage, !.phase = "check"]
-  \/ /\ x.phase = "check"
-     /\ x' = [x EXCEPT !.draft = ~x.pressure, !.usage = IF x.pressure THEN @-1 ELSE @,
-                       !.phase = "fenced"]
-  \/ /\ x.phase = "fenced"
-     /\ x' = [x EXCEPT !.launch = x.usage <= x.budget, !.phase = "done"]
+  \/ LaunchSample
+  \/ /\ x.phase = "shed"
+     /\ x' = [x EXCEPT !.draft = FALSE, !.usage = @-1, !.rechecked = FALSE,
+              !.launch = Bug="skipLaunchRecheck",
+              !.phase = IF Bug="skipLaunchRecheck" THEN "done" ELSE "postShed"]
+  \/ /\ x.phase = "wait" /\ x.retries = 0
+     /\ x' = [x EXCEPT !.retries = @+1, !.phase = "retry"]
+  \* Scheduler cancel followed by release. Only a solo clean stop stays hot.
+  \/ /\ x.phase = "retire"
+     /\ LET wipe == ~x.cleanStop \/ Bug="wipeCleanStop" IN
+        x' = [x EXCEPT !.phase = "done", !.pos = IF wipe THEN 0 ELSE @,
+              !.checkpoint = IF wipe THEN 0 ELSE @, !.anchor = IF wipe THEN 0 ELSE @,
+              !.map = IF wipe THEN <<>> ELSE @]
 
 \* transfer_full_prefix, archive_snapshot and atomic DiskKVCache::save/load.
 Cache ==
@@ -424,6 +496,7 @@ Work == /\ UNCHANGED mode
              [] mode="cache" -> Cache
              [] mode="anchor" -> Anchor
              [] mode="window" -> Window
+             [] mode="reclaim" -> Reclaim
              [] OTHER -> Pressure
 Next == Work \/ (Terminal /\ UNCHANGED vars)
 Spec == Init /\ [][Next]_vars /\ WF_vars(Work)
@@ -489,7 +562,14 @@ CheckpointConsistent == IF mode="ring" THEN x.saved%256=0 /\ x.saved<=x.pos ELSE
 LeaseSafety == IF mode="switch" THEN \A r \in x.leases : Model(r)=x.epoch ELSE TRUE
 BarrierSafety == IF mode="switch" THEN ~x.bypass ELSE TRUE
 ResizePeak == IF mode="pressure" THEN x.peak<=x.budget ELSE TRUE
-PressureStopsLaunch == IF mode="pressure" THEN x.launch => x.usage<=x.budget ELSE TRUE
+PressureStopsLaunch == IF mode="pressure" THEN
+  /\ (x.launch => x.rechecked /\ x.usage<=x.budget /\ x.nonlocal<=hardCap)
+  /\ x.retries <= 1
+  /\ (x.phase="retire" => x.retries=1 /\ ~x.launch /\ (x.cleanStop <=> ~x.pair))
+  ELSE TRUE
+CleanStopPreservesKV == IF mode="pressure" THEN x.cleanStop =>
+  ~x.launch /\ x.pos=Committed.pos /\ x.checkpoint=Committed.checkpoint /\
+  x.anchor=Committed.anchor /\ x.map=Committed.map ELSE TRUE
 DiskAtomicity == IF mode="cache" THEN x.visible=0 \/ (x.complete /\ x.visible=x.id) ELSE TRUE
 ExceptionClean == CASE mode="commit" -> \A i \in x.cancelled : x.tag[i]= <<>> /\ x.inputs[i]=0
                     [] mode="cache" -> x.complete \/ x.visible=0

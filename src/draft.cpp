@@ -316,7 +316,12 @@ bool DFlashDraft::load(Engine& eng, const std::string& path, std::string* err) {
   }
   auto fb = [&](size_t n, size_t m) { return static_cast<float*>(galloc(n * m * 4, gpu_allocs_)); };
   d_dx_ = fb(16, H); d_du_ = fb(16, H); d_dd_ = fb(16, 1664);
-  d_dq_ = fb(16, 4096); d_dz_ = fb(16, H);
+  // On the proposal stream, conv_in finishes reading du before Q is
+  // written, attention consumes Q before the next conv_in, and the
+  // fallback head runs last. All three graph bindings stay fixed.
+  static_assert(Q_DIM <= H);
+  d_dq_ = d_du_;
+  d_dz_ = d_du_;
   auto npz_tmp = [&](int n) { return gguf ? nullptr : fb(16, n); };
   d_dout_ = npz_tmp(H); d_dm1_ = npz_tmp(INTER);
   d_da_ = npz_tmp(4096);

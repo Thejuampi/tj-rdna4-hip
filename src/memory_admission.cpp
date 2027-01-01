@@ -95,9 +95,8 @@ void add_draft_workspace(DeviceAllocations& plan, uint64_t max_t, bool gguf) {
     fp32(block, INTER, 3);  // dm1, dm2, dact
     fp32(max_t, kv_width, 3);
   }
-  fp32(block, H, 3);  // dx, du, dz
+  fp32(block, H, 2);  // dx, du (also dq and dz)
   fp32(block, H / 4);  // dd
-  fp32(block, Q_DIM);
   fp32(max_t, H, 2);
   if (gguf) fp32(1, std::max(4 * block * INTER, checked_mul(4 * kv_width, max_t)));
   else fp32(39 * block, H);
@@ -107,14 +106,17 @@ void add_draft_workspace(DeviceAllocations& plan, uint64_t max_t, bool gguf) {
 } // namespace
 
 bool batch_resident(const MemStats& m, bool concurrent, uint64_t extra, uint64_t pending) {
+  if (m.vram_nonlocal_usage > kMaxNonLocalVramBytes) return false;
   if (!m.dxgi_ok || !m.hip_luid_matched)
     return !concurrent && !extra && !pending && !m.dxgi_ok;
   const auto limit = std::min(kMaxNonLocalVramBytes, m.vram_nonlocal_budget);
   if (m.vram_nonlocal_usage > limit || m.vram_local_usage >= m.vram_local_budget) return false;
   const auto nonlocal = limit - m.vram_nonlocal_usage;
   const auto local = m.vram_local_budget - m.vram_local_usage;
-  return pending <= nonlocal && kBatchNonLocalReserve <= nonlocal - pending &&
-         extra < local && kBatchLocalReserve < local - extra;
+  const auto nonlocal_reserve = (concurrent || pending > 0) ? kBatchNonLocalReserve : 0;
+  const auto local_reserve = concurrent ? kBatchLocalReserve : kVramSafetyReserveBytes;
+  return pending <= nonlocal && nonlocal_reserve <= nonlocal - pending &&
+         extra < local && local_reserve < local - extra;
 }
 
 TurnPlan plan_turn(const MemStats& m, const BatchBudget& b, const TurnDemand& demand) {

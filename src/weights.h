@@ -132,6 +132,7 @@ struct KVPool {
   };
   std::unique_ptr<Shared> shared;
   void grow_physical(int pages);
+  bool shrink_physical(int pages);
   void allocate_secondary(bool draft);
   void free_secondary(bool draft_only = false);
   void bind(int slot);

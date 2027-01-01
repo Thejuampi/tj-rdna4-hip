@@ -32,7 +32,26 @@ struct ReplayClock {
 } replay_clock;
 double now_ms() { return replay_clock.now; }
 MemStats simulated_memory;
+#ifdef RDNA4_BATCH_REPLAY
+struct MemoryScript {
+  std::vector<MemStats> samples;
+  std::function<MemStats()> measure;
+  size_t queries = 0, queries_at_wait = 0;
+  int waits = 0;
+} memory_script;
+MemStats query_mem_stats() {
+  if (memory_script.measure) return memory_script.measure();
+  if (memory_script.samples.empty()) return simulated_memory;
+  return memory_script.samples.at(memory_script.queries++);
+}
+void wait_pressure_retry() {
+  ++memory_script.waits;
+  memory_script.queries_at_wait = memory_script.queries;
+  replay_clock.now += 20;
+}
+#else
 MemStats query_mem_stats() { return simulated_memory; }
+#endif
 void print_mem_stats(const char*) {}
 }
 
@@ -123,6 +142,8 @@ hipError_t release_plane(void* p) {
 #ifdef RDNA4_BATCH_REPLAY
 int sliding_uploads = 0;
 bool hold_replaced = false, release_on_trim = true;
+bool release_on_draft_free = false, pressure_on_draft_load = false;
+int draft_loads = 0;
 int pool_trims = 0;
 hipError_t replay_trim() {
   ++pool_trims;
@@ -162,15 +183,23 @@ hipError_t capture_graph(hipGraphExec_t* exec) {
 }
 #define hipGraphInstantiate(exec,...) capture_graph(exec)
 #define hipGraphExecDestroy(...) (++graph_destroys, hipSuccess)
+int replay_launches = 0;
+bool fail_next_launch = false;
+hipError_t replay_launch() {
+  ++replay_launches;
+  return std::exchange(fail_next_launch, false) ? hipErrorLaunchFailure : hipSuccess;
+}
+#define hipGraphLaunch(...) replay_launch()
+#define hipModuleLaunchKernel(...) ((void)sizeof(hipModuleLaunchKernel(__VA_ARGS__)), replay_launch())
 #else
 #define hipGraphInstantiate(...) hipSuccess
 #define hipGraphExecDestroy(...) hipSuccess
-#endif
 #define hipGraphLaunch(...) hipSuccess
+#define hipModuleLaunchKernel(...) REPLAY_NOOP(hipModuleLaunchKernel(__VA_ARGS__))
+#endif
 #define hipMemsetAsync(...) hipSuccess
 #define hipMemcpyAsync(dst,src,n,kind,stream) replay_upload(dst,src,n,kind)
 #define hipModuleGetFunction(...) hipSuccess
-#define hipModuleLaunchKernel(...) REPLAY_NOOP(hipModuleLaunchKernel(__VA_ARGS__))
 #define hipModuleUnload(...) hipSuccess
 #define hipHostMalloc(...) hipErrorOutOfMemory // This fixture only stages greedy picks.
 #define hipHostFree(...) hipSuccess
@@ -195,9 +224,19 @@ std::vector<std::array<int,3>> injections;
 bool sequential_proposal = false;
 bool decline_proposal = false, interrupt_tail = false;
 namespace rdna4 {
+#ifdef RDNA4_BATCH_REPLAY
+DFlashDraft::~DFlashDraft() {
+  if (release_on_draft_free) simulated_memory.vram_local_usage = 0;
+}
+#else
 DFlashDraft::~DFlashDraft() = default;
+#endif
 bool DFlashDraft::load(Engine&,const std::string& path,std::string*) {
-  CHECK(path == "fixture-draft");
+  CHECK(std::filesystem::path(path).filename() == "fixture-draft");
+#ifdef RDNA4_BATCH_REPLAY
+  ++draft_loads;
+  if (pressure_on_draft_load) simulated_memory.vram_local_usage = simulated_memory.vram_local_budget;
+#endif
   std::fill(draft_rows.begin(),draft_rows.end(),-1);
   ready_ = true;
   return true;
@@ -245,6 +284,10 @@ struct Fixture {
     target_rows.fill(0);
     replay_clock = {};
     simulated_memory = {};
+#ifdef RDNA4_BATCH_REPLAY
+    memory_script = {};
+    fail_next_launch = false;
+#endif
     draft_proposals = 0;
     injections.clear();
     sequential_proposal = false;

@@ -6,7 +6,7 @@
 namespace {
 struct Oracle {
   PairInput input{};
-  int pairs = 0, proposals = 0, gathers = 0, invalidations = 0;
+  int pairs = 0, proposals = 0, gathers = 0, invalidations = 0, neural = 0;
   int stops[2]{};
   int commit[2]{}, offset[2]{}, fail_lane = -1;
   topk::Batch scores{};
@@ -32,6 +32,7 @@ void BatchGpu::submit_pair(const PairInput& p) {
   ++oracle.pairs;
 }
 void BatchGpu::propose(const SlotDeviceView&, int, int, int* out) {
+  ++oracle.neural;
   for (int j=0;j<15;++j) out[j] = j+2;
 }
 bool BatchGpu::propose_pair(const PairInput& input, int out[2][15]) {
@@ -345,6 +346,190 @@ void admission_faults() {
   }
 }
 
+void post_grow_pressure() {
+  for (bool extension : {false, true}) {
+    Owner f(true, true);
+    auto& kv = f.e.kv_;
+    auto& s = f.b->slots[0];
+    f.b->release(f.t[0]);
+    if (extension) f.t[0] = f.grant(3, {240,65536});
+    const auto old = kv.shared->pages[0].map;
+    const int capacity = kv.cap_pages;
+    // The copy of a replaced plane fills LOCAL. Only destroying the
+    // resident draft relieves pressure, even after a pool trim.
+    hold_replaced = release_on_draft_free = true;
+    release_on_trim = false;
+    if (!extension) f.t[0] = f.grant(3, {5300,1});
+    else f.b->start_round(f.t[0], f.req(5300,1));
+    hold_replaced = release_on_draft_free = false;
+    release_on_trim = true;
+    CHECK(kv.cap_pages > capacity && !f.e.draft_ && !s.draft_on);
+    CHECK(!s.device.draft_k[0] && s.device.binding_generation == kv.generation);
+    CHECK(!simulated_memory.vram_local_usage && kv.full_k[0][0] == 17);
+    const auto& map = kv.shared->pages[0].map;
+    CHECK(map.size() >= 21 && std::equal(old.begin(), old.end(), map.begin()));
+    if (!extension) f.b->start_round(f.t[0], f.req(5300,1));
+    CHECK(f.finish(0).out_ids.size() == 1 && s.pos == 5300);
+  }
+  // A paired attempt must leave its peer's draft intact. Persistent
+  // solo pressure must still roll back even when shedding is allowed.
+  for (int mode : {0,1,2}) {
+    const bool strict = mode == 1, pair = mode == 2;
+    Owner f(true, true);
+    if (!pair) f.b->release(f.t[0]);
+    const auto old = f.e.kv_.shared->pages[0].map;
+    f.e.cfg_.strict_memory = strict;
+    hold_replaced = true;
+    release_on_trim = false;
+    const auto a = f.b->admit(3,{5300,1});
+    hold_replaced = false;
+    release_on_trim = true;
+    simulated_memory.vram_local_usage = 0;
+    CHECK(a.status == (pair ? AdmitStatus::Wait : AdmitStatus::Rejected));
+    CHECK(a.error == "pressure after KV allocation");
+    CHECK(bool(f.e.draft_) == (strict || pair) && f.e.kv_.shared->pages[0].map == old);
+    CHECK(f.e.kv_.shared->pages[1].map.empty());
+  }
+}
+
+void reload_backoff() {
+  CacheDir tmp;
+  Owner f(true, true);
+  f.b->release(f.t[0]);
+  auto& e = f.e;
+  e.cfg_.draft_path = (tmp.path / "fixture-draft").string();
+  // Minimal GGUF for the real estimator. The replay loader supplies the weights.
+  {
+    std::ofstream out(e.cfg_.draft_path, std::ios::binary);
+    auto put = [&](auto v) { out.write(reinterpret_cast<const char*>(&v), sizeof(v)); };
+    auto str = [&](std::string_view v) { put(uint64_t(v.size())); out << v; };
+    out << "GGUF"; put(3u); put(1ull); put(1ull);
+    str("general.architecture"); put(8u); str("dflash");
+    str("weight"); put(1u); put(1ull); put(uint32_t(GGML_TYPE_F32)); put(0ull);
+    out.seekp(128); put(1.f);
+    CHECK(out.good());
+  }
+  const auto charge = estimate_draft_vram_bytes(e.cfg_.draft_path, e.cfg_.max_t);
+  auto& m = simulated_memory;
+  m.vram_local_budget = 2ull << 30; // Below both legacy 2.25 GiB gates.
+  m.vram_nonlocal_usage = kMaxNonLocalVramBytes;
+  const int initial = draft_loads;
+  f.b->shed("replay spike");
+  auto before_deadline = [&](int seconds) {
+    const int loads = draft_loads;
+    replay_clock.now += seconds * 1000 - 1;
+    f.b->reload_at_boundary();
+    CHECK(!e.draft_ && draft_loads == loads);
+    ++replay_clock.now;
+  };
+  before_deadline(10);
+  ++m.vram_nonlocal_usage;
+  f.b->reload_at_boundary();
+  CHECK(!e.draft_ && draft_loads == initial);
+  --m.vram_nonlocal_usage;
+  m.vram_local_usage = m.vram_local_budget - charge - kBatchRuntimeAllowance - kVramSafetyReserveBytes;
+  f.b->reload_at_boundary();
+  CHECK(!e.draft_ && draft_loads == initial);
+  // A second metadata read would now fail. Pool trim supplies the missing headroom.
+  std::ofstream(e.cfg_.draft_path, std::ios::trunc) << "invalid";
+  hold_replaced = true;
+  auto t = f.grant(3);
+  hold_replaced = false;
+  CHECK(e.has_draft() && draft_loads == initial+1 && !m.vram_local_usage);
+  f.b->release(t);
+  f.b->shed("replay recurrence");
+  before_deadline(30);
+  pressure_on_draft_load = release_on_draft_free = true;
+  for (int attempt : {2,3}) {
+    f.b->reload_at_boundary();
+    CHECK(!e.draft_ && draft_loads == initial+attempt && !m.vram_local_usage);
+    before_deadline(60);
+  }
+  pressure_on_draft_load = release_on_draft_free = false;
+  f.b->reload_at_boundary();
+  CHECK(e.has_draft() && draft_loads == initial+4);
+  replay_clock.now += 60000;
+  f.b->shed("replay after stable residency");
+  before_deadline(10);
+  f.b->reload_at_boundary();
+  CHECK(e.has_draft() && draft_loads == initial+5);
+}
+
+void recover_short_context() {
+  // Scale the 215K -> short-chat switch to 20 physical pages. Report any
+  // saving only after the last CPU buffer actually changes ownership.
+  enum Case { Cold, Hot, StaleLocal, NonLocal, Partial };
+  for (auto which : {Cold, Hot, StaleLocal, NonLocal, Partial}) {
+    Owner f(true,true);
+    auto& kv = f.e.kv_;
+    auto& pages = kv.shared->pages;
+    auto& s = f.b->slots[0];
+    f.b->shed("long context");
+    auto first = f.req(2304,1);
+    first.external = true;
+    f.b->start_round(f.t[0],first);
+    CHECK(f.finish(0).out_ids.size() == 1 && s.pos == 2304);
+    f.b->release(f.t[0]);
+    const auto old = pages[0].map;
+    const auto epoch = kv.generation;
+    const int loads = draft_loads, proposals = oracle.neural;
+    replay_clock.now += 10000;
+    constexpr uint64_t charge = 512ull << 20;
+    f.b->draft_charge = charge;
+    const bool hot = which == Hot;
+    const uint64_t gap = (hot ? 7 : 14) * KVPool::bytes_per_page_all();
+    memory_script.measure = [&] {
+      auto m = simulated_memory;
+      m.vram_local_usage = m.vram_local_budget - charge - kBatchRuntimeAllowance - kVramSafetyReserveBytes + gap;
+      m.vram_nonlocal_usage = kMaxNonLocalVramBytes;
+      if (simulated_planes.contains(kv.full_vs.back())) {
+        if (which != StaleLocal) m.vram_local_usage -= gap + 1;
+        if (which == NonLocal) ++m.vram_nonlocal_usage;
+      }
+      return m;
+    };
+    auto r = f.req(hot ? 2305 : 300, 5);
+    r.external = true;
+    if (!hot) r.prompt_ids[0] = 11;
+    f.t[0] = f.grant(3,{uint32_t(r.prompt_ids.size()),5});
+    CHECK(s.pos == 2304 && s.checkpoint.aligned_pos == 2304);
+    CHECK(std::equal(old.begin(),old.begin()+9,pages[0].map.begin()));
+    if (hot) {
+      CHECK(kv.cap_pages == 10 && f.e.has_draft() && s.draft.end == 2304 + WINP);
+      CHECK(f.b->slots[0].device.binding_generation == kv.generation && kv.generation > epoch);
+      f.b->start_round(f.t[0],r);
+      CHECK(f.finish(0).cached_tokens == 2304 && oracle.neural == proposals);
+      CHECK(kv.full_k[12][9*65536-1] == 17 && kv.full_v[0][0] == 17);
+      memory_script = {};
+      f.b->release(f.t[0]);
+      const int before = s.pos;
+      r.prompt_ids = s.resident;
+      r.prompt_ids.resize(before + WIN, 47);
+      f.picks[0] = 42; // Unseen anchor, no local copy candidate.
+      CHECK(f.e.generate(r).cached_tokens == before && oracle.neural > proposals);
+      continue;
+    }
+    CHECK(!f.e.has_draft() && kv.cap_pages == 20 && draft_loads == loads);
+    if (which == Partial) fail_after = 3;
+    f.b->start_round(f.t[0],r);
+    // Archive spans multiple suspensions with the old pages pinned.
+    do {
+      CHECK(f.step(1).kind == StepKind::Prefill);
+      if (pages[0].pins) CHECK(kv.cap_pages == 20 && !f.e.has_draft());
+    } while (pages[0].pins);
+    fail_after = -1;
+    CHECK(!f.e.inactive_.empty() && f.e.inactive_.front().aligned_pos == 2304);
+    CHECK(f.e.inactive_.front().full[9*KVPool::bytes_per_page_all()-1] == 17);
+    CHECK(kv.cap_pages == 2 && pages.capacity() == 2 && pages[0].map == IDs({0,1}));
+    CHECK(kv.generation > epoch && s.device.binding_generation == kv.generation);
+    CHECK(bool(f.e.draft_) == (which == Cold) && draft_loads == loads + (which == Cold));
+    memory_script = {};
+    const auto out = f.finish(0);
+    CHECK(!out.cached_tokens && out.out_ids == IDs(5,1));
+    CHECK((oracle.neural > proposals) == (which == Cold));
+  }
+}
+
 void long_decode() {
   Owner f(false,true);
   f.b->release(f.t[0]);
@@ -373,6 +558,155 @@ void long_decode() {
   // An internal header can jump beyond the previous window in a single round.
   f.b->start_round(f.t[0], f.req(66287,1));
   CHECK(f.finish(0).out_ids.size() == 1 && pages[0].reserved == 260);
+}
+
+MemStats over_cap() {
+  auto m = simulated_memory;
+  m.vram_nonlocal_usage = kMaxNonLocalVramBytes + 1;
+  return m;
+}
+
+void check_refusal(const StepResult& r, std::string_view message) {
+  CHECK(r.kind == StepKind::Finished && r.advanced_mask == 1 && r.completed.size() == 1);
+  CHECK(r.completed[0].failure);
+  try { std::rethrow_exception(r.completed[0].failure); }
+  catch (const std::runtime_error& ex) { CHECK(ex.what() == message); }
+}
+
+void launch_recovery() {
+  for (bool shed : {false, true}) {
+    Owner f(shed, true);
+    f.prefill(0, f.req(512, 2));
+    auto recovered = simulated_memory;
+    recovered.vram_nonlocal_usage = kMaxNonLocalVramBytes;
+    memory_script.samples = {over_cap(), over_cap(), recovered};
+    const int trims = pool_trims;
+    auto r = f.step(1);
+    CHECK(r.completed.size() == 1 && r.completed[0].result.out_ids.size() == 2);
+    CHECK(!f.e.draft_ && memory_script.queries == 3);
+    // Shedding trims once internally. The post-shed sample must trim again.
+    CHECK(pool_trims - trims == (shed ? 3 : 2));
+    CHECK(memory_script.waits == (shed ? 0 : 1));
+    CHECK(memory_script.queries_at_wait == (shed ? 0u : 2u));
+  }
+}
+
+void clean_pressure_retry() {
+  enum Boundary { BeforeStart, Decode, DecodeWithDraft };
+  for (auto boundary : {BeforeStart, Decode, DecodeWithDraft}) {
+    const bool draft = boundary != Decode;
+    Owner f(draft, true);
+    auto& s = f.b->slots[0];
+    auto& pages = f.e.kv_.shared->pages;
+    auto req = f.req(512, 2);
+    req.external = true;
+    if (boundary == BeforeStart) {
+      req.max_new = 1;
+      f.b->start_round(f.t[0], req);
+      CHECK(f.finish(0).out_ids.size() == 1);
+      f.b->release(f.t[0]);
+      f.t[0] = f.grant(3);
+      f.b->start_round(f.t[0], f.req(513, 2));
+      CHECK(!s.started);
+    } else {
+      f.prefill(0, req);
+      CHECK(s.phase == Phase::Decode);
+    }
+    const auto map = pages[0].map;
+    const auto* checkpoint = s.checkpoint.slide_k.data();
+    const auto* anchor = s.replay_anchor.slide_k.data();
+    const int target_end = s.target.end, draft_end = s.draft.end;
+    auto intact = [&] {
+      CHECK(s.pos == 512 && s.immutable_pos == 512 && s.resident == req.prompt_ids);
+      CHECK(s.checkpoint.aligned_pos == 512 && s.checkpoint.slide_k.data() == checkpoint);
+      CHECK(s.replay_anchor.aligned_pos == 256 && s.replay_anchor.slide_k.data() == anchor);
+      CHECK(s.checkpoint.valid_windows() && s.replay_anchor.valid_windows());
+      CHECK(pages[0].map == map && s.target.end == target_end && s.draft.end == draft_end);
+    };
+    intact();
+    memory_script.samples.assign(draft ? 4 : 3, over_cap());
+    const int launches = replay_launches;
+    const auto writes = target_writes.size();
+    auto refused = f.step(1, true);
+    check_refusal(refused, "WDDM pressure stops launch");
+    CHECK(replay_launches == launches && target_writes.size() == writes);
+    CHECK(memory_script.waits == 1 && memory_script.queries_at_wait + 1 == memory_script.samples.size());
+    CHECK(memory_script.queries == memory_script.samples.size());
+    CHECK(s.clean_stop && s.pressure_stop && !s.cancelled && !s.fiber);
+    CHECK(s.started == (boundary != BeforeStart));
+    intact();
+    memory_script = {};
+    f.b->cancel(f.t[0]); // Scheduler retires failed rounds with cancellation.
+    f.b->release(f.t[0]);
+    CHECK(!s.clean_stop && !s.pressure_stop);
+    intact();
+    req.prompt_ids.push_back(42);
+    CHECK(f.e.generate(req).cached_tokens == 512);
+  }
+}
+
+void extension_refusal() {
+  for (bool partial : {false, true}) {
+    Owner f(false, true);
+    f.b->release(f.t[0]);
+    f.t[0] = f.grant(3, {240, 65536});
+    auto& s = f.b->slots[0];
+    auto& pages = f.e.kv_.shared->pages;
+    const auto map = pages[0].map;
+    const int edge = int(map.size()) * PAGE_TOKENS - 32;
+    f.prefill(0, f.req(edge, 3));
+    CHECK(f.step(1).completed.empty() && s.phase == Phase::Decode && s.pos == edge + 1);
+    const auto ids = s.resident;
+    const int launches = replay_launches;
+    if (partial) fail_after = 3;
+    else memory_script.samples = {simulated_memory, over_cap()};
+    auto r = f.step(1, true);
+    fail_after = -1;
+    CHECK(r.completed.size() == 1 && r.completed[0].failure && replay_launches == launches);
+    if (!partial) {
+      check_refusal(r, "insufficient WDDM headroom for KV extension");
+      CHECK(s.clean_stop && memory_script.queries == 2);
+    }
+    memory_script = {};
+    f.b->cancel(f.t[0]);
+    f.b->release(f.t[0]);
+    if (partial) CHECK(!s.pos && s.resident.empty() && pages[0].map.empty());
+    else CHECK(s.pos == edge + 1 && s.resident == ids && pages[0].map == map);
+  }
+}
+
+void destructive_stops() {
+  enum Cause { Cancel, WriteFault, MidPrefill, Recovery };
+  for (auto cause : {Cancel, WriteFault, MidPrefill, Recovery}) {
+    Owner f(false, true);
+    auto& s = f.b->slots[0];
+    auto req = f.req(512, 2);
+    req.external = true;
+    if (cause == MidPrefill) {
+      f.b->start_round(f.t[0], req);
+      CHECK(f.step(1).kind == StepKind::Prefill && s.started && s.phase == Phase::Prefill);
+      simulated_memory = over_cap();
+    } else if (cause == Recovery) {
+      f.e.cfg_.use_spec = false;
+      req.max_new = 80;
+      f.prefill(0, req);
+      // Stop at the cycle detector's yield before the owner resumes the rewind.
+      OwnerFiber owner;
+      while (s.fiber && s.phase != Phase::Recovery) f.b->resume(s, owner);
+      CHECK(s.phase == Phase::Recovery);
+      simulated_memory = over_cap();
+    } else {
+      f.prefill(0, req);
+      if (cause == Cancel) f.b->cancel(f.t[0]);
+      else fail_next_launch = true;
+    }
+    auto r = f.step(1, true);
+    CHECK(r.completed.size() == 1 && bool(r.completed[0].failure) == (cause != Cancel));
+    CHECK(!fail_next_launch && !s.clean_stop && !s.pos && s.resident.empty());
+    f.b->release(f.t[0]);
+    CHECK(!s.checkpoint.aligned_pos && !s.replay_anchor.aligned_pos && !s.immutable_pos);
+    CHECK(f.e.kv_.shared->pages[0].map.empty());
+  }
 }
 
 void pressure_and_pins() {
@@ -774,7 +1108,18 @@ int main() {
     mixed_rng();
     lifecycle();
     pressure_and_pins();
+    launch_recovery();
+    clean_pressure_retry();
+    extension_refusal();
+    destructive_stops();
+    std::puts("PASS pre-launch trim, shed and bounded retry, zero-launch refusal, cached 512, extension denial, partial growth, write fault and cancellation");
     admission_faults();
+    post_grow_pressure();
+    std::puts("PASS solo post-grow admission and extension, persistent pressure rollback, strict and paired guards");
+    reload_backoff();
+    std::puts("PASS trimmed cached reload, 10/30/60/60 second backoff and stable reset");
+    recover_short_context();
+    std::puts("PASS short-chat DFlash proposal after archive, hot KV retained, stale LOCAL, NON_LOCAL and partial shrink");
     long_decode();
     std::puts("PASS trimmed and persistent pressure, partial growth rollback, hot retry and 65536-token decode");
     rewind_and_parity();

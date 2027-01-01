@@ -9,6 +9,19 @@ inline void BatchPages::grow(int n) {
   for (int p = old; p < n; ++p) free_.push_back(p);
 }
 
+// Only release a free physical suffix. Logical order and every published
+// page ID (including a fragmented primary) must survive a partial resize.
+inline void BatchPages::shrink(int n) {
+  if (n < reserved_physical() || n > capacity() || slots_[1].reserved ||
+      slots_[0].pins || slots_[1].pins)
+    throw std::logic_error("unsafe KV shrink");
+  auto first = std::lower_bound(free_.begin(), free_.end(), n);
+  if (free_.end() - first != capacity() - n)
+    throw std::logic_error("mapped KV tail");
+  free_.erase(first, free_.end());
+  refcount_.resize(n);
+}
+
 inline bool BatchPages::reserve(int s, int count) {
   auto& a = slots_.at(s);
   if (a.retiring || count < int(a.map.size()) ||

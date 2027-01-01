@@ -2,7 +2,7 @@
 // sampler, suffix index, gate, cycle recovery and pending anchor on separate
 // stacks. Only the owner resumes them. No GPU worker threads or shared RNG.
 // Every suspension is either scratch-free, or consumed inside the same step.
-enum class Phase { Prefill, Decode, Proposal, Verify, Raw, Recovery, Walked, Done };
+enum class Phase { Prefill, Decode, Proposal, Verify, Raw, Recovery, Walked, Done, Cold };
 
 struct RoundDecode {
   Sampler sampler;
@@ -20,7 +20,9 @@ struct SequenceState {
   const int lane;
   SlotTicket ticket{};
   int horizon = 0;
+  int cold_pages = 0; // Smaller admitted window, usable only after archiving the outgoing prefix.
   bool exclusive = false, cancelled = false, started = false;
+  bool pressure_stop = false, clean_stop = false;
   int pos = 0, last_prompt = 0;
   int immutable_pos = 0; // Published prefill boundary, never advanced by decode.
   std::vector<int> resident;
@@ -77,7 +79,7 @@ struct SequenceState {
   static void WINAPI run(void* arg) {
     auto& s = *static_cast<SequenceState*>(arg);
     try {
-      if (!s.cancelled) {
+      if (!s.cancelled && !s.pressure_stop) {
         s.started = true;
         s.result = s.e.generate_impl<true>(s.request, &s);
       }
@@ -86,7 +88,7 @@ struct SequenceState {
     } catch (...) {
       s.failure = std::current_exception();
     }
-    if (s.cancelled || s.failure || s.result.out_ids.empty()) s.immutable_pos = 0;
+    if (s.cancelled || s.failure || (!s.pressure_stop && s.result.out_ids.empty())) s.immutable_pos = 0;
     s.draft_on = false;
     s.decode.reset();
     s.phase = Phase::Done;
@@ -121,6 +123,10 @@ struct SequenceState {
 void Engine::yield_transfer() { running_->yield(Phase::Prefill); }
 
 #if defined(RDNA4_HAS_MEMORY_ADMISSION) || defined(RDNA4_BATCH_REPLAY)
+#ifndef RDNA4_BATCH_REPLAY
+static void wait_pressure_retry() { Sleep(20); }
+#endif
+
 // A step may be called from either a normal thread or an existing owner fiber.
 // Convert back before returning control. Never delete a suspended C++ stack
 // until it has resumed to unwind its automatic objects.
@@ -138,6 +144,9 @@ class EngineBatchBackend final : public BatchBackend {
   uint64_t epoch, serial = 0;
   int turn = 0, decodes = 0;
   bool draining = false;
+  std::optional<uint64_t> draft_charge; // Draft path and max_t are fixed for this model epoch.
+  enum class ReloadBlock { None, Telemetry, NonLocal, Local };
+  ReloadBlock reported_reload_block = ReloadBlock::None;
   static inline std::atomic<uint64_t> epochs{0};
 #ifdef RDNA4_BATCH_GPU_AVAILABLE
   BatchGpu adapter;
@@ -176,7 +185,11 @@ class EngineBatchBackend final : public BatchBackend {
     for (auto& s : slots) destroy_slot_graphs(s);
     if (gpu) gpu->invalidate(kv.generation + 1);
   }
-  void shed() {
+  void shed(const char* reason, const MemStats& m = query_mem_stats()) {
+    reported_reload_block = ReloadBlock::None;
+    std::fprintf(stderr, "[VRAM-GUARD] shed DFlashDraft reason=%s LOCAL=%.4f/%.4f GiB NON_LOCAL=%.4f/%.4f GiB\n",
+                 reason, m.vram_local_usage / kGiB, m.vram_local_budget / kGiB,
+                 m.vram_nonlocal_usage / kGiB, m.vram_nonlocal_budget / kGiB);
     invalidate();
     kv.free_secondary(true);
     e.shed_draft();
@@ -187,29 +200,115 @@ class EngineBatchBackend final : public BatchBackend {
     }
     refresh();
   }
+  bool launch_resident(const SequenceState& s, bool pair) {
+    auto m = query_mem_stats();
+    if (batch_resident(m, pair)) return true;
+    if (!live(1) && kv.shared && kv.shared->secondary.slide_k) {
+      CK_HIP(hipStreamSynchronize(e.stream_));
+      drop_secondary();
+    }
+    m = trim_and_query_vram(e.stream_);
+    if (batch_resident(m, pair)) return true;
+    if (e.draft_ && !e.cfg_.strict_memory) {
+      shed("pressure before launch", m);
+      m = trim_and_query_vram(e.stream_);
+      if (batch_resident(m, pair)) return true;
+    }
+    wait_pressure_retry();
+    m = trim_and_query_vram(e.stream_);
+    if (batch_resident(m, pair)) return true;
+    std::fprintf(stderr, "[VRAM-GUARD] stop reason=%s slot=%d phase=%d pos=%d pair=%d draft=%d "
+                 "local=%.3f/%.3fGiB nonlocal=%.3f/%.3fGiB cap=%llu dxgi=%d luid=%d retries=%d\n",
+                 "WDDM pressure stops launch", s.lane, int(s.phase), s.pos, pair, bool(e.draft_),
+                 m.vram_local_usage / kGiB, m.vram_local_budget / kGiB,
+                 m.vram_nonlocal_usage / kGiB, m.vram_nonlocal_budget / kGiB,
+                 static_cast<unsigned long long>(kMaxNonLocalVramBytes), m.dxgi_ok, m.hip_luid_matched, 1);
+    return false;
+  }
+  bool resident_after_trim(bool pair, const char* reason) {
+    if (batch_resident(trim_and_query_vram(e.stream_), pair)) return true;
+    if (pair || !e.draft_ || e.cfg_.strict_memory) return false;
+    shed(reason);
+    return batch_resident(trim_and_query_vram(e.stream_), pair);
+  }
+  // Solo owner, fenced, with the complete hot prefix and lookahead mapped.
+  // Keep physical IDs stable. A fragmented map can limit the reclaimable tail.
+  void reclaim_for_reload(MemStats& m, uint64_t charge) {
+    if (!batch_resident(m, false, kBatchRuntimeAllowance)) return;
+    if (kv.shared->secondary.slide_k) {
+      drop_secondary();
+      m = query_mem_stats();
+      if (batch_resident(m, false, charge)) return;
+    }
+    const auto& pages = kv.shared->pages;
+    if (pages[0].pins || pages[1].reserved || pages[1].pins) return;
+    int keep = std::max(1, pages[0].reserved);
+    for (int p : pages[0].map) keep = std::max(keep, p + 1);
+    const auto& planes = kv.shared->plane_pages;
+    const int largest = *std::max_element(planes.begin(), planes.end());
+    if (largest <= keep) return;
+    // Even a fully reclaimed tail must plausibly cover the deficit. This
+    // optimistic bound is NEVER used for admission. The copy needs one new
+    // plane at a time, while the old one is still resident.
+    auto projected = m;
+    const uint64_t saving = uint64_t(largest - keep) * KVPool::bytes_per_page_all();
+    projected.vram_local_usage -= std::min(saving, projected.vram_local_usage);
+    const uint64_t peak = uint64_t(keep) * PAGE_TOKENS * KV_DIM + 8192 + kBatchRuntimeAllowance;
+    if (!batch_resident(projected, false, charge) || !batch_resident(m, false, peak)) return;
+    invalidate();
+    bool complete;
+    try { complete = kv.shrink_physical(keep); }
+    catch (...) { refresh(); trim_default_pool(); throw; }
+    refresh();
+    m = trim_and_query_vram(e.stream_);
+    std::fprintf(stderr, "[VRAM-GUARD] KV reclaim for DFlash pages=%d->%d complete=%d LOCAL=%.4f/%.4f GiB NON_LOCAL=%.4f GiB\n",
+                 largest, keep, complete, m.vram_local_usage / kGiB, m.vram_local_budget / kGiB,
+                 m.vram_nonlocal_usage / kGiB);
+  }
   void reload_at_boundary() {
-    if (e.cfg_.strict_memory || e.draft_ || e.cfg_.draft_path.empty() ||
+    if (live(1) || e.cfg_.strict_memory || e.draft_ || e.cfg_.draft_path.empty() ||
         now_ms() < e.draft_reload_after_ms_) return;
-    const auto m = query_mem_stats();
-    if (!draft_fits(m) || !batch_resident(m, false, kBatchRuntimeAllowance)) return;
+    auto m = trim_and_query_vram(e.stream_);
     try {
-      const auto charge = estimate_draft_vram_bytes(e.cfg_.draft_path, e.cfg_.max_t);
-      if (charge > UINT64_MAX - kBatchRuntimeAllowance ||
-          !batch_resident(m, false, charge + kBatchRuntimeAllowance)) return;
-    } catch (const std::exception&) { return; } // Optional reload only.
+      if (!draft_charge) draft_charge = estimate_draft_vram_bytes(e.cfg_.draft_path, e.cfg_.max_t);
+    } catch (const std::exception& ex) {
+      std::fprintf(stderr, "[VRAM-GUARD] draft estimate failed: %s\n", ex.what());
+      e.defer_draft_reload();
+      return;
+    }
+    if (*draft_charge > UINT64_MAX - kBatchRuntimeAllowance) return;
+    const auto charge = *draft_charge + kBatchRuntimeAllowance;
+    if (!batch_resident(m, false, charge)) reclaim_for_reload(m, charge);
+    if (!batch_resident(m, false, charge)) {
+      const auto limit = std::min(m.vram_nonlocal_budget, kMaxNonLocalVramBytes);
+      const auto block = !m.dxgi_ok || !m.hip_luid_matched ? ReloadBlock::Telemetry :
+                         m.vram_nonlocal_usage > limit ? ReloadBlock::NonLocal : ReloadBlock::Local;
+      if (reported_reload_block != block) {
+        const char* reason = block == ReloadBlock::Telemetry ? "telemetry" :
+                             block == ReloadBlock::NonLocal ? "NON_LOCAL" : "LOCAL";
+        std::fprintf(stderr, "[VRAM-GUARD] DFlash reload deferred reason=%s pages=%d "
+                     "LOCAL=%.4f/%.4f GiB need=%.4f GiB NON_LOCAL=%llu/%llu bytes\n",
+                     reason, kv.cap_pages, m.vram_local_usage / kGiB, m.vram_local_budget / kGiB,
+                     charge / kGiB + kVramSafetyReserveBytes / kGiB,
+                     static_cast<unsigned long long>(m.vram_nonlocal_usage), static_cast<unsigned long long>(limit));
+        reported_reload_block = block;
+      }
+      return;
+    }
     invalidate();
     slots[0].exchange();
-    try { e.maybe_reload_draft(); }
+    try { e.reload_admitted_draft(); }
     catch (...) {
       slots[0].exchange();
-      shed();
+      shed("draft reload failed");
       return;
     }
     slots[0].exchange();
     if (!e.draft_) return;
     ++kv.generation;
     for (auto& s : slots) s.draft = {s.pos + WINP};
-    if (!batch_resident(query_mem_stats(), false)) shed();
+    if (!batch_resident(query_mem_stats(), false) && !batch_resident(trim_and_query_vram(e.stream_), false))
+      shed("pressure after draft reload");
   }
   void resume(SequenceState& s, OwnerFiber& owner) {
     s.caller = owner.handle;
@@ -259,6 +358,22 @@ class EngineBatchBackend final : public BatchBackend {
     if (error) s.failure = error;
   }
 
+  // Solo primary only, before generation or at a fenced Decode suspension.
+  // Attach the refusal after the fiber returns so it isn't a KV write fault.
+  void clean_pressure_stop(SequenceState& s, OwnerFiber& owner, StepResult& r,
+                           RingWrites prior_draft, std::exception_ptr error) {
+    s.pressure_stop = true;
+    resume(s, owner);
+    if (!s.failure) {
+      // Shedding freed the device rings. Reload always resets their validity.
+      s.draft = prior_draft;
+      s.clean_stop = true;
+      s.failure = error;
+    }
+    complete(s, r);
+    r.kind = StepKind::Finished;
+  }
+
   void rollback_admission(SequenceState& s, int previous) {
     (void)hipStreamSynchronize(e.stream_);
     kv.bind(0); // A failed host restore can leave the secondary bound.
@@ -270,6 +385,7 @@ class EngineBatchBackend final : public BatchBackend {
       if (previous) {
         pages.trim(s.lane, previous);
       } else {
+        s.pressure_stop = s.clean_stop = false;
         s.resident.clear();
         s.spans.clear();
         s.checkpoint = {}; s.replay_anchor = {};
@@ -286,11 +402,13 @@ class EngineBatchBackend final : public BatchBackend {
   // Owner only, before entering a new round or resuming Decode. A proposal,
   // verify (including both lanes), raw step or recovery can now run to its
   // next Decode boundary without moving any bindings under a running fiber.
-  void ensure_window(SequenceState& s, int at) {
+  // False means a planning refusal before any growth or mapping. Exceptions
+  // (including partial growth and upload failures) are never clean stops.
+  bool ensure_window(SequenceState& s, int at) {
     auto& pages = kv.shared->pages;
     const int i = s.lane;
     const int need = std::min(e.cfg_.max_ctx, at + 32);
-    if (int64_t(pages[i].map.size()) * PAGE_TOKENS >= need) return;
+    if (int64_t(pages[i].map.size()) * PAGE_TOKENS >= need) return true;
     if (at >= s.horizon || pages[i].pins) throw std::logic_error("invalid KV extension");
     const bool pair = live(1-i);
     const auto& peer = slots[1-i];
@@ -304,23 +422,23 @@ class EngineBatchBackend final : public BatchBackend {
       plan = plan_turn(query_mem_stats(), budget, remaining);
     }
     if (plan.status != AdmitStatus::Granted && e.draft_ && !e.cfg_.strict_memory) {
-      shed();
+      shed("KV extension plan");
       budget.draft = false;
       plan = plan_turn(query_mem_stats(), budget, remaining);
     }
-    if (plan.status != AdmitStatus::Granted)
-      throw std::runtime_error("insufficient WDDM headroom for KV extension");
+    if (plan.status != AdmitStatus::Granted) return false;
     if (plan.target > kv.cap_pages) {
       invalidate();
       try { kv.grow_physical(plan.target); }
       catch (...) { refresh(); trim_default_pool(); throw; }
       refresh();
-      if (!batch_resident(trim_and_query_vram(e.stream_), pair))
+      if (!resident_after_trim(pair, "pressure after KV extension"))
         throw std::runtime_error("pressure after KV extension");
     }
     if (!pages.reserve(i, plan.pages)) throw std::logic_error("KV extension unavailable");
     pages.map(i, plan.pages);
     kv.upload_map(i);
+    return true;
   }
 
   const PrefixSnapshot* matching_prefix(const SequenceState& peer, const TurnDemand& d) const {
@@ -416,7 +534,7 @@ public:
     auto& s = slots[i];
     auto& peer = slots[1-i];
     const bool pair = live(1-i);
-    const int previous = kv.shared ? int(kv.shared->pages[i].map.size()) : 0;
+    int previous = kv.shared ? int(kv.shared->pages[i].map.size()) : 0;
     TurnPlan plan;
     try {
       const auto* snap = pair ? matching_prefix(peer, d) : nullptr;
@@ -434,7 +552,7 @@ public:
         }
         plan = plan_turn(trim_and_query_vram(e.stream_), b, d);
         if (!pair && plan.status != AdmitStatus::Granted && e.draft_ && !e.cfg_.strict_memory) {
-          shed();
+          shed("KV admission plan");
           b.draft = false;
           plan = plan_turn(query_mem_stats(), b, d);
         }
@@ -461,14 +579,21 @@ public:
         pages.map(i, plan.pages);
         kv.upload_map(i);
       }
+      // Until generate_impl has archived a cold miss, every old live row
+      // must remain addressable. Unused lookahead can be released now.
+      const int keep = std::max(plan.pages, (s.pos + PAGE_TOKENS - 1) / PAGE_TOKENS);
+      if (!pair && previous > keep && !e.draft_ && !e.cfg_.draft_path.empty() && !e.cfg_.strict_memory) {
+        pages.trim(i, keep);
+        previous = keep; // Rollback must not re-extend released lookahead.
+      }
       if (!pair) reload_at_boundary();
       refresh();
-      if (!batch_resident(query_mem_stats(), pair) && !batch_resident(trim_and_query_vram(e.stream_), pair))
+      if (!batch_resident(query_mem_stats(), pair) && !resident_after_trim(pair, "pressure after KV allocation"))
         throw std::runtime_error("pressure after KV allocation");
       if (snap) copy_prefix(s, peer, *snap);
-      // Commit last. Even a shorter prompt may rewind into the hot prefix.
-      const int keep = std::max(plan.pages, (s.pos + PAGE_TOKENS - 1) / PAGE_TOKENS);
       if (previous > keep) pages.trim(i, keep);
+      s.cold_pages = !pair && keep > plan.pages && !e.draft_ && !e.cfg_.strict_memory &&
+                     !e.cfg_.draft_path.empty() ? plan.pages : 0;
     } catch (const std::exception& ex) {
       rollback_admission(s, previous);
       return {pair ? AdmitStatus::Wait : AdmitStatus::Rejected, {}, ex.what()};
@@ -480,6 +605,7 @@ public:
     s.horizon = plan.end;
     s.exclusive = d.exclusive;
     s.cancelled = s.started = false;
+    s.pressure_stop = s.clean_stop = false;
     s.failure = {};
     return {AdmitStatus::Granted, s.ticket, {}};
   }
@@ -497,7 +623,10 @@ public:
         std::min<uint64_t>(e.cfg_.max_ctx, req.prompt_ids.size() + uint64_t(req.max_new)) > uint64_t(s.horizon))
       throw std::length_error("round exceeds admitted turn");
     RecoverHip recover;
-    ensure_window(s, int(req.prompt_ids.size())); // Inserted feedback can cross a page.
+    s.pressure_stop = s.clean_stop = false;
+    // Inserted feedback can cross a page.
+    if (!ensure_window(s, int(req.prompt_ids.size())))
+      throw std::runtime_error("insufficient WDDM headroom for KV extension");
     s.request = std::move(req);
     s.result = {};
     s.failure = {};
@@ -522,14 +651,6 @@ public:
     if (!mask) return r;
     try {
       const bool pair = live(0) && live(1);
-      if (!batch_resident(query_mem_stats(), pair)) {
-        if (!live(1) && kv.shared && kv.shared->secondary.slide_k) {
-          CK_HIP(hipStreamSynchronize(e.stream_));
-          drop_secondary();
-        }
-        if (!batch_resident(trim_and_query_vram(e.stream_), pair) && e.draft_ && !e.cfg_.strict_memory) shed();
-        if (!batch_resident(query_mem_stats(), pair)) throw std::runtime_error("WDDM pressure stops launch");
-      }
       int i = mask == 3 ? turn : (mask == 1 ? 0 : 1);
       const bool pre0 = slots[0].phase == Phase::Prefill, pre1 = slots[1].phase == Phase::Prefill;
       if (mask == 3 && pre0 != pre1) {
@@ -541,21 +662,45 @@ public:
       if (mask == 3 && slots[i].lookup && !slots[i].lookup->ready.load() &&
           !slots[1-i].lookup) i = 1-i;
       auto& chosen = slots[i];
+      const auto prior_draft = chosen.draft;
+      if (!launch_resident(chosen, pair)) {
+        std::runtime_error error("WDDM pressure stops launch");
+        if (!pair && !i && (!chosen.started || chosen.phase == Phase::Decode)) {
+          clean_pressure_stop(chosen, owner, r, prior_draft, std::make_exception_ptr(error));
+          return r;
+        }
+        throw error;
+      }
       turn = 1-i;
       if (chosen.phase == Phase::Prefill) {
         decodes = 0;
         r.kind = StepKind::Prefill;
         resume(chosen, owner);
+        if (chosen.phase == Phase::Cold) {
+          // The outgoing chat is now archived and reset. Reclaim before
+          // the first new prefill slice, so it can populate the draft ring.
+          chosen.phase = Phase::Prefill;
+          if (!pair && !i) {
+            kv.shared->pages.trim(0, chosen.cold_pages);
+            reload_at_boundary();
+            refresh();
+          }
+          chosen.cold_pages = 0;
+        }
       } else {
         decodes = std::min(2, decodes + 1);
         // Prepare both plans before submitting either target. Raw and wide
         // plans stay on their own stack until their next eligible turn.
         const bool together = mask == 3 && !pre0 && !pre1 && gpu && e.can_verify32();
         for (auto& s : slots) if ((together || i == s.lane) && s.phase == Phase::Decode) {
-          try { ensure_window(s, s.pos); }
-          catch (...) {
-            // A denied extension has no target writes in flight. Unwind
-            // only this lane and let its peer recheck pressure next step.
+          try {
+            if (ensure_window(s, s.pos)) continue;
+            std::runtime_error error("insufficient WDDM headroom for KV extension");
+            if (pair || s.lane) throw error;
+            clean_pressure_stop(s, owner, r, prior_draft, std::make_exception_ptr(error));
+            return r;
+          } catch (...) {
+            // Unwind only this lane and let its peer recheck pressure next step.
             abort(s, owner, std::current_exception());
             complete(s, r);
             r.kind = StepKind::Finished;
@@ -622,7 +767,7 @@ public:
   void cancel(SlotTicket t) noexcept override {
     if (valid(t)) {
       slots[t.slot].cancelled = true;
-      slots[t.slot].immutable_pos = 0;
+      if (!slots[t.slot].clean_stop) slots[t.slot].immutable_pos = 0;
     }
   }
   void release(SlotTicket t) override {
@@ -635,7 +780,7 @@ public:
     // release, while secondary rings & paired graphs stay warm across clean
     // turns and are reclaimed immediately on drain, fault, cancel or VRAM pressure.
     // A refused round or pre-launch cancellation never wrote the hot KV.
-    if (t.slot || live(1) || draining || (s.started && (s.cancelled || s.failure))) {
+    if (t.slot || live(1) || draining || (s.started && !s.clean_stop && (s.cancelled || s.failure))) {
       if (s.failure || s.cancelled) {
         s.checkpoint = {}; s.replay_anchor = {};
       }
@@ -644,6 +789,7 @@ public:
       if (t.slot && (draining || s.cancelled || s.failure)) drop_secondary();
     }
     s.ticket = {};
+    s.pressure_stop = s.clean_stop = false;
     s.horizon = 0;
     s.exclusive = false;
   }

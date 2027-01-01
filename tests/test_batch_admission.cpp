@@ -5,6 +5,57 @@
 using namespace rdna4;
 #define CHECK(x) do { if (!(x)) throw std::runtime_error(#x); } while (0)
 
+void residency_limits(MemStats m) {
+  constexpr uint64_t MiB = 1ull << 20;
+  static_assert(kMaxNonLocalVramBytes == 107374182ull);
+  m.vram_nonlocal_usage = 107374182ull;
+  CHECK(batch_resident(m, false, 64*MiB));
+  CHECK(!batch_resident(m, true));
+  ++m.vram_nonlocal_usage;
+  CHECK(!batch_resident(m, false));
+  m.dxgi_ok = false;
+  CHECK(!batch_resident(m, false));
+  m.dxgi_ok = true;
+  m.vram_nonlocal_usage = 107374182ull - 4*MiB;
+  CHECK(batch_resident(m, true));
+  CHECK(!batch_resident(m, false, 0, 1));
+  --m.vram_nonlocal_usage;
+  CHECK(batch_resident(m, false, 0, 1));
+  m.vram_nonlocal_usage += 2;
+  CHECK(!batch_resident(m, true));
+  CHECK(batch_resident(m, false));
+  m.vram_nonlocal_budget = m.vram_nonlocal_usage - 1;
+  CHECK(!batch_resident(m, false));
+
+  m.vram_nonlocal_usage = 0;
+  m.vram_local_usage = 100*MiB;
+  for (bool pair : {false, true}) {
+    m.vram_local_budget = (100 + 64 + (pair ? 328 : 256))*MiB;
+    CHECK(!batch_resident(m, pair, 64*MiB));
+    ++m.vram_local_budget;
+    CHECK(batch_resident(m, pair, 64*MiB));
+    CHECK(!batch_resident(m, pair, UINT64_MAX));
+  }
+}
+
+void live_admission(MemStats m) {
+  // task-7061, lines 6 and 16-18. Rounding of the DXGI log cannot
+  // change the decision, even when the requested output is just one row.
+  constexpr double GiB = 1073741824.0;
+  m.vram_local_budget = uint64_t(13.6484 * GiB);
+  m.vram_local_usage = uint64_t(12.1253 * GiB);
+  m.vram_nonlocal_usage = uint64_t(0.0945 * GiB);
+  BatchBudget b{294912,64};
+  b.draft = true;
+  CHECK(plan_turn(m,b,{170000,65536}).status == AdmitStatus::Granted);
+  CHECK(plan_turn(m,b,{215192,1}).status == AdmitStatus::Rejected);
+  auto p = plan_turn(m,b,{215192,65536});
+  CHECK(p.status == AdmitStatus::Rejected && p.pages == 857 && p.target == 857);
+  CHECK(p.growth == 793ull * 1730560 && p.resize_peak == (4ull << 20));
+  m.vram_local_budget += 80ull << 20;
+  CHECK(plan_turn(m,b,{215192,65536}).status == AdmitStatus::Granted);
+}
+
 void shared_admission(const MemStats& m) {
   BatchBudget b{DEFAULT_MAX_CTX, 4, 3, 512};
   const TurnDemand d{512, 1};
@@ -43,6 +94,8 @@ int main() {
   m.vram_local_budget = 1217 * MiB;
   m.vram_nonlocal_budget = 7ull << 30;
   m.vram_nonlocal_usage = 97710505;
+  residency_limits(m);
+  live_admission(m);
   shared_admission(m);
   BatchBudget b{DEFAULT_MAX_CTX, 64, 33, 8192, false, true, true};
   TurnDemand d{4000,4096,0,false};

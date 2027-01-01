@@ -8,7 +8,8 @@
 
 namespace rdna4 {
 
-inline constexpr uint64_t kMaxNonLocalVramBytes = 107374182ull;  // Last integer below 0.1 GiB.
+inline constexpr uint64_t kNonLocalLimitBytes = 107374182ull;  // Exclusive, including pending bytes.
+inline constexpr uint64_t kMaxNonLocalVramBytes = kNonLocalLimitBytes - 1;
 inline constexpr uint64_t kVramSafetyReserveBytes = 256ull << 20;
 inline constexpr uint64_t kRamSafetyReserveBytes = 512ull << 20;
 

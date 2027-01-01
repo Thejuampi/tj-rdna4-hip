@@ -148,6 +148,7 @@ public:
 
 private:
   friend class BatchGpu;
+  friend class DFlashDraft;
   friend class EngineBatchBackend;
   friend struct SequenceState;
   std::unique_ptr<BatchBackend> batch_;

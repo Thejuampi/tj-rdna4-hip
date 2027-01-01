@@ -305,8 +305,13 @@ bool DFlashDraft::load(Engine& eng, const std::string& path, std::string* err) {
   CK_HIP(hipMemcpy(invf_, h_invf.data(), 64 * 4, hipMemcpyHostToDevice));
 
   static const int KS[4] = {4096, 6656, 19968, 33280};
+  const bool borrow = gguf && maxt_ == DEFAULT_MAXT;
   if (gguf) {
-    d_half_ = static_cast<_Float16*>(galloc(size_t(maxt_) * 5 * H * sizeof(_Float16), gpu_allocs_));
+    // On the owner stream, injection follows the target walk and precedes
+    // the next embedding upload. Leave x, logits and both feature halves
+    // intact. Only injection uses the full zh + h span (see workspace_layout).
+    d_half_ = borrow ? eng.d_zh_ :
+        static_cast<_Float16*>(galloc(size_t(maxt_) * 5 * H * sizeof(_Float16), gpu_allocs_));
   } else {
     d_feats_ = static_cast<float*>(galloc((size_t)maxt_ * 33280 * 4, gpu_allocs_));
     for (int i = 0; i < 4; i++) {
@@ -328,14 +333,15 @@ bool DFlashDraft::load(Engine& eng, const std::string& path, std::string* err) {
   d_du2_ = npz_tmp(H); d_dco_ = npz_tmp(H);
   d_dkn_ = npz_tmp(1024); d_dk_ = npz_tmp(1024); d_dv_ = npz_tmp(1024);
   d_dm2_ = npz_tmp(INTER); d_dact_ = npz_tmp(INTER);
-  d_denc_ = fb(maxt_, H); d_dencn_ = fb(maxt_, H);
+  d_denc_ = borrow ? eng.d_eraw_ : fb(maxt_, H);
+  d_dencn_ = borrow ? eng.d_obuf_ : fb(maxt_, H);
   if (!gguf) {
     d_dkraw_ = fb(maxt_, 1024); d_dknI_ = fb(maxt_, 1024); d_dvraw_ = fb(maxt_, 1024);
   }
   // Encoder K/V use 26 splits at T<=16, else 4.
   static_assert(4 * INTER >= 8 * H && 4 * INTER >= 26 * 1024);
   part_bytes_ = (gguf ? std::max(4 * 16 * INTER, 4 * maxt_ * 1024) : 39 * 16 * H) * sizeof(float);
-  d_part_ = static_cast<float*>(galloc(part_bytes_, gpu_allocs_));
+  d_part_ = borrow ? eng.d_part_ : static_cast<float*>(galloc(part_bytes_, gpu_allocs_));
   d_pos_ = static_cast<int*>(galloc(16, gpu_allocs_));
 
   for (int s = 0; s < 2; s++) {
@@ -409,6 +415,7 @@ void DFlashDraft::free_all() {
   }
   if (h_proposal_) { (void)hipHostFree(h_proposal_); h_proposal_ = nullptr; }
   d_feats_ = nullptr;
+  d_denc_ = d_dencn_ = nullptr;
   d_half_ = nullptr;
   d_part_ = nullptr;
   part_bytes_ = 0;

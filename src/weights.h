@@ -13,6 +13,9 @@
 
 namespace rdna4 {
 
+// Both GGML repackers permute bytes strictly within a 16-row group.
+inline constexpr size_t kRepackStagingBytes = 8u << 20;
+
 struct GgufWeight {
   uint8_t* data = nullptr;
   uint32_t type = 0;

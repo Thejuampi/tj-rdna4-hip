@@ -7,8 +7,8 @@ using namespace rdna4;
 
 void residency_limits(MemStats m) {
   constexpr uint64_t MiB = 1ull << 20;
-  static_assert(kMaxNonLocalVramBytes == 107374182ull);
-  m.vram_nonlocal_usage = 107374182ull;
+  static_assert(kNonLocalLimitBytes == 107374182ull);
+  m.vram_nonlocal_usage = 107374181ull;
   CHECK(batch_resident(m, false, 64*MiB));
   CHECK(!batch_resident(m, true));
   ++m.vram_nonlocal_usage;
@@ -16,7 +16,7 @@ void residency_limits(MemStats m) {
   m.dxgi_ok = false;
   CHECK(!batch_resident(m, false));
   m.dxgi_ok = true;
-  m.vram_nonlocal_usage = 107374182ull - 4*MiB;
+  m.vram_nonlocal_usage = 107374181ull - 4*MiB;
   CHECK(batch_resident(m, true));
   CHECK(!batch_resident(m, false, 0, 1));
   --m.vram_nonlocal_usage;
@@ -35,6 +35,83 @@ void residency_limits(MemStats m) {
     ++m.vram_local_budget;
     CHECK(batch_resident(m, pair, 64*MiB));
     CHECK(!batch_resident(m, pair, UINT64_MAX));
+  }
+}
+
+void sustained_chat(MemStats m) {
+  // task-7089: lines 10, 18, 74-83, 142, 239, 294 and 306. cached is
+  // a lower bound on prompt length. Exercise a full 4K mapped window.
+  constexpr double GiB = 1073741824.;
+  constexpr auto page = KVPool::bytes_per_page_all();
+  m.vram_local_usage = uint64_t(13.4837 * GiB);
+  m.vram_local_budget = uint64_t(13.6913 * GiB);
+  m.vram_nonlocal_usage = uint64_t(.0945 * GiB);
+  CHECK(!batch_resident(m, false));
+  m.vram_local_usage = uint64_t(12.1251 * GiB);
+  m.vram_local_budget = uint64_t(13.7201 * GiB);
+  m.vram_nonlocal_usage = 97914880;
+  CHECK(!batch_resident(m, false, uint64_t(1.7198 * GiB)));
+  CHECK(!batch_resident(m, false, uint64_t(1.7198 * GiB) - (262-225)*page));
+
+  m.vram_local_budget = uint64_t(13.530 * GiB);
+  m.vram_local_usage = uint64_t(12.125 * GiB);
+  m.vram_nonlocal_usage = uint64_t(.0945 * GiB);
+  BatchBudget b{294912,64};
+  b.draft = true;
+  int changes = 0;
+  for (uint32_t prompt : {38116,39196,46659,54962,55010,57531,76836,107223,125265,128018}) {
+    const auto plan = plan_turn(m,b,{prompt,65536});
+    CHECK(plan.status == AdmitStatus::Granted);
+    CHECK(plan.pages == (prompt+4096+31+255)/256);
+    if (plan.target > b.capacity) {
+      ++changes;
+      // Stress the pessimistic case: none of the freed planes leave
+      // LOCAL during this trace, even after a default pool trim.
+      m.vram_local_usage += plan.target * page;
+      b.capacity = plan.target;
+      CHECK(batch_resident(m,true,(134ull<<20)+kBatchRuntimeAllowance));
+    }
+    CHECK(batch_resident(m,false));
+  }
+  CHECK(changes == 1);
+  // A tighter budget can afford 231 pages but not the step to 262.
+  b.capacity = 230;
+  m.vram_local_usage = m.vram_local_budget - (340ull<<20);
+  auto tight = plan_turn(m,b,{54962,65536});
+  CHECK(tight.pages == 231 && tight.target == 231 && tight.growth == page);
+  CHECK(tight.status == AdmitStatus::Granted);
+  m.vram_local_budget = m.vram_local_usage + tight.additional + kVramSafetyReserveBytes;
+  CHECK(plan_turn(m,b,{54962,65536}).status == AdmitStatus::Rejected);
+}
+
+void captured_growth(MemStats m) {
+  // repro_dflash_memory.py, max_slots=2, 192 requested tokens. The old
+  // server shed on admission of 83163, before the first prefill launch.
+  constexpr double GiB = 1073741824.;
+  m.vram_local_usage = uint64_t(13.6594 * GiB);
+  m.vram_local_budget = uint64_t(13.9870 * GiB);
+  m.vram_nonlocal_usage = uint64_t(.0912 * GiB);
+  BatchBudget b{294912,310};
+  b.draft = true;
+  CHECK(batch_resident(m,false));  // A launch would fit, a resize would not.
+  const auto blocked = plan_turn(m,b,{83163,192});
+  CHECK(blocked.status == AdmitStatus::Rejected && blocked.target == 326);
+
+  // Replay against the *lower* initial budget of task-7089. Count even
+  // the old planes as live until the next observed DXGI sample.
+  b.capacity = 64;
+  m.vram_local_usage = uint64_t(11.372 * GiB);
+  m.vram_local_budget = uint64_t(13.530 * GiB);
+  m.vram_nonlocal_usage = 101666816;
+  auto start = plan_turn(m,b,{38163,192});
+  CHECK(start.status == AdmitStatus::Granted && start.pages == 150);
+  CHECK(batch_resident(m,true,start.target * KVPool::bytes_per_page_all() + (198ull << 20)));
+  b.capacity = start.target;
+  m.vram_local_usage = 13673148416ull;
+  for (uint32_t prompt : {42163,50163,58163,66163,74163,83163,91163,99163,108163,116163,125163,128163}) {
+    const auto p = plan_turn(m,b,{prompt,192});
+    CHECK(p.status == AdmitStatus::Granted && !p.growth && !p.additional);
+    CHECK(p.pages == (prompt+192+31+255)/256 && p.pages < b.capacity);
   }
 }
 
@@ -96,6 +173,8 @@ int main() {
   m.vram_nonlocal_usage = 97710505;
   residency_limits(m);
   live_admission(m);
+  sustained_chat(m);
+  captured_growth(m);
   shared_admission(m);
   BatchBudget b{DEFAULT_MAX_CTX, 64, 33, 8192, false, true, true};
   TurnDemand d{4000,4096,0,false};
@@ -105,6 +184,10 @@ int main() {
   CHECK(p.rings == 92012544 + 47185920 && p.tables == 59904);
   CHECK(p.additional == p.growth + p.resize_peak + p.rings + 4096*12 + 13*12288 + 52*8192 + 64*MiB);
   m.vram_local_budget = p.additional + kBatchLocalReserve;
+  auto exact = plan_turn(m,b,d);
+  CHECK(exact.status == AdmitStatus::Granted && exact.target == 65);
+  CHECK(p.additional - exact.additional == 63 * KVPool::bytes_per_page_all());
+  m.vram_local_budget = exact.additional + kBatchLocalReserve;
   CHECK(plan_turn(m,b,d).status == AdmitStatus::Wait);
   ++m.vram_local_budget;
   CHECK(plan_turn(m,b,d).status == AdmitStatus::Granted);

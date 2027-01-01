@@ -30,7 +30,8 @@ std::string payload(std::string model, char tag, bool stream = true) {
 struct Client {
   SOCKET socket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
   std::string wire;
-  Client(int port, const std::string& body, const std::string& get_path = {}) {
+  Client(int port, const std::string& body, const std::string& get_path = {},
+         std::string post_path = "/v1/chat/completions") {
     CHECK(socket != INVALID_SOCKET);
     DWORD timeout = 6000;
     CHECK(!setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<char*>(&timeout), sizeof(timeout)));
@@ -40,7 +41,7 @@ struct Client {
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     CHECK(!connect(socket, reinterpret_cast<sockaddr*>(&address), sizeof(address)));
     auto request = get_path.empty()
-        ? "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nX-Inkling-Prefill: 1\r\nContent-Length: " +
+        ? "POST " + post_path + " HTTP/1.1\r\nHost: localhost\r\nX-Inkling-Prefill: 1\r\nContent-Length: " +
           std::to_string(body.size()) + "\r\n\r\n" + body
         : "GET " + get_path + " HTTP/1.1\r\nHost: localhost\r\n\r\n";
     CHECK(send(socket, request.data(), int(request.size()), 0) == int(request.size()));
@@ -229,6 +230,31 @@ void loopback(int slots, bool expose, auto test) {
 }
 
 constexpr auto queued = ": queued\n\n";
+void prefill_only(int port, State& state, HttpServer&) {
+  state.resume();
+  Client(port, payload("a",'x')).success('x');
+  auto warm = [&](std::string id, bool stream, int status) {
+    Client client(port, payload(id,'w',stream), {}, "/v1/chat/prefill");
+    client.read();
+    CHECK(client.wire.starts_with("HTTP/1.1 " + std::to_string(status) + " "));
+    CHECK(client.wire.find("choices") == client.wire.npos);
+    if (status == 200) {
+      auto usage = json::parse(client.wire.substr(client.wire.find("\r\n\r\n") + 4));
+      CHECK(usage.get_int("prompt_tokens") == 1 && usage.get_int("completion_tokens",-1) == 0);
+      CHECK(usage.get_double("muse_prefill_ms") == 1);
+    }
+  };
+  warm("b", false, 409);
+  warm("a", true, 400);
+  warm("a", false, 200);
+  Client status(port, {}, "/status");
+  status.read();
+  auto data = json::parse(status.wire.substr(status.wire.find("\r\n\r\n") + 4));
+  CHECK(data.get("last") && data.get("last")->get_int("completion_tokens") > 0);
+  Client(port, payload("a",'y')).success('y');
+  std::lock_guard lock(state.mu);
+  CHECK(state.loads.size() == 1);
+}
 void idle_turns(int port, State& state, HttpServer& server) {
   auto get = [&](const char* path) {
     Client client(port, {}, path);
@@ -261,6 +287,9 @@ void idle_turns(int port, State& state, HttpServer& server) {
 void overlap(int port, State& state, HttpServer&) {
   Client one(port, payload("a",'x'));
   one.read(R"("content":"x")");
+  Client warm(port, payload("a",'w',false), {}, "/v1/chat/prefill");
+  warm.read();
+  CHECK(warm.wire.starts_with("HTTP/1.1 400 "));
   Client two(port, payload("a",'y'));
   two.read(R"("content":"y")");
   Client three(port, payload("b",'z'));
@@ -491,6 +520,9 @@ void shutdown_test(int port, State& state, HttpServer& server) {
 } // namespace
 
 void test_batch_http() {
+  loopback(1, true, prefill_only);
+  loopback(2, true, prefill_only);
+  loopback(2, false, prefill_only);
   loopback(2, true, idle_turns);
   loopback(2, true, overlap);
   loopback(2, true, disconnects);

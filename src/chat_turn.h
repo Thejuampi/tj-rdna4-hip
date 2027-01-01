@@ -5,6 +5,9 @@
 
 namespace rdna4 {
 
+// Internal only. The completions API still requires a positive output budget.
+inline constexpr int kPrefillOnly = 0;
+
 EncodedPrompt prepare_prompt(ModelSession&, const RegisteredModelInfo&, const json::Value&,
                              const std::vector<MultimodalImageInput>&);
 

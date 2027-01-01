@@ -288,6 +288,7 @@ void compare(Case test) {
   };
   const auto baseline = run(false, true, {});
   CHECK(!replay.verifies && !replay.proposals && !baseline.spec_accepted);
+  CHECK(!baseline.dflash_rounds && !baseline.dflash_accepted);
   const auto off = run(true, false, baseline.out_ids);
   CHECK(off.out_ids == baseline.out_ids && !replay.compact && !replay.full);
   CHECK(test.greedy && !test.penalty ? replay.verifies > 0 : !replay.verifies && !replay.proposals);
@@ -307,6 +308,8 @@ void compare(Case test) {
     e.cfg_.conditional_tree = conditional;
     const auto branched = run(true, true, baseline.out_ids, true);
     CHECK(branched.out_ids == baseline.out_ids);
+    CHECK(branched.dflash_rounds == replay.proposals && branched.dflash_rounds > 0);
+    CHECK(branched.dflash_accepted > 0 && branched.dflash_accepted <= branched.spec_accepted);
     CHECK(replay.gathers > 0);
     CHECK(replay.compact == replay.proposals + (!test.unbounded ? replay.verifies : 0));
     CHECK(replay.full == 0 && replay.single >= 1);

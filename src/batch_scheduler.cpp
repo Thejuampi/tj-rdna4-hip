@@ -172,6 +172,9 @@ struct BatchScheduler::Impl {
       return ch;
     }
     std::erase_if(inbox->live, [](auto& weak) { return weak.expired(); });
+    // A speculative prefill must never queue behind a user request or switch models.
+    if (input.limit == kPrefillOnly && (!inbox->live.empty() || cb.active_model() != input.model.id))
+      throw std::invalid_argument("Engine unavailable for prefill");
     inbox->live.push_back(ch);
     inbox->incoming.push_back(std::make_unique<Job>(++inbox->sequence, std::move(input), ch));
     lock.unlock();

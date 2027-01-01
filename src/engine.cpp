@@ -464,22 +464,37 @@ size_t Engine::workspace_layout(int M, bool gguf, bool allocate) {
 
   size_t o_eraw     = reserve((size_t)M * H * 4);
   size_t o_x        = reserve((size_t)M * H * 4);
+  // GGUF draft injection borrows zh + h as one contiguous half buffer.
+  // Paired proposals also need h, but their half tiles fit in zh alone.
+  static_assert(INTER + 2 * H == 5 * H);
+  static_assert(32 * (H + INTER) <= DEFAULT_MAXT * INTER);
+  size_t o_zh       = reserve((size_t)M * INTER * 2);
   size_t o_h        = reserve((size_t)M * H * 4);
   size_t o_obuf     = reserve((size_t)M * H * 4);
   // Post-attention consumes obuf before the FFN writes downbuf.
   size_t o_downbuf  = gguf ? o_obuf : reserve((size_t)M * H * 4);
   size_t o_xnorm    = reserve((size_t)(gguf ? 16 : M) * H * 4);
+  // Paired draft Q and logits coexist. Keep Q outside the FFN/logits span.
   size_t o_qbuf     = reserve((size_t)M * Q_DIM * 4);
+  const size_t attention = off;
   size_t o_gatebuf  = reserve((size_t)M * Q_DIM * 4);
   size_t o_attnbuf  = reserve((size_t)M * Q_DIM * 4);
   size_t o_gatedbuf = reserve((size_t)(gguf ? 1 : M) * Q_DIM * 4);
   size_t o_kbuf     = reserve((size_t)M * KV_DIM * 4);
   size_t o_vbuf     = reserve((size_t)M * KV_DIM * 4);
+  size_t o_aacc     = reserve((size_t)S_ATTN * 16 * Q_DIM * 4);
+  size_t o_am       = reserve((size_t)S_ATTN * 16 * HEADS * 4);
+  size_t o_al       = reserve((size_t)S_ATTN * 16 * HEADS * 4);
+  // The output projection consumes the final gated attention values before
+  // the first FFN producer (including the fused norm writing m2). At small
+  // M the fixed attention partials can be larger than both FFN slots.
+  const size_t attention_end = off;
+  if (gguf) off = attention;
   size_t o_m1       = reserve((size_t)M * INTER * 4);
   size_t o_m2       = reserve((size_t)M * INTER * 4);
+  off = std::max(off, attention_end);
   size_t o_act      = reserve((size_t)(gguf ? 1 : M) * INTER * 4);
   size_t o_z        = gguf ? 0 : reserve((size_t)M * INTER * 4);
-  size_t o_zh       = reserve((size_t)M * INTER * 2);
   size_t o_qa       = gguf ? 0 : reserve((size_t)M * INTER * 1);
   size_t o_asc      = gguf ? 0 : reserve((size_t)(INTER / 128) * M * 4);
   // Projections reuse one slot. Q/K/V/gate coexist, O and down do not.
@@ -494,9 +509,6 @@ size_t Engine::workspace_layout(int M, bool gguf, bool allocate) {
                 partials * sizeof(float));
   size_t part_floats = std::max<size_t>(partials, (size_t)16 * M * KV_DIM);
   size_t o_part     = reserve(part_floats * 4);
-  size_t o_aacc     = reserve((size_t)S_ATTN * 16 * Q_DIM * 4);
-  size_t o_am       = reserve((size_t)S_ATTN * 16 * HEADS * 4);
-  size_t o_al       = reserve((size_t)S_ATTN * 16 * HEADS * 4);
   // All heads run after the FFN slots die. The wide head uses both slots.
   size_t o_logits   = gguf && (size_t)M * INTER >= 16ull * VOCAB
                         ? o_m1 : reserve((size_t)16 * VOCAB * 4);
@@ -2058,11 +2070,11 @@ constexpr int64_t local_headroom(const MemStats& ms) {
 
 constexpr bool draft_pressure(const MemStats& ms, size_t need) {
   return ms.dxgi_ok && (local_headroom(ms) < need + (need ? 0.32 : 0.30) * kGiB ||
-                        ms.vram_nonlocal_usage >= (need ? 0.10 : 0.12) * kGiB);
+                        ms.vram_nonlocal_usage >= kNonLocalLimitBytes);
 }
 
 constexpr bool draft_fits(const MemStats& ms) {
-  return ms.dxgi_ok && local_headroom(ms) >= 2.25 * kGiB && ms.vram_nonlocal_usage < 0.10 * kGiB;
+  return ms.dxgi_ok && local_headroom(ms) >= 2.25 * kGiB && ms.vram_nonlocal_usage < kNonLocalLimitBytes;
 }
 
 void trim_default_pool() {
@@ -2103,8 +2115,7 @@ void Engine::check_vram_pressure(int needed_tokens) {
   const int pages = kv_.grow_target_pages(needed_tokens) - kv_.cap_pages;
   const size_t extra_bytes = pages * KVPool::bytes_per_page_all();
   MemStats ms = query_mem_stats();
-  // Reclaim at 0.10 GiB even in the post-growth hysteresis band.
-  if (!ms.dxgi_ok || (!draft_pressure(ms, extra_bytes) && ms.vram_nonlocal_usage < 0.10 * kGiB)) return;
+  if (!draft_pressure(ms, extra_bytes)) return;
   ms = trim_and_query_vram(stream_);
   if (!draft_pressure(ms, extra_bytes)) return;
   shed_draft();
@@ -2964,6 +2975,10 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
         // the bonus row. Preserve the existing greedy accounting.
         const int accepted = committed - 1 + int(final_match);
         res.spec_accepted += accepted;
+        if (candidate.route == DraftRoute::DFlash) {
+          ++res.dflash_rounds;
+          res.dflash_accepted += accepted;
+        }
         ++spec.rounds;
         spec.accepted_15 += accepted >= 15;
         spec.local_16_hits += candidate.has_more && accepted >= 15;

@@ -834,8 +834,31 @@ void prefill_attention(Engine& e) {
 #endif
 
 #ifndef REPLAY_V090
+// Both R16 layouts permute within one 16-row group. A chunk must never
+// split a group, read beyond the file, or move padding before the last row.
+void repack_boundaries(const GgufFile& model) {
+  auto verify = [](int rows, size_t stride) {
+    size_t consumed = 0, written = 0;
+    repack_chunks(rows, stride, [&](size_t offset, size_t bytes, int padded) {
+      CHECK(offset == consumed && offset == written);
+      CHECK(bytes && bytes % stride == 0 && offset % (16 * stride) == 0);
+      CHECK(padded % 16 == 0 && padded * stride <= kRepackStagingBytes);
+      CHECK(bytes <= padded * stride && padded * stride - bytes < 16 * stride);
+      consumed += bytes;
+      written += padded * stride;
+    });
+    CHECK(consumed == rows * stride && written == ((rows + 15) & ~15) * stride);
+  };
+  for (const auto& [name, t] : model.tensors()) {
+    if (name == "token_embd.weight" || t.dims.size() != 2) continue;
+    verify(int(t.dims[1]), t.nbytes / t.dims[1]);
+  }
+  for (int rows : {15, 16, 17, 2047, 2048, 2049, 4097}) verify(rows, 4096);
+  std::puts("PASS R16 chunk offsets, final padding and staging bound");
+}
+
 void wide_teacher(Engine& e, WeightDeltaFile& patch) {
-  CHECK(e.estimate_gguf_workspace(256) == 110754560);
+  CHECK(e.estimate_gguf_workspace(256) == 93305600);
   CHECK(e.can_verify32());
   std::vector<float> parts(128 * INTER), q(32 * Q_DIM), gate(32 * Q_DIM), logits(32 * VOCAB);
   std::vector<_Float16> half(256 * INTER);
@@ -913,7 +936,8 @@ void wide_teacher(Engine& e, WeightDeltaFile& patch) {
   e.d_draft_feats_ = e.d_obuf_ = e.d_downbuf_ = nullptr;
   e.d_zh_ = nullptr; e.d_pos_ = nullptr;
   std::puts("PASS verify32 graph/eager base + delta, with/without taps, both attention groups and one head");
-  std::puts("PASS tree verify16 graph/eager alongside linear verify16 and verify32, GGUF arena 110754560 B");
+  std::printf("PASS tree verify16 graph/eager alongside linear verify16 and verify32, GGUF arena %zu B\n",
+              e.estimate_gguf_workspace(256));
 }
 #endif
 
@@ -1311,6 +1335,7 @@ int run(int argc, char** argv) {
   bind_model(e, model);
 #ifndef REPLAY_V090
   if (argc == 4) registry_replay(model, argv[1], argv[3], patch);
+  repack_boundaries(model);
   prefill_gemm(e, patch);
   wide_teacher(e, patch);
 #endif

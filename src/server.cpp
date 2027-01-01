@@ -79,6 +79,7 @@ const char* http_status_text(int code) {
     case 400: return "Bad Request";
     case 404: return "Not Found";
     case 405: return "Method Not Allowed";
+    case 409: return "Conflict";
     case 411: return "Length Required";
     case 413: return "Payload Too Large";
     case 417: return "Expectation Failed";
@@ -625,7 +626,7 @@ struct HttpServer::Impl {
   void handle_connection(SOCKET client);
   ChatResult run_batch(SOCKET, BatchRequest, const ChatStream&, const std::function<bool()>& heartbeat);
   void handle_chat_completions(std::string_view body, const HttpWrite& client, bool inkling_prefill,
-                               SOCKET socket = INVALID_SOCKET);
+                               SOCKET socket = INVALID_SOCKET, bool prefill_only = false);
   void record_usage(std::string model, json::Value usage) {
     std::lock_guard lock(status_mu);
     last_model = std::move(model);
@@ -882,6 +883,10 @@ void HttpServer::Impl::handle_connection(SOCKET client) {
     return;
   }
 
+  if (req.method == "POST" && req.path == "/v1/chat/prefill") {
+    handle_chat_completions(req.body, write, false, client, true);
+    return;
+  }
   if (req.method == "POST" && req.path == "/v1/chat/completions") {
     const auto header = req.headers.find("x-inkling-prefill");
     handle_chat_completions(req.body, write, header != req.headers.end() && header->second == "1",
@@ -963,7 +968,7 @@ ChatResult HttpServer::Impl::run_batch(SOCKET socket, BatchRequest request, cons
 }
 
 void HttpServer::Impl::handle_chat_completions(std::string_view body, const HttpWrite& write, bool inkling_prefill,
-                                               SOCKET socket) {
+                                               SOCKET socket, bool prefill_only) {
   // A transport may throw after a partial write. Never attempt another response.
   bool broken = false;
   const HttpWrite client = [&](std::string_view bytes) noexcept {
@@ -1014,6 +1019,15 @@ void HttpServer::Impl::handle_chat_completions(std::string_view body, const Http
   try {
     validate_options(req);
     limit = resolve_max_tokens(req, model->max_output_tokens);
+    if (prefill_only) {
+      if (req.get_bool("stream") || request_has_images(req))
+        throw std::invalid_argument("Prefill requires a non-streaming text request");
+      if (cb.active_model() != model->id) {
+        send_error_json(client, 409, "Model is not active");
+        return;
+      }
+      limit = kPrefillOnly;
+    }
     sampler = SamplerParams::from_json(req, model->sampling_defaults);
   } catch (const std::exception& e) {
     send_error_json(client, 400, e.what());
@@ -1062,7 +1076,7 @@ void HttpServer::Impl::handle_chat_completions(std::string_view body, const Http
       result = run_batch(socket, {*model, std::move(req), std::move(images), limit, sampler}, events,
                          [&] { return open_stream() && client(": queued\n\n"); });
       if (broken || result.usage.is_null()) return;
-      record_usage(model->id, result.usage);
+      if (!prefill_only) record_usage(model->id, result.usage);
     } else {
       // Only socket requests depend on serve(). Check peers independently of the
       // heartbeat cadence, without holding the gate mutex across callbacks or I/O.
@@ -1070,6 +1084,11 @@ void HttpServer::Impl::handle_chat_completions(std::string_view body, const Http
         using Clock = std::chrono::steady_clock;
         const auto stopped = [&] { return events.disconnected && !running.load(); };
         std::unique_lock lk(gate_mu);
+        if (prefill_only && (gate_busy || cb.active_model() != model->id)) {
+          lk.unlock();
+          fail(409, "Engine unavailable for prefill");
+          return;
+        }
         if (gate_busy && !stopped()) {
           const auto waited_from = Clock::now();
           const auto interval = std::chrono::milliseconds(std::max(50, cb.queue_keepalive_ms));
@@ -1136,10 +1155,14 @@ void HttpServer::Impl::handle_chat_completions(std::string_view body, const Http
       if (!ran) throw std::runtime_error(error);
       if (broken || result.usage.is_null()) return;
       // Publish usage in generation order, then release the gate before final I/O.
-      record_usage(model->id, result.usage);
+      if (!prefill_only) record_usage(model->id, result.usage);
       gate_guard.release();
     }
 
+    if (prefill_only) {
+      send_json_response(client, 200, result.usage);
+      return;
+    }
     const bool has_call = !result.tool_calls.empty();
     json::Value message = json::Value::object();
     if (has_call) {

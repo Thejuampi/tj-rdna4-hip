@@ -486,6 +486,7 @@ struct ChatTurn::State {
   int total_out = 0, cached = 0, retries = 0, accepted = 0;
   int dup_retries = 0, tool_cyc_retries = 0, format_retries = 0;
   bool retried_empty = false, disconnected = false;
+  bool prefilled = false;
   double prefill_ms = 0, decode_ms = 0;
   std::optional<RoundContext> current;
 
@@ -495,6 +496,10 @@ struct ChatTurn::State {
         int limit, const SamplerParams& sampler, const ChatStream& events)
       : session(session), prompt(std::move(input)), req(req), context_length(context_length), limit(limit),
         stream(events), round_sampler(sampler), sampled(sampler.active()) {
+    if (limit == kPrefillOnly) {
+      prompt_tokens = static_cast<int>(prompt.ids.size());
+      return;
+    }
     const auto level = effort(req);
     routes = make_routes(session, req, tools, level);
     auto& ids = prompt.ids;
@@ -528,6 +533,8 @@ struct ChatTurn::State {
   }
 
   TurnDemand demand() const {
+    // Stay on the primary lane. Reserve one row for the engine's logits contract.
+    if (limit == kPrefillOnly) return {static_cast<uint32_t>(prompt_tokens), 1, 0, true};
     // At most nine handoffs. Each can add an EOM, the assistant header
     // and one feedback message. Count actual BPE lengths, including delimiters.
     size_t inserted = 0;
@@ -549,6 +556,23 @@ struct ChatTurn::State {
 
   std::optional<GenRequest> begin_round() {
     auto& ids = prompt.ids;
+    if (limit == kPrefillOnly) {
+      if (stream.disconnected && stream.disconnected()) return {};
+      GenRequest request;
+      request.prompt_ids = std::move(ids);
+      request.max_new = 1;
+      // The last synchronized progress callback precedes sampling in both backends.
+      request.on_prefill = [this](int n, int total, int hit, int, double ms) {
+        if (stream.disconnected && stream.disconnected()) return false;
+        if (n != total) return true;
+        prefilled = true;
+        cached = hit;
+        prefill_ms = ms;
+        return false;
+      };
+      request.on_token = [](int) { return false; };
+      return request;
+    }
     if (round == 0 && stream.on_delta && !stream.on_delta(json::Value::object({{"role", "assistant"}})))
       return std::nullopt;
     if (stream.disconnected && stream.disconnected()) return {};
@@ -588,6 +612,13 @@ struct ChatTurn::State {
   }
 
   bool complete_round(GenResult output) {
+    if (limit == kPrefillOnly) {
+      if (stream.disconnected && stream.disconnected()) return abort();
+      if (!prefilled || !output.out_ids.empty()) throw std::runtime_error("Incomplete cache prefill");
+      std::printf("[PREFILL] prompt=%d cached=%d pre=%.0fms\n", prompt_tokens, cached, prefill_ms);
+      std::fflush(stdout);
+      return false;
+    }
     auto message = current->complete(std::move(output));
     current.reset();
     auto& ids = prompt.ids;
@@ -605,9 +636,11 @@ struct ChatTurn::State {
     accepted += gen.spec_accepted;
     retries += gen.escapes;
     const bool stopped = !gen.out_ids.empty() && is_stop_token(gen.out_ids.back());
-    std::printf("[HTTP] round=%d rec=%s tok=%zu cached=%d escapes=%d wait=%.0fms pre=%.0fms dec=%.0fms%s\n",
+    std::printf("[HTTP] round=%d rec=%s tok=%zu cached=%d escapes=%d wait=%.0fms pre=%.0fms dec=%.0fms%s "
+                "prompt=%d dflash_rounds=%d dflash_accepted=%d local_accepted=%d\n",
                 round, recipient.c_str(), gen.out_ids.size(), gen.cached_tokens, gen.escapes,
-                stream.queue_wait_ms, gen.prefill_ms, gen.decode_ms, message.hit_budget ? " self_budget" : "");
+                stream.queue_wait_ms, gen.prefill_ms, gen.decode_ms, message.hit_budget ? " self_budget" : "",
+                gen.prompt_tokens, gen.dflash_rounds, gen.dflash_accepted, gen.spec_accepted - gen.dflash_accepted);
     std::fflush(stdout);
 
     if (structured && recipient == "user" && (!body.empty() || message.hit_stop || gen.aborted_cycle)) {

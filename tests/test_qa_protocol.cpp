@@ -972,6 +972,12 @@ void hardening(const std::filesystem::path& build) {
     const auto prompt=render_tools(req);
     CHECK(prompt.find("dev.fs-read_v2")==prompt.npos && prompt.find("// Function schemas")==prompt.npos);
   });
+  test("checkpoint preserves the rendered tool prefix on explicit request", [&] {
+    auto req=tool_req;
+    req.set("tool_choice","none");
+    req.set("muse_preserve_tool_prefix",true);
+    CHECK(render_tools(req)==render_tools(tool_req));
+  });
   test("malformed historical calls are not dropped", [&] {
     expect_invalid(json::parse(R"({"messages":[{"role":"assistant","content":null,"tool_calls":{}}]})"));
   });

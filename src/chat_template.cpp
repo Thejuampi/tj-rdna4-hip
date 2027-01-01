@@ -434,7 +434,10 @@ RenderedPrompt render_template_core(const json::Value& req, bool with_tools, boo
   if (messages.empty()) throw std::invalid_argument("Expected at least one message");
   const auto tool_calls = preprocess_tool_calls(messages);
 
-  const auto* tools_ptr = with_tools && req.get_str("tool_choice") != "none" ? req.get("tools") : nullptr;
+  // Pi can replay the previous system block for a checkpoint. make_routes
+  // still enforces tool_choice=none for the generated answer.
+  const bool keep_tools = req.get_str("tool_choice") != "none" || req.get_bool("muse_preserve_tool_prefix");
+  const auto* tools_ptr = with_tools && keep_tools ? req.get("tools") : nullptr;
   const json::Value::Array* tools_arr = (tools_ptr && tools_ptr->is_array() && !tools_ptr->empty())
                                             ? &tools_ptr->as_array()
                                             : nullptr;

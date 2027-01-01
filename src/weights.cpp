@@ -1,9 +1,11 @@
 #include "weights.h"
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
 #include <thread>
+#include <utility>
 
 namespace rdna4 {
 
@@ -173,6 +175,18 @@ void ensure_scratch(uint8_t*& ptr, size_t& cap, size_t need) {
 void launch_mod(hipFunction_t fn, int gx, int gy, int gz, int bx, void** args) {
   CK_HIP(hipModuleLaunchKernel(fn, gx, gy, gz, bx, 1, 1, 0, nullptr, args, nullptr));
 }
+
+template<class Submit>
+void repack_chunks(int rows, size_t stride, Submit submit) {
+  if (rows <= 0 || rows > INT_MAX - 15 || !stride || stride > kRepackStagingBytes / 16)
+    throw std::invalid_argument("invalid GGUF repack shape");
+  const int batch = int(kRepackStagingBytes / stride) & ~15;
+  for (int first = 0; first < rows;) {
+    const int count = std::min(batch, rows - first);
+    submit(size_t(first) * stride, count * stride, (count + 15) & ~15);
+    first += count;
+  }
+}
 } // namespace
 
 void ModelWeights::upload_constants(hipModule_t mod) {
@@ -243,8 +257,12 @@ bool ModelWeights::load_gguf(const std::string& gguf_path, hipModule_t mod, std:
   embed.is_bf16 = true;
   embed.bf16 = reinterpret_cast<const uint16_t*>(temb.data);
 
-  uint8_t* d_tmp = nullptr;
-  size_t cap_tmp = 0;
+  // Reuse a single staging allocation even for the large IQ4_XS head.
+  struct Staging {
+    uint8_t* data = nullptr;
+    ~Staging() { if (data) (void)hipFree(data); }
+  } staging;
+  CK_HIP(hipMalloc(reinterpret_cast<void**>(&staging.data), kRepackStagingBytes + 16));
 
   auto upload_gguf_w = [&](const std::string& name, GgufWeight& dst) -> bool {
     const GgufTensor* t = embed.gguf.find(name);
@@ -253,7 +271,8 @@ bool ModelWeights::load_gguf(const std::string& gguf_path, hipModule_t mod, std:
       return false;
     }
     auto ti = ggml_type_info(t->type);
-    if (ti.block_elems == 0) {
+    if (ti.block_elems == 0 || t->dims[0] <= 0 || t->dims[0] > INT_MAX || t->dims[0] % 256 ||
+        t->dims[1] <= 0 || t->dims[1] > INT_MAX - 15) {
       if (err) *err = "Unsupported GGML quant type " + std::to_string(t->type) + " for " + name;
       return false;
     }
@@ -264,11 +283,12 @@ bool ModelWeights::load_gguf(const std::string& gguf_path, hipModule_t mod, std:
     int sb_bytes = (256 / ti.block_elems) * ti.block_bytes;
     int n16 = sb_bytes / 2;
     int padded_rows = (dst.rows + 15) & ~15;
-    size_t dst_bytes = static_cast<size_t>(padded_rows) * nsb * sb_bytes;
-
-    ensure_scratch(d_tmp, cap_tmp, dst_bytes + 16);
-    CK_HIP(hipMemcpy(d_tmp, t->data, t->nbytes, hipMemcpyHostToDevice));
-    if (dst_bytes > t->nbytes) CK_HIP(hipMemset(d_tmp + t->nbytes, 0, dst_bytes - t->nbytes));
+    const size_t stride = size_t(nsb) * sb_bytes;
+    if (t->nbytes != size_t(dst.rows) * stride) {
+      if (err) *err = "Unexpected GGUF matrix size: " + name;
+      return false;
+    }
+    size_t dst_bytes = size_t(padded_rows) * stride;
 
     void* p = nullptr;
     CK_HIP(hipMalloc(&p, dst_bytes + 16));
@@ -279,17 +299,21 @@ bool ModelWeights::load_gguf(const std::string& gguf_path, hipModule_t mod, std:
     for (const auto& repack : lane_repacks) {
       if (t->type == repack.type) lane_fn = repack.fn;
     }
-    if (lane_fn) {
-      // Two wave32s per (16 rows, K256), four groups per workgroup.
-      int64_t groups = static_cast<int64_t>(padded_rows / 16) * nsb;
-      void* args[] = {&d_tmp, &dst.data, &padded_rows, &nsb};
-      launch_mod(lane_fn, static_cast<int>((groups + 3) / 4), 1, 1, 256, args);
-    } else {
-      int64_t total_u16 = static_cast<int64_t>(padded_rows) * nsb * n16;
-      int gx = static_cast<int>((total_u16 + 255) / 256);
-      void* args[] = {&d_tmp, &dst.data, &padded_rows, &nsb, &n16};
-      launch_mod(fn_repack, gx, 1, 1, 256, args);
-    }
+    // Synchronous H2D and both repackers use the same default stream.
+    repack_chunks(dst.rows, stride, [&](size_t offset, size_t bytes, int rows) {
+      auto* out = dst.data + offset;
+      CK_HIP(hipMemcpy(staging.data, t->data + offset, bytes, hipMemcpyHostToDevice));
+      if (rows * stride > bytes) CK_HIP(hipMemset(staging.data + bytes, 0, rows * stride - bytes));
+      if (lane_fn) {
+        int groups = (rows / 16) * nsb;
+        void* args[] = {&staging.data, &out, &rows, &nsb};
+        launch_mod(lane_fn, (groups + 3) / 4, 1, 1, 256, args);
+      } else {
+        int words = rows * nsb * n16;
+        void* args[] = {&staging.data, &out, &rows, &nsb, &n16};
+        launch_mod(fn_repack, (words + 255) / 256, 1, 1, 256, args);
+      }
+    });
     CK_HIP(hipDeviceSynchronize());
     return true;
   };
@@ -315,11 +339,7 @@ bool ModelWeights::load_gguf(const std::string& gguf_path, hipModule_t mod, std:
   };
 
   size_t total_gpu_bytes = 0;
-  if (!upload_gguf_w("output.weight", g_head)) {
-    if (d_tmp) (void)hipFree(d_tmp);
-    return false;
-  }
-  if (d_tmp) { (void)hipFree(d_tmp); d_tmp = nullptr; cap_tmp = 0; }
+  if (!upload_gguf_w("output.weight", g_head)) return false;
   total_gpu_bytes += embed.gguf.require("output.weight").nbytes;
   for (int li = 0; li < LAYERS; li++) {
     std::string pfx = "blk." + std::to_string(li) + ".";
@@ -344,7 +364,7 @@ bool ModelWeights::load_gguf(const std::string& gguf_path, hipModule_t mod, std:
     L.post_ffn_ln = upload_norm(pfx + "post_ffw_norm.weight", true);
   }
 
-  if (d_tmp) (void)hipFree(d_tmp);
+  (void)hipFree(std::exchange(staging.data, nullptr));
   final_norm = upload_norm("output_norm.weight", false);
 
   std::vector<float> h_invf(HD / 2);

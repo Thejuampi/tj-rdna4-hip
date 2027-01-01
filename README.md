@@ -4,7 +4,7 @@ Native C++20 + HIP (`gfx1201`) inference engine for **Meta Muse-Glimmer-1.5-30B*
 
 [![Watch the 15s launch trailer](docs/promo_thumb_v2_1.jpg)](https://github.com/Thejuampi/tj-rdna4-hip/releases/download/v2.1.0/tj_rdna4_hip_v2_1_promo.mp4)
 
-[Watch the 15s trailer (1080p 60fps MP4)](https://github.com/Thejuampi/tj-rdna4-hip/releases/download/v2.1.0/tj_rdna4_hip_v2_1_promo.mp4) · [Release v3.3.2](https://github.com/Thejuampi/tj-rdna4-hip/releases/tag/v3.3.2)
+[Watch the 15s trailer (1080p 60fps MP4)](https://github.com/Thejuampi/tj-rdna4-hip/releases/download/v2.1.0/tj_rdna4_hip_v2_1_promo.mp4) · [Release v3.4.0](https://github.com/Thejuampi/tj-rdna4-hip/releases/tag/v3.4.0)
 
 ## Performance
 
@@ -19,7 +19,7 @@ Measured on an RX 9070 XT (16 GB, Windows) running `Muse-Glimmer-1.5-30B-GSQ-RCO
 | **Raw decode (no draft)** | **47.7 tok/s** | `44.5 tok/s` @ 80K, `43.1 tok/s` @ 142K |
 | **Prefill** | **2,389 tok/s** | `2,006 tok/s` @ 16K, `1,684 tok/s` @ 80K, `1,382 tok/s` @ 142K |
 | **NVMe KV restore** | **38×–126× TTFT** | `0.23s` @ 16K, `0.53s` @ 80K, `0.77s` @ 142K (bitwise exact) |
-| **VRAM (16K KV)** | **12.12 GiB** | Paged Q8 KV cache, up to `295K` context |
+| **VRAM (16K KV)** | **11.37 GiB** | Paged Q8 KV cache, up to `295K` context |
 
 Detailed profiles and test commands: [RAW_DECODE.md](tests/RAW_DECODE.md) · [CHAT_SWITCH.md](tests/CHAT_SWITCH.md)
 
@@ -76,6 +76,10 @@ Pass `--models-config <path>` or place `models.config.json` next to `tj-rdna4-hi
 
 - **In-RAM chat switching:** Keeps recent inactive conversations in host RAM (default `2,304 MiB`, `--context-cache-mib 0` to disable) and reuses the longest matching prompt prefix automatically. Reused tokens appear in `usage.muse_cached`.
 - **Persistent NVMe KV cache:** Set `kv_cache.directory` (or `--kv-cache-dir <path>`) to persist content-addressed 256-token pages across restarts and model swaps with zero extra VRAM, CRC-32C/SHA-256 verification, and LRU eviction.
+
+### Pi integration
+
+[Fast Compact](integrations/pi/README.md) prepares the saved conversation in the background after a manual compact. It uses the local `POST /v1/chat/prefill` endpoint, which returns token counts and timing without generating an answer. The first real request still checks the token prefix. Sending it immediately can leave some prefill time on the critical path.
 
 ## Highlights
 

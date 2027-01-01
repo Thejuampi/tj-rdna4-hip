@@ -28,6 +28,7 @@ $cases = [ordered]@{
   wipeCleanStop = 'CleanStopPreservesKV'
   earlyTrim = 'ReclaimSafe'; logicalOnly = 'ReclaimSafe'; lateBound = 'ReclaimSafe'
   projectedReload = 'ReloadRechecked'
+  creditRetired = 'TierSafe'; forcePadding = 'TierSafe'; mapSpare = 'TierSafe'
 }
 $names = if ($BaselineOnly) { 'none' } else { $cases.Keys }
 # Each case has its own TLC working files. Check the first counterexample

@@ -82,8 +82,9 @@ void add_draft_workspace(DeviceAllocations& plan, uint64_t max_t, bool gguf) {
   plan.add(WINP * kv_width * sizeof(_Float16), 2 * layers);
   fp32(1, HD / 2);  // inverse frequencies
   fp32(max_t, feature_width);
+  const bool borrow = gguf && max_t == DEFAULT_MAXT;
   if (gguf) {
-    plan.add(checked_mul(max_t, feature_width * sizeof(_Float16)));
+    if (!borrow) plan.add(checked_mul(max_t, feature_width * sizeof(_Float16)));
   } else {
     for (uint64_t width : {uint64_t(Q_DIM), uint64_t(H), uint64_t(INTER), feature_width}) {
       plan.add(checked_mul(max_t, width));
@@ -97,9 +98,11 @@ void add_draft_workspace(DeviceAllocations& plan, uint64_t max_t, bool gguf) {
   }
   fp32(block, H, 2);  // dx, du (also dq and dz)
   fp32(block, H / 4);  // dd
-  fp32(max_t, H, 2);
-  if (gguf) fp32(1, std::max(4 * block * INTER, checked_mul(4 * kv_width, max_t)));
-  else fp32(39 * block, H);
+  if (!borrow) {
+    fp32(max_t, H, 2);
+    if (gguf) fp32(1, std::max(4 * block * INTER, checked_mul(4 * kv_width, max_t)));
+    else fp32(39 * block, H);
+  }
   plan.add(16);  // d_pos
 }
 
@@ -128,24 +131,24 @@ TurnPlan plan_turn(const MemStats& m, const BatchBudget& b, const TurnDemand& de
   if (b.capacity > 2 * limit || b.peer_pages > b.capacity || b.peer_pages > limit) return p;
   const uint64_t total = uint64_t(demand.prompt_tokens) + demand.max_generated + demand.max_inserted;
   p.end = int(std::min<uint64_t>(b.max_ctx, total));
-  // Bound physical lookahead, including handoffs. Concurrency and the
+  // Bound mapped lookahead, including handoffs. Concurrency and the
   // request contract still use the complete logical horizon above.
   const auto window = std::min(total, uint64_t(demand.prompt_tokens) + 4096);
   p.pages = (int(std::min<uint64_t>(b.max_ctx, window + 31)) + PAGE_TOKENS - 1) / PAGE_TOKENS;
   const bool pair = b.peer_pages != 0;
   if (b.shared_pages < 0 || b.shared_pages > b.peer_pages || b.shared_pages > p.pages)
     return TurnPlan{};
-  if (pair && (b.peer_exclusive || demand.exclusive || p.end > 100000 || b.peer_end > 100000)) {
+  constexpr int pair_limit = 100000;
+  if (pair && (b.peer_exclusive || demand.exclusive || p.end > pair_limit || b.peer_end > pair_limit)) {
     p.status = AdmitStatus::RequiresSolo;
     return p;
   }
-  p.target = stepped_pages(b.capacity, b.peer_pages + p.pages - b.shared_pages, limit * 2);
-  p.growth = checked_mul(p.target - b.capacity, KVPool::bytes_per_page_all());
-  p.resize_peak = p.growth ? checked_mul(b.capacity, PAGE_TOKENS * KV_DIM) : 0;
+  const int required = b.peer_pages + p.pages - b.shared_pages;
+  p.target = stepped_pages(b.capacity, required, limit * 2);
   DeviceAllocations overhead;
+  constexpr uint64_t slide = uint64_t(SLIDE_LAYERS) * WINP * KV_DIM * sizeof(_Float16);
+  constexpr uint64_t ring = uint64_t(WINP) * 1024 * sizeof(_Float16);
   if (b.need_secondary) {
-    constexpr uint64_t slide = uint64_t(SLIDE_LAYERS) * WINP * KV_DIM * sizeof(_Float16);
-    constexpr uint64_t ring = uint64_t(WINP) * 1024 * sizeof(_Float16);
     p.rings = 2 * slide + (b.draft ? 10 * ring : 0);
     p.tables = checked_mul(limit, FULL_LAYERS * sizeof(int));
     overhead.add(slide, 2);
@@ -153,11 +156,42 @@ TurnPlan plan_turn(const MemStats& m, const BatchBudget& b, const TurnDemand& de
     overhead.add(limit * sizeof(int), FULL_LAYERS);
   }
   // Charge up to one alignment page plus metadata for each replacement.
-  if (p.growth) overhead.add(4096, 4 * FULL_LAYERS);
+  const bool grow = p.target > b.capacity;
+  if (grow) overhead.add(4096, 4 * FULL_LAYERS);
+  constexpr auto page = KVPool::bytes_per_page_all();
+  // A trim need not retire the previous hipMalloc planes from DXGI. On
+  // entering long solo sessions, amortize the 52 replacements and graph
+  // captures. Buy spare capacity only if the ENTIRE new pool fits alongside
+  // the old one, a future secondary and the larger concurrent reserves.
+  // No slot owns or maps the spare pages. Skip this optimization on retry
+  // with a large pool, or if even the concurrent NON_LOCAL margin is tight.
+  if (grow && !pair && b.draft && !b.need_secondary && !b.pending_local &&
+      b.capacity <= 128 && required > 128) {
+    auto spare = overhead;
+    spare.add(slide, 2);
+    spare.add(ring, 10);
+    spare.add(limit * sizeof(int), FULL_LAYERS);
+    const int ceiling = std::min(limit, 2 * ((pair_limit + PAGE_TOKENS - 1) / PAGE_TOKENS));
+    for (int n = ceiling / 32 * 32; n > p.target; n -= 32) {
+      if (batch_resident(m, true, n * page + spare.total + kBatchRuntimeAllowance, b.pending_nonlocal)) {
+        p.target = n;
+        break;
+      }
+    }
+  }
+  p.growth = checked_mul(p.target - b.capacity, page);
+  p.resize_peak = grow ? checked_mul(b.capacity, PAGE_TOKENS * KV_DIM) : 0;
   try {
     p.additional = checked_add(b.pending_local, checked_add(overhead.total, checked_add(p.growth, p.resize_peak)));
     if (pair || p.additional) p.additional = checked_add(p.additional, kBatchRuntimeAllowance);
   } catch (const std::overflow_error&) { return p; }
+  // Under pressure, shed the unassigned growth step before shedding DFlash.
+  if (grow && p.target > required && !batch_resident(m, pair, p.additional, b.pending_nonlocal)) {
+    const auto padding = (p.target - required) * page;
+    p.target = required;
+    p.growth -= padding;
+    p.additional -= padding;
+  }
   if (batch_resident(m, pair, p.additional, b.pending_nonlocal)) p.status = AdmitStatus::Granted;
   else if (pair) p.status = AdmitStatus::Wait;
   return p;
@@ -173,7 +207,7 @@ uint64_t estimate_kv_vram_bytes(int max_ctx) {
 
 uint64_t estimate_gguf_weights_vram_bytes(const std::string& path, uint64_t* load_peak_bytes) {
   const auto file = open_gguf(path);
-  uint64_t resident = 0, head = 0, final_norm = 0, scratch = 0;
+  uint64_t resident = 0, final_norm = 0;
   for (const auto& [name, tensor] : file.tensors()) {
     if (name == "token_embd.weight") continue;  // HostEmbed is memory-mapped.
     uint64_t bytes = tensor_bytes(tensor);
@@ -188,17 +222,14 @@ uint64_t estimate_gguf_weights_vram_bytes(const std::string& path, uint64_t* loa
     }
     const auto charge = allocation_bytes(bytes);
     resident = checked_add(resident, charge);
-    if (name == "output.weight") head = charge;
-    else if (name == "output_norm.weight") final_norm = charge;
-    else if (matrix) scratch = std::max(scratch, charge);
+    if (name == "output_norm.weight") final_norm = charge;
   }
   if (!resident) throw std::invalid_argument("GGUF contains no device weights: " + path);
-  // The head's scratch is freed before loading the layers. Layer scratch is
-  // released before the final norm and generated inverse frequencies.
+  // One staging buffer spans head and layers, up to the final norm.
   const auto invf = allocation_bytes(HD / 2 * sizeof(float));
   const auto total = checked_add(resident, invf);
   if (load_peak_bytes) {
-    *load_peak_bytes = std::max({total, checked_mul(2, head), checked_add(resident - final_norm, scratch)});
+    *load_peak_bytes = std::max(total, checked_add(resident - final_norm, allocation_bytes(kRepackStagingBytes + 16)));
   }
   return total;
 }

@@ -907,6 +907,22 @@ int run_cases() {
       CHECK(f.run(chat,true,9).cached_tokens == 6144 && draft_proposals > 0);
     });
   }
+  test("Pi compact prefill stops before sampling and reuses the exact post-compact prefix", [] {
+    Fixture f(true);
+    f.e.cfg_.context_cache_mib = 384;
+    // Observed HIP token counts. Pi replaces the assistant suffix with a user message.
+    IDs history(36871, 3);
+    auto warm = f.run(history, true, 1, [](int n,int total,int,int,double) { return n < total; });
+    CHECK(warm.out_ids.empty() && f.e.pos_ == 36871);
+    history.resize(36869);
+    history.resize(36890, 4);
+    int computed = -1;
+    auto next = f.run(history, true, 1, [&](int,int,int,int rows,double) {
+      computed = rows;
+      return true;
+    });
+    CHECK(next.cached_tokens == 36869 && computed == 21);
+  });
   test("production lengths and 10-token eviction", [] {
     // This large case exercises selection, shrink and growth with stub device
     // pointers. The 4096 cases above check every byte in real host buffers.

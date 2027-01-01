@@ -75,6 +75,9 @@ struct GenResult {
   int spec_accepted = 0;
   int escapes = 0;
   bool aborted_cycle = false;
+  // Accepted suffix copies can mask a missing or unproductive neural draft.
+  int dflash_rounds = 0;
+  int dflash_accepted = 0;
 };
 
 struct RegisteredModelInfo {

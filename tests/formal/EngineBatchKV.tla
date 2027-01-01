@@ -82,7 +82,32 @@ ReclaimInit(cold, last) ==
   [phase |-> "boundary", cold |-> cold, last |-> last, archived |-> FALSE,
    map |-> <<1,last>>, capacity |-> 4, planes |-> <<4,4>>, next |-> 1,
    draft |-> FALSE, fits |-> FALSE, nonlocal |-> hardCap]
+\* plan_turn. In normalized units the mandatory map needs two pages,
+\* stepped growth three, amortized growth four. One old plane overlaps
+\* ordinary growth. Elective growth must fit with ALL old storage still
+\* charged plus the secondary, even if the allocator returns nothing.
+\* free is measured after the runtime and solo safety reserves.
+TierInit(free) ==
+  [phase |-> "plan", free |-> free, old |-> 1, secondary |-> 1,
+   capacity |-> 1, mapped |-> 1, peak |-> 0]
+Tier ==
+  \/ /\ x.phase="plan"
+     /\ LET elective == 4 + x.secondary - (IF Bug="creditRetired" THEN x.old ELSE 0)
+            n == CASE x.free >= elective -> 4
+                   [] x.free >= 3 -> 3
+                   [] x.free >= 2 /\ Bug # "forcePadding" -> 2
+                   [] OTHER -> 1
+        IN x' = [x EXCEPT !.capacity=n, !.phase=IF n=1 THEN "done" ELSE "map",
+                          !.peak=IF n=4 THEN n+x.secondary ELSE n-x.old+1]
+  \/ /\ x.phase="map"
+     /\ x' = [x EXCEPT !.mapped=IF Bug="mapSpare" THEN x.capacity ELSE 2, !.phase="done"]
+TierSafe == IF mode="tier" THEN
+  /\ (x.capacity>1 => x.peak<=x.free)
+  /\ x.mapped<=Min(x.capacity,2)
+  /\ (x.phase="done" /\ x.free>=2 => x.mapped=2)
+  ELSE TRUE
 Init == \/ mode = "joined" /\ \E cow \in BOOLEAN : x = JoinedInit(cow)
+        \/ mode = "tier" /\ \E free \in 1..6 : x = TierInit(free)
         \/ mode = "reclaim" /\ \E cold \in BOOLEAN, last \in {2,3} : x = ReclaimInit(cold,last)
         \/ mode = "window" /\ \E cow, strict \in BOOLEAN : x = WindowInit(cow, strict)
         \/ mode = "pool" /\ x = PoolInit
@@ -324,23 +349,23 @@ Reclaim ==
         \/ x' = [x EXCEPT !.planes[x.next]=IF Bug="logicalOnly" THEN Len(x.map) ELSE x.map[Len(x.map)],
                           !.next=@+1, !.phase=IF x.next=2 THEN "sample" ELSE "copy"]
   \/ /\ x.phase="sample"
-     /\ \E ok \in BOOLEAN, n \in {hardCap,hardCap+1} :
+     /\ \E ok \in BOOLEAN, n \in {hardCap-1,hardCap} :
         x' = [x EXCEPT !.fits=ok, !.nonlocal=n, !.phase="done",
-                       !.draft=Bug="projectedReload" \/ (ok /\ n<=hardCap)]
+                       !.draft=Bug="projectedReload" \/ (ok /\ n<hardCap)]
 ReclaimSafe == IF mode="reclaim" THEN
   /\ (x.archived \/ x.map = <<1,x.last>>)
   /\ Range(x.map) \subseteq 1..x.capacity
   /\ \A j \in 1..2 : x.capacity <= x.planes[j]
   ELSE TRUE
-ReloadRechecked == IF mode="reclaim" THEN x.draft => x.fits /\ x.nonlocal<=hardCap ELSE TRUE
+ReloadRechecked == IF mode="reclaim" THEN x.draft => x.fits /\ x.nonlocal<hardCap ELSE TRUE
 
 \* EngineBatchBackend::step at a fenced Decode boundary. LOCAL is normalized
 \* after reserves. NON_LOCAL straddles the exact byte cap. Each query can
 \* change independently. draft denotes a draft eligible for shedding.
 LaunchSample ==
   /\ x.phase \in {"running","trim","postShed","retry"}
-  /\ \E b \in {3,4,6}, n \in {hardCap,hardCap+1} :
-     LET ok == x.usage <= b /\ (Bug="ignoreHardCap" \/ n <= hardCap)
+  /\ \E b \in {3,4,6}, n \in {hardCap-1,hardCap} :
+     LET ok == x.usage <= b /\ (Bug="ignoreHardCap" \/ n < hardCap)
          next == CASE ok -> "done"
                    [] x.phase="running" -> "trim"
                    [] x.phase="retry" -> "retire"
@@ -497,6 +522,7 @@ Work == /\ UNCHANGED mode
              [] mode="anchor" -> Anchor
              [] mode="window" -> Window
              [] mode="reclaim" -> Reclaim
+             [] mode="tier" -> Tier
              [] OTHER -> Pressure
 Next == Work \/ (Terminal /\ UNCHANGED vars)
 Spec == Init /\ [][Next]_vars /\ WF_vars(Work)
@@ -563,7 +589,7 @@ LeaseSafety == IF mode="switch" THEN \A r \in x.leases : Model(r)=x.epoch ELSE T
 BarrierSafety == IF mode="switch" THEN ~x.bypass ELSE TRUE
 ResizePeak == IF mode="pressure" THEN x.peak<=x.budget ELSE TRUE
 PressureStopsLaunch == IF mode="pressure" THEN
-  /\ (x.launch => x.rechecked /\ x.usage<=x.budget /\ x.nonlocal<=hardCap)
+  /\ (x.launch => x.rechecked /\ x.usage<=x.budget /\ x.nonlocal<hardCap)
   /\ x.retries <= 1
   /\ (x.phase="retire" => x.retries=1 /\ ~x.launch /\ (x.cleanStop <=> ~x.pair))
   ELSE TRUE

@@ -187,9 +187,12 @@ class EngineBatchBackend final : public BatchBackend {
   }
   void shed(const char* reason, const MemStats& m = query_mem_stats()) {
     reported_reload_block = ReloadBlock::None;
-    std::fprintf(stderr, "[VRAM-GUARD] shed DFlashDraft reason=%s LOCAL=%.4f/%.4f GiB NON_LOCAL=%.4f/%.4f GiB\n",
+    std::fprintf(stderr, "[VRAM-GUARD] shed DFlashDraft reason=%s LOCAL=%.4f/%.4f GiB NON_LOCAL=%.4f/%.4f GiB "
+                 "pos=%d,%d pages=%d nonlocal_bytes=%llu\n",
                  reason, m.vram_local_usage / kGiB, m.vram_local_budget / kGiB,
-                 m.vram_nonlocal_usage / kGiB, m.vram_nonlocal_budget / kGiB);
+                 m.vram_nonlocal_usage / kGiB, m.vram_nonlocal_budget / kGiB,
+                 slots[0].pos, slots[1].pos, kv.cap_pages,
+                 static_cast<unsigned long long>(m.vram_nonlocal_usage));
     invalidate();
     kv.free_secondary(true);
     e.shed_draft();

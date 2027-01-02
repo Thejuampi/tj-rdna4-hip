@@ -4,7 +4,7 @@ A C++20 and HIP inference engine for Meta Muse-Glimmer-1.5-30B with DFlash-2 spe
 
 [![Watch the 15-second launch trailer](docs/promo_thumb_v2_1.jpg)](https://github.com/Thejuampi/tj-rdna4-hip/releases/download/v2.1.0/tj_rdna4_hip_v2_1_promo.mp4)
 
-[Release v3.7.0](https://github.com/Thejuampi/tj-rdna4-hip/releases/tag/v3.7.0)
+[Release v3.7.1](https://github.com/Thejuampi/tj-rdna4-hip/releases/tag/v3.7.1)
 
 ## Performance
 

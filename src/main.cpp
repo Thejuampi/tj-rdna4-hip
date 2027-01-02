@@ -1199,6 +1199,7 @@ int CommandLine::run() {
 
   if (serve_mode) {
     auto callbacks = manager.server_callbacks();
+    callbacks.active_vision_projectors = rdna4::active_vision_projectors;
     callbacks.max_slots = slots;
     if (callbacks.max_slots == 2 && !app.server.lazy_load) callbacks.preload_model = manager.default_model_id();
     callbacks.default_reasoning_effort = default_reasoning_effort;

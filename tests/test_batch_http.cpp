@@ -217,6 +217,7 @@ void loopback(int slots, bool expose, auto test) {
   });
   auto callbacks = manager.server_callbacks();
   callbacks.max_slots = slots;
+  callbacks.active_vision_projectors = [] { return 1u; };
   callbacks.queue_keepalive_ms = 50;
   std::promise<int> ready;
   callbacks.on_listen = [&](int port) { ready.set_value(port); };
@@ -251,6 +252,7 @@ void prefill_only(int port, State& state, HttpServer&) {
   status.read();
   auto data = json::parse(status.wire.substr(status.wire.find("\r\n\r\n") + 4));
   CHECK(data.get("last") && data.get("last")->get_int("completion_tokens") > 0);
+  CHECK(data.get("vision") && data.get("vision")->get_str("state") == "active");
   Client(port, payload("a",'y')).success('y');
   std::lock_guard lock(state.mu);
   CHECK(state.loads.size() == 1);

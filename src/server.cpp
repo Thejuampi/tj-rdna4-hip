@@ -882,6 +882,13 @@ void HttpServer::Impl::handle_connection(SOCKET client) {
     if (req.path == "/status" || req.path == "/muse/status") {
       json::Value root = json::Value::object();
       root.set("status", "ok");
+      if (cb.active_vision_projectors) {
+        const auto count = cb.active_vision_projectors();
+        json::Value vision = json::Value::object();
+        vision.set("loaded", count != 0);
+        vision.set("state", count ? "active" : "idle");
+        root.set("vision", std::move(vision));
+      }
       {
         std::lock_guard<std::mutex> lk(status_mu);
         root.set("model", last_model.empty() ? json::Value() : json::Value(last_model));

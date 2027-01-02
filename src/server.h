@@ -166,6 +166,7 @@ struct ServerCallbacks {
   std::function<ModelLease(std::string_view, std::string&)> lease_model;
   std::function<void()> unload_model;
   std::string preload_model;
+  std::function<unsigned()> active_vision_projectors;
 };
 
 struct ChatStream {

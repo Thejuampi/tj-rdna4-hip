@@ -14,6 +14,7 @@
 namespace rdna4 {
 
 class Tokenizer;
+unsigned active_vision_projectors() noexcept;
 using VisionDevice = ProjectorDevice;
 
 struct VisionDecoder {

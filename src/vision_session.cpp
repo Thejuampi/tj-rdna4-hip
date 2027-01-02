@@ -1,3 +1,4 @@
+#include <atomic>
 #include "vision_session.h"
 #include "tokenizer.h"
 
@@ -71,6 +72,9 @@ int32_t __cdecl lookup(void* user, rv_bytes piece) noexcept {
 
 } // namespace
 
+static std::atomic<unsigned> active_projectors{0};
+unsigned active_vision_projectors() noexcept { return active_projectors.load(std::memory_order_relaxed); }
+
 struct VisionSession::State {
   HMODULE module = nullptr;
   const rv_api_v1* api = nullptr;
@@ -81,6 +85,7 @@ struct VisionSession::State {
   ~State() {
     if (context) api->destroy(context);
     if (module) FreeLibrary(module);
+    if (active) active_projectors.fetch_sub(1, std::memory_order_relaxed);
   }
 };
 
@@ -165,6 +170,7 @@ bool VisionSession::activate(std::string& error) {
   rv_error e{};
   if (state_->api->activate(state_->context, &e)) return failure(error, e);
   state_->active = true;
+  active_projectors.fetch_add(1, std::memory_order_relaxed);
   return true;
 }
 

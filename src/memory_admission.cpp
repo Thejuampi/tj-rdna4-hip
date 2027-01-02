@@ -251,9 +251,9 @@ uint64_t estimate_draft_vram_bytes(const std::string& path, int max_t) {
     const auto* arch = file.get_str("general.architecture");
     if (!arch || *arch != "dflash") throw std::invalid_argument("Expected a DFlash GGUF: " + path);
     for (const auto& [name, tensor] : file.tensors()) {
-      // The loader uses the teacher head instead of the optional shortlist.
-      if (name == "selector_hidden.weight" || name == "selector_predecessor.weight" ||
-          name == "selector_successor.weight") continue;
+      // Keep the two large selector lookup tables in host RAM; charge only
+      // selector_hidden.weight on GPU when present.
+      if (name == "selector_predecessor.weight" || name == "selector_successor.weight") continue;
       plan.add(tensor_bytes(tensor));
     }
   } else {

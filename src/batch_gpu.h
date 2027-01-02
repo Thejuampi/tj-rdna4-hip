@@ -2,6 +2,7 @@
 
 #include "batch_views.h"
 #include "sample_topk.h"
+#include "selector.h"
 #include <cstdint>
 #include <memory>
 
@@ -42,6 +43,11 @@ public:
                int anchor,
                int pos,
                int out15[15]);
+
+  bool propose_selector(const SlotDeviceView& slot,
+                        int anchor,
+                        int pos,
+                        selector::SelectorBatch& out);
 
   // Returns false before any draft ring write when paired proposing is unsupported.
   bool propose_pair(const PairInput& input, int out[2][15]);

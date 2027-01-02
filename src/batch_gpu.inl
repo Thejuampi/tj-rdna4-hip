@@ -62,9 +62,10 @@ struct BatchGpu::Cache {
   using Graph = batch_detail::Graph;
   struct Lane {
     SlotDeviceView view{};
-    Graph propose, inject[2][16], prefill;
+    Graph propose, propose_sel, inject[2][16], prefill;
     void reset() {
       propose.reset();
+      propose_sel.reset();
       prefill.reset();
       for (auto& group : inject) for (auto& g : group) g.reset();
       view = {};
@@ -298,8 +299,12 @@ void BatchGpu::verify_body(const PairInput& input) {
                        float* pre, _Float16* out) {
       const bool last = branch == DELTA_DOWN && li+1 == LAYERS;
       if (last || (e.delta_ && e.delta_->has_slot(li, branch))) {
-        e.run_gguf_linear(weight, nullptr, y, T, true, 2, nullptr, true);
-        if (e.delta_) e.apply_weight_delta(li, branch, T, y, nullptr, nullptr);
+        if (e.delta_ && e.delta_->has_slot(li, branch)) {
+          e.launch_gguf_splitk(weight, nullptr, e.d_part_, T, 4, 2);
+          e.apply_weight_delta_split4(li, branch, T, y, e.d_part_, nullptr, nullptr);
+        } else {
+          e.run_gguf_linear(weight, nullptr, y, T, true, 2, nullptr, true);
+        }
         if (!last) {
           void* args[] = {&e.d_x_, &y, &post, &pre, &out};
           launch("ver32_norm_delta", T, 256, args);
@@ -421,11 +426,45 @@ void BatchGpu::propose_async(const SlotDeviceView& slot, int anchor, int pos) {
 void BatchGpu::propose(const SlotDeviceView& slot, int anchor, int pos, int out[15]) {
   auto& e = eng_;
   auto* d = e.draft();
+  if (d && d->has_selector() && d->fast_head(e)) {
+    selector::SelectorBatch batch{};
+    if (propose_selector(slot, anchor, pos, batch)) {
+      d->selector_view(&batch).decode_linear(anchor, out);
+      return;
+    }
+  }
   propose_async(slot, anchor, pos);
   auto* host = d->h_proposal_;
   CK_HIP(hipMemcpyAsync(host->picks, e.d_pick_ids_ + 1, sizeof(host->picks), hipMemcpyDeviceToHost, e.stream_));
   CK_HIP(hipStreamSynchronize(e.stream_));
   std::memcpy(out, host->picks, sizeof(host->picks));
+}
+
+bool BatchGpu::propose_selector(const SlotDeviceView& slot, int anchor, int pos,
+                                 selector::SelectorBatch& out) {
+  auto& e = eng_;
+  auto* d = e.draft();
+  if (!d || !d->has_selector() || !d->fast_head(e) || !d->h_selector_ ||
+      !batch_detail::rings(slot) || pos < 0 || pos > e.max_ctx() - 16 ||
+      anchor < 0 || anchor >= VOCAB)
+    return false;
+  refresh();
+  auto* host = d->h_proposal_;
+  e.weights_.embed.embed_rows(&anchor, 1, host->anchor);
+  host->pos = pos;
+  CK_HIP(hipMemcpyAsync(d->d_pos_, &host->pos, sizeof(int), hipMemcpyHostToDevice, e.stream_));
+  CK_HIP(hipMemcpyAsync(d->d_dx_, host->anchor, H * sizeof(float), hipMemcpyHostToDevice, e.stream_));
+  CK_HIP(hipMemcpyAsync(d->d_dx_ + H, d->mask_rows_ + H, size_t(15) * H * sizeof(float),
+                        hipMemcpyDeviceToDevice, e.stream_));
+  cache_->lane(slot).propose_sel.run(e.cfg_.use_graphs, e.stream_, e.cap_stream_,
+                                     [&] { d->run_propose_selector_body(e, &slot); });
+  constexpr size_t sel_off = (selector::kPartials * sizeof(topk::Entry) + 15) & ~size_t(15);
+  auto* sel_dev = reinterpret_cast<selector::SelectorBatch*>(reinterpret_cast<uint8_t*>(d->d_part_) + sel_off);
+  CK_HIP(hipMemcpyAsync(d->h_selector_, sel_dev, sizeof(selector::SelectorBatch),
+                        hipMemcpyDeviceToHost, e.stream_));
+  CK_HIP(hipStreamSynchronize(e.stream_));
+  std::memcpy(&out, d->h_selector_, sizeof(out));
+  return true;
 }
 
 bool BatchGpu::propose_pair(const PairInput& input, int out[2][15]) {

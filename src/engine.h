@@ -180,6 +180,8 @@ private:
   bool load_weight_delta(std::string* err);
   void apply_weight_delta(int layer, int branch, int T, float* y, const float* x,
                           const _Float16* packed);
+  void apply_weight_delta_split4(int layer, int branch, int T, float* y, const float* part,
+                                 const float* x, const _Float16* packed);
   void run_head_t1(int T);
   void run_verify_head(int T);
   void submit_verify(const int* ids, int pos0, int T, const VerifyPosition* layout = nullptr);

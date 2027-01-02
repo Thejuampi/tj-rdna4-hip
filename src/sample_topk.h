@@ -65,9 +65,8 @@ struct Cut {
 // The histogram reports the bucket containing the requested one-based rank
 // among the keys matching the prefix. Stop as soon as that key is unique.
 template<class Histogram>
-TOPK_INLINE Cut select(Histogram& histogram) {
+TOPK_INLINE Cut select_k(Histogram& histogram, unsigned rank) {
   Cut cut{0, 0};
-  unsigned rank = keep;
   for (int shift = 56; shift >= 8; shift -= 8) {
     const Bucket b = histogram(cut, shift, rank);
     cut.mask |= uint64_t(255) << shift;
@@ -76,6 +75,11 @@ TOPK_INLINE Cut select(Histogram& histogram) {
     rank -= b.above;
   }
   return cut;
+}
+
+template<class Histogram>
+TOPK_INLINE Cut select(Histogram& histogram) {
+  return select_k(histogram, keep);
 }
 #undef TOPK_INLINE
 } // namespace rdna4::topk

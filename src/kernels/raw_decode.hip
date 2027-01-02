@@ -364,6 +364,62 @@ sample_top128_rows(rdna4::topk::Entry* parts, rdna4::topk::Batch* out) {
   rdna4::topk::extract<true>(nullptr, parts, out);
 }
 
+#include "../selector.h"
+
+namespace rdna4::selector {
+template<bool Final>
+__device__ __forceinline__ void extract_top16(const float* raw, topk::Entry* parts, topk::Entry* out) {
+  constexpr int n = Final ? topk::tiles * kTopK : topk::tile;
+  constexpr int items = (n + topk::threads - 1) / topk::threads;
+  static_assert(items <= 32);
+  const int tid = threadIdx.x, row = blockIdx.y, start = blockIdx.x * topk::tile;
+  __shared__ topk::Scratch s;
+  if (!tid) s.cursor = 0;
+  topk::Histogram<items> hist;
+  hist.s = &s;
+  #pragma unroll
+  for (int j = 0; j < items; ++j) {
+    const int i = tid + j * topk::threads;
+    uint64_t k = 0; // strictly below every valid topk::key
+    if constexpr (Final) {
+      if (i < n) {
+        const topk::Entry e = parts[row * n + i];
+        k = topk::key(e.raw, e.id);
+      }
+    } else {
+      if (start + i < VOCAB) k = topk::key(raw[row * VOCAB + start + i], start + i);
+    }
+    hist.keys[j] = k;
+  }
+  const topk::Cut cut = topk::select_k(hist, unsigned(kTopK));
+  unsigned selected = 0;
+  #pragma unroll
+  for (int j = 0; j < items; ++j) {
+    if (cut.take(hist.keys[j], false)) selected |= 1u << j;
+  }
+  unsigned dst = selected ? atomicAdd(&s.cursor, unsigned(__popc(selected))) : 0;
+  while (selected) {
+    const int i = tid + (__ffs(selected) - 1) * topk::threads;
+    if (dst < unsigned(kTopK)) {
+      if constexpr (Final) out[row * kTopK + dst] = parts[row * n + i];
+      else parts[(row * topk::tiles + blockIdx.x) * kTopK + dst] = {raw[row * VOCAB + start + i], start + i};
+    }
+    ++dst;
+    selected &= selected - 1;
+  }
+}
+} // namespace rdna4::selector
+
+extern "C" __global__ void __launch_bounds__(256)
+draft_top16_tiles(const float* raw, rdna4::topk::Entry* parts) {
+  rdna4::selector::extract_top16<false>(raw, parts, nullptr);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+draft_top16_rows(const rdna4::topk::Entry* parts, rdna4::topk::Entry* out) {
+  rdna4::selector::extract_top16<true>(nullptr, const_cast<rdna4::topk::Entry*>(parts), out);
+}
+
 // Consume the ordered Q[4], K[26], V[26] and gate[4] split planes directly.
 // Each group owns one Q or K head, or 128 float4s of the gate.
 namespace raw_in {

@@ -40,6 +40,7 @@ void BatchGpu::propose(const SlotDeviceView&, int, int, int* out) {
   ++oracle.neural;
   for (int j=0;j<15;++j) out[j] = j+2;
 }
+bool BatchGpu::propose_selector(const SlotDeviceView&, int, int, selector::SelectorBatch&) { return false; }
 bool BatchGpu::propose_pair(const PairInput& input, int out[2][15]) {
   for (int i : {0,1}) propose(input.slots[i],input.ids[i*16],input.positions[i].pos,out[i]);
   if (oracle.weak_lane >= 0) {

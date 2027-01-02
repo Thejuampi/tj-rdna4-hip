@@ -45,6 +45,7 @@ struct SequenceState {
   int ids[32]{}, picks[16]{}, proposal[15]{};
   VerifyPosition position{};
   topk::Batch top{};
+  selector::SelectorBatch sel_batch{};
   BatchGpu* gpu = nullptr;
   bool draft_on = false;
   // Graphs bind slot-local addresses. Swap the complete cache on entry.

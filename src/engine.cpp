@@ -271,12 +271,14 @@ bool Engine::load_weight_delta(std::string* err) {
     };
     const auto module = std::filesystem::path(cfg_.hsaco_path).parent_path() / "weight_delta.hsaco";
     check(hipModuleLoad(&dev->module, module.string().c_str()), "loading weight_delta.hsaco");
-    hipFunction_t fn = nullptr;
+    hipFunction_t fn = nullptr, fn_split4 = nullptr;
     check(hipModuleGetFunction(&fn, dev->module, "weight_delta"), "resolving weight_delta");
+    check(hipModuleGetFunction(&fn_split4, dev->module, "weight_delta_split4"), "resolving weight_delta_split4");
     check(hipMalloc(reinterpret_cast<void**>(&dev->data), host.payload.size()), "allocating factors");
     check(hipMemcpy(dev->data, host.payload.data(), host.payload.size(), hipMemcpyHostToDevice),
           "uploading factors");
     fn_cache_.insert_or_assign("weight_delta", fn);
+    fn_cache_.insert_or_assign("weight_delta_split4", fn_split4);
     delta_ = std::move(dev);
     std::printf("[WEIGHT-DELTA] %s (%s, %zu bytes)\n", cfg_.weight_delta_path.c_str(),
                 delta_->residual ? "residual" : "projection", host.payload.size());
@@ -326,6 +328,7 @@ bool Engine::swap_weight_delta(const std::string& new_delta_path, bool new_use_s
     reset();
     clear_prefix_ckpt();
     fn_cache_.erase("weight_delta");
+    fn_cache_.erase("weight_delta_split4");
     delta_.reset();
     cfg_.weight_delta_path = new_delta_path;
     cfg_.use_spec = new_use_spec;
@@ -340,12 +343,14 @@ bool Engine::swap_weight_delta(const std::string& new_delta_path, bool new_use_s
       };
       const auto module = std::filesystem::path(cfg_.hsaco_path).parent_path() / "weight_delta.hsaco";
       check(hipModuleLoad(&dev->module, module.string().c_str()), "loading weight_delta.hsaco");
-      hipFunction_t fn = nullptr;
+      hipFunction_t fn = nullptr, fn_split4 = nullptr;
       check(hipModuleGetFunction(&fn, dev->module, "weight_delta"), "resolving weight_delta");
+      check(hipModuleGetFunction(&fn_split4, dev->module, "weight_delta_split4"), "resolving weight_delta_split4");
       check(hipMalloc(reinterpret_cast<void**>(&dev->data), host->payload.size()), "allocating factors");
       check(hipMemcpy(dev->data, host->payload.data(), host->payload.size(), hipMemcpyHostToDevice),
             "uploading factors");
       fn_cache_.insert_or_assign("weight_delta", fn);
+      fn_cache_.insert_or_assign("weight_delta_split4", fn_split4);
       delta_ = std::move(dev);
     }
 
@@ -1184,6 +1189,20 @@ void Engine::apply_weight_delta(int layer, int branch, int T, float* y, const fl
   launch_timed(12, "weight_delta", T, 1, 1, 256, args);
 }
 
+void Engine::apply_weight_delta_split4(int layer, int branch, int T, float* y, const float* part,
+                                       const float* x, const _Float16* packed) {
+  const auto& slot = delta_->slots[layer][branch];
+  if (!slot.rank) return;
+  int rank = slot.rank;
+  auto [rows, k] = DELTA_SHAPES[branch];
+  int layout = !delta_->residual ? 0 : T == 1 ? 1 : packed ? 3 : 2;
+  const void* input = T == 1 ? static_cast<const void*>(x) :
+                               static_cast<const void*>(packed ? packed : d_zh_);
+  const auto* gains = reinterpret_cast<const float*>(delta_->data + slot.offset);
+  void* args[] = {&y, &part, &input, &gains, &rank, &k, &layout, &rows, &T};
+  launch_timed(12, "weight_delta_split4", T, 1, 1, 256, args);
+}
+
 void Engine::run_forward_body(int T, bool with_head, bool tree) {
   // One choice outside the layer loop. The unpatched graph has no delta nodes.
   if (delta_) run_forward_impl<true>(T, with_head, tree);
@@ -1270,8 +1289,8 @@ void Engine::run_forward_impl(int T, bool with_head, bool tree, const PairInput*
         // Keep y in FP32 and the original gated input live through the delta.
         // Only then may the next RMS overwrite d_zh_ (residual layout 2).
         float* y = branch == DELTA_DOWN ? d_downbuf_ : d_obuf_;
-        run_gguf_linear(w, x, y, T, verify, 2, nullptr, wide);
-        apply_weight_delta(layer, branch, T, y, x, nullptr);
+        launch_gguf_splitk(w, x, d_part_, T, 4, 2);
+        apply_weight_delta_split4(layer, branch, T, y, d_part_, x, nullptr);
         void* args[] = {&d_x_, &y, &post, &pre, &out};
         launch_timed(0, wide ? "ver32_norm_delta" : verify ? "ver16_norm_delta" : "raw_norm_delta", T, 1, 1, 256, args);
         return;
@@ -2196,6 +2215,7 @@ void BatchGpu::read_logits(int, float*) { throw std::logic_error("paired GPU una
 void BatchGpu::commit_tree(const SlotDeviceView&, int, int, uint64_t, int) { throw std::logic_error("paired GPU unavailable"); }
 void BatchGpu::propose_async(const SlotDeviceView&, int, int) { throw std::logic_error("paired GPU unavailable"); }
 void BatchGpu::propose(const SlotDeviceView&, int, int, int*) { throw std::logic_error("paired GPU unavailable"); }
+bool BatchGpu::propose_selector(const SlotDeviceView&, int, int, selector::SelectorBatch&) { return false; }
 bool BatchGpu::propose_pair(const PairInput&, int (*)[15]) { return false; }
 void BatchGpu::inject(const SlotDeviceView&, int, int, int) { throw std::logic_error("paired GPU unavailable"); }
 void BatchGpu::invalidate(uint64_t) {}
@@ -2683,25 +2703,61 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
     if (end && *end == '\0' && std::isfinite(parsed) && parsed > 0.05 && parsed <= 5.0)
       greedy_temp = parsed;
   }
+  const auto sel_temp_env = tree_option("RDNA4_SEL_TEMP");
+  double sel_temp = 2.0;
+  double sel_temp_sampled = 3.0;
+  if (sel_temp_env) {
+    char* end = nullptr;
+    const double parsed = std::strtod(sel_temp_env.get(), &end);
+    if (end && *end == '\0' && std::isfinite(parsed) && parsed > 0.05 && parsed <= 10.0) {
+      sel_temp = parsed;
+      sel_temp_sampled = parsed;
+    }
+  }
+  const auto sel_decay_env = tree_option("RDNA4_SEL_AGE_DECAY");
+  double sel_age_decay = 1.0;
+  if (sel_decay_env) {
+    char* end = nullptr;
+    const double parsed = std::strtod(sel_decay_env.get(), &end);
+    if (end && *end == '\0' && std::isfinite(parsed) && parsed > 0.0 && parsed <= 1.0)
+      sel_age_decay = parsed;
+  }
   GreedyTreePolicy greedy_policy(greedy_mode);
   const auto policy = tree_option("RDNA4_TREE_POLICY");
   const bool conditional = policy ? std::strcmp(policy.get(), "conditional") == 0 : cfg_.conditional_tree;
   const auto trace_path = tree_option("RDNA4_TREE_TRACE");
+  const auto sel_trace_path = tree_option("RDNA4_SEL_TRACE");
   std::vector<tree_trace::Round> trace;
+  std::vector<sel_trace::Round> sel_trace;
   auto flush_trace = [&](bool truncated = false) {
-    if (trace.empty()) return;
-    const auto& p = req.sampler;
-    const int trace_cond = conditional || !sampler_active;
-    tree_trace::Header header{tree_trace::magic, P, int(res.out_ids.size()), int(trace.size()),
-                              p.top_k, trace_cond, max_new, truncated, p.temp, p.top_p, p.min_p};
-    std::ofstream file(trace_path.get(), std::ios::binary | std::ios::app);
-    file.write(reinterpret_cast<const char*>(&header), sizeof(header));
-    file.write(reinterpret_cast<const char*>(prompt.data()), P * sizeof(int));
-    file.write(reinterpret_cast<const char*>(res.out_ids.data()), res.out_ids.size() * sizeof(int));
-    file.write(reinterpret_cast<const char*>(trace.data()), trace.size() * sizeof(trace.front()));
-    file.close();
-    if (!file) std::fprintf(stderr, "[TREE] failed to append trace to %s\n", trace_path.get());
-    trace.clear();
+    if (!trace.empty() && trace_path) {
+      const auto& p = req.sampler;
+      const int trace_cond = conditional || !sampler_active;
+      tree_trace::Header header{tree_trace::magic, P, int(res.out_ids.size()), int(trace.size()),
+                                p.top_k, trace_cond, max_new, truncated, p.temp, p.top_p, p.min_p};
+      std::ofstream file(trace_path.get(), std::ios::binary | std::ios::app);
+      file.write(reinterpret_cast<const char*>(&header), sizeof(header));
+      file.write(reinterpret_cast<const char*>(prompt.data()), P * sizeof(int));
+      file.write(reinterpret_cast<const char*>(res.out_ids.data()), res.out_ids.size() * sizeof(int));
+      file.write(reinterpret_cast<const char*>(trace.data()), trace.size() * sizeof(trace.front()));
+      file.close();
+      if (!file) std::fprintf(stderr, "[TREE] failed to append trace to %s\n", trace_path.get());
+      trace.clear();
+    }
+    if (!sel_trace.empty() && sel_trace_path) {
+      const auto& p = req.sampler;
+      const int trace_cond = conditional || !sampler_active;
+      sel_trace::Header header{sel_trace::magic, P, int(res.out_ids.size()), int(sel_trace.size()),
+                               p.top_k, trace_cond, max_new, truncated, p.temp, p.top_p, p.min_p};
+      std::ofstream file(sel_trace_path.get(), std::ios::binary | std::ios::app);
+      file.write(reinterpret_cast<const char*>(&header), sizeof(header));
+      file.write(reinterpret_cast<const char*>(prompt.data()), P * sizeof(int));
+      file.write(reinterpret_cast<const char*>(res.out_ids.data()), res.out_ids.size() * sizeof(int));
+      file.write(reinterpret_cast<const char*>(sel_trace.data()), sel_trace.size() * sizeof(sel_trace.front()));
+      file.close();
+      if (!file) std::fprintf(stderr, "[TREE] failed to append sel trace to %s\n", sel_trace_path.get());
+      sel_trace.clear();
+    }
   };
   // Tool requests first generate a constrained recipient header. Include it
   // in SAM history, but align edits and identifiers to the answer body.
@@ -2831,7 +2887,7 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
       if (new_pos < floor) throw std::logic_error("rewind inside shared CoW prefix");
       const int rewound = pos_ - new_pos;
 
-      if (trace_path) flush_trace(); // never splice a continuation across a rewind
+      if (trace_path || sel_trace_path) flush_trace(); // never splice a continuation across a rewind
       res.out_ids.resize(keep);
       pos_ = new_pos;
       resident_ids_.resize(static_cast<size_t>(pos_));
@@ -2946,10 +3002,20 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
         }
         const double start = now_ms();
         const topk::Batch* tree_batch = nullptr;
+        const selector::SelectorBatch* sel_batch = nullptr;
+        const bool want_sel = use_tree && draft_->has_selector() && draft_->fast_head(*this) &&
+                              !(policy && std::strcmp(policy.get(), "unary") == 0);
         if constexpr (Batch) {
           if (seq->proposed) {
             std::copy_n(seq->proposal, 15, candidate.ids.begin());
             if (use_tree) tree_batch = &seq->top;
+          } else if (want_sel) {
+            if (seq->gpu) {
+              if (seq->gpu->propose_selector(seq->device, anchor, pos_, seq->sel_batch))
+                sel_batch = &seq->sel_batch;
+            } else {
+              sel_batch = draft_->propose_selector(*this, anchor, pos_);
+            }
           } else if (use_tree) {
             if (seq->gpu) {
               seq->gpu->propose_async(seq->device, anchor, pos_);
@@ -2961,11 +3027,17 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
             }
           } else if (seq->gpu) seq->gpu->propose(seq->device, anchor, pos_, candidate.ids.data());
           else draft_->propose(*this, anchor, pos_, candidate.ids.data());
+        } else if (want_sel) {
+          sel_batch = draft_->propose_selector(*this, anchor, pos_);
         } else if (use_tree) {
           draft_->propose_async(*this, anchor, pos_);
           tree_batch = read_top128();
         } else draft_->propose(*this, anchor, pos_, candidate.ids.data());
-        if (tree_batch && !(Batch && seq->proposed)) {
+        const selector::SelectorView sel_view = sel_batch ? draft_->selector_view(sel_batch)
+                                                          : selector::SelectorView{};
+        if (sel_view.active()) {
+          sel_view.decode_linear(anchor, candidate.ids.data());
+        } else if (tree_batch && !(Batch && seq->proposed)) {
           for (int d = 0; d < 15; ++d) {
             const auto& row = tree_batch->row[d + 1];
             auto best = row.load(0);
@@ -2993,15 +3065,25 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
           }
         }
         if (use_tree) {
-          const auto& batch = *tree_batch;
-          if (conditional || !sampling)
-            TreePolicy::build(tree, batch, anchor, pos_, {req.sampler, indexed ? &suffix : nullptr, rem, greedy_temp});
-          else tree.build(batch, anchor, pos_, req.sampler.temp);
+          if (sel_view.active()) {
+            TreePolicy::build(tree, sel_view, anchor, pos_,
+                              {req.sampler, indexed ? &suffix : nullptr, rem, greedy_temp, sel_view, sel_temp, sel_age_decay, sel_temp_sampled});
+          } else {
+            const auto& batch = *tree_batch;
+            if (conditional || !sampling)
+              TreePolicy::build(tree, batch, anchor, pos_, {req.sampler, indexed ? &suffix : nullptr, rem, greedy_temp});
+            else tree.build(batch, anchor, pos_, req.sampler.temp);
+          }
           if (!sampling && tree.is_linear()) {
             std::copy_n(tree.token + 1, 15, candidate.ids.begin());
             use_tree = false;
-          } else if (trace_path) {
-            trace.emplace_back(pos_, rem, int(route_tokens), 0, start, batch);
+          } else {
+            if (trace_path && tree_batch) {
+              trace.emplace_back(pos_, rem, int(route_tokens), 0, start, *tree_batch);
+            }
+            if (sel_trace_path && sel_batch) {
+              sel_trace.emplace_back(pos_, rem, int(route_tokens), 0, start, *sel_batch);
+            }
           }
         }
         proposal_ms = now_ms() - start;
@@ -3127,9 +3209,15 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
           }
         }
         advance_decode(committed);
-        if (trace_path && use_tree) {
-          trace.back().committed = committed;
-          trace.back().elapsed_ms = now_ms() - trace.back().elapsed_ms;
+        if (use_tree) {
+          if (trace_path && !trace.empty()) {
+            trace.back().committed = committed;
+            trace.back().elapsed_ms = now_ms() - trace.back().elapsed_ms;
+          }
+          if (sel_trace_path && !sel_trace.empty()) {
+            sel_trace.back().committed = committed;
+            sel_trace.back().elapsed_ms = now_ms() - sel_trace.back().elapsed_ms;
+          }
         }
         // A stop, callback or sampler boundary can end on a match, before
         // the bonus row. Preserve the existing greedy accounting.
@@ -3148,7 +3236,7 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
 
     if constexpr (Batch) seq->yield(Phase::Raw);
     // Exact plain decode1 path (including unprofitable speculative steps).
-    if (trace_path) flush_trace(true); // raw GEMV is a different target
+    if (trace_path || sel_trace_path) flush_trace(true); // raw GEMV is a different target
     const double t_st = now_ms();
     guard_decode_growth(1);
     if (mixed) append_history(anchor);
@@ -3182,7 +3270,7 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
   }
 
   res.decode_ms = now_ms() - t_dec0;
-  if (trace_path) flush_trace();
+  if (trace_path || sel_trace_path) flush_trace();
   if constexpr (Batch) {
     seq->stats = spec;
     if (seq->pressure_stop) return res; // Keep the committed windows exactly as fenced.

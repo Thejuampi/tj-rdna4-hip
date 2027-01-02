@@ -5,6 +5,17 @@ $specSample   = if ($env:TJ_SPEC_SAMPLE)   { $env:TJ_SPEC_SAMPLE }   else { "rej
 $modelsConfig = if ($env:TJ_MODELS_CONFIG) { $env:TJ_MODELS_CONFIG } else { Join-Path $PSScriptRoot "models.config.json" }
 $kvCacheDir   = if ($env:TJ_KV_CACHE_DIR)  { $env:TJ_KV_CACHE_DIR }  else { Join-Path $PSScriptRoot "kv_cache" }
 $targetMib    = if ($env:TJ_KV_CACHE_MIB)  { [int]$env:TJ_KV_CACHE_MIB } else { 32768 }
+$ctxCacheArgs = @()
+if ($env:TJ_CONTEXT_CACHE_MIB) {
+  $ctxCacheArgs = @("--context-cache-mib", "$($env:TJ_CONTEXT_CACHE_MIB)")
+} else {
+  try {
+    $totalRam = (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).TotalPhysicalMemory
+    if ($totalRam -ge 28GB) {
+      $ctxCacheArgs = @("--context-cache-mib", "8192")
+    }
+  } catch {}
+}
 
 $kvArgs = @()
 if ($kvCacheDir -and $targetMib -gt 0) {
@@ -38,5 +49,6 @@ if ($kvCacheDir -and $targetMib -gt 0) {
   --max-slots $maxSlots `
   --models-config $modelsConfig `
   @kvArgs `
+  @ctxCacheArgs `
   --spec-sample=$specSample `
   @args

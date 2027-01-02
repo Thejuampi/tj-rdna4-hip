@@ -247,6 +247,8 @@ void DFlashDraft::inject(Engine&,int p,int n,int feature_row) {
   injections.push_back({p,n,feature_row});
   for (int i=p; i<p+n; ++i) draft_rows[i % WINP] = i;
 }
+bool DFlashDraft::fast_head(Engine&) const { return false; }
+const selector::SelectorBatch* DFlashDraft::propose_selector(Engine&, int, int) { return nullptr; }
 void DFlashDraft::propose_async(Engine& e, int a, int p) {
   int scratch[15];
   propose(e, a, p, scratch);

@@ -378,6 +378,48 @@ void synthetic() {
     wide.size = 31;
     CHECK(g0.width(wide, 64) == 32 && g80.width(wide, 64) == 32);
   }
+
+  // Verify SelectorView + TreePolicy conditional branching: sibling depth-1
+  // nodes must select different depth-2 children when prev/next favor distinct
+  // transitions.
+  {
+    auto f32_to_bf16 = [](float f) -> uint16_t {
+      uint32_t u = 0;
+      std::memcpy(&u, &f, 4);
+      return static_cast<uint16_t>(u >> 16);
+    };
+    std::vector<uint16_t> prev(size_t(VOCAB) * selector::kRank, 0);
+    std::vector<uint16_t> next(size_t(VOCAB) * selector::kRank, 0);
+    selector::SelectorBatch sb{};
+    for (int d = 0; d < selector::kRows; ++d) {
+      sb.hidden[d][0] = 1.0f;
+      sb.hidden[d][1] = 1.0f;
+      for (int k = 0; k < selector::kTopK; ++k) {
+        sb.top[d][k] = {10.0f - 0.1f * k, 100 * (d + 1) + k};
+      }
+    }
+    // Depth 0 (anchor -> {100, 101}): keep 100 and 101 close so both branch.
+    sb.top[0][0] = {10.0f, 100};
+    sb.top[0][1] = {9.95f, 101};
+    // Depth 1: token 100 activates dim 0 -> boosts 205; token 101 activates dim 1 -> boosts 207.
+    prev[size_t(100) * selector::kRank + 0] = f32_to_bf16(4.0f);
+    prev[size_t(101) * selector::kRank + 1] = f32_to_bf16(4.0f);
+    next[size_t(205) * selector::kRank + 0] = f32_to_bf16(4.0f);
+    next[size_t(207) * selector::kRank + 1] = f32_to_bf16(4.0f);
+    selector::SelectorView sv{prev.data(), next.data(), &sb};
+    int lin[selector::kRows]{};
+    sv.decode_linear(anchor, lin);
+    CHECK(lin[0] == 100 && lin[1] == 205);
+    SampleTree st;
+    SamplerParams gp{.temp = 0.0, .top_p = 0.95, .top_k = 0};
+    TreePolicy::build(st, sv, anchor, 64, {gp, nullptr, 32, 1.0, sv, 1.0});
+    validate(st, 64, anchor);
+    const int n100 = st.child(0, 100);
+    const int n101 = st.child(0, 101);
+    CHECK(n100 > 0 && n101 > 0);
+    CHECK(st.child(n100, 205) > 0 && st.child(n101, 207) > 0);
+    CHECK(st.child(n100, 207) < 0 && st.child(n101, 205) < 0);
+  }
 }
 } // namespace
 

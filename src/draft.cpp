@@ -44,6 +44,11 @@ topk::Batch* compact_output(float* part) {
   return reinterpret_cast<topk::Batch*>(reinterpret_cast<topk::Entry*>(part) + topk::partials);
 }
 
+selector::SelectorBatch* selector_output(float* part) {
+  constexpr size_t offset = (selector::kPartials * sizeof(topk::Entry) + 15) & ~size_t(15);
+  return reinterpret_cast<selector::SelectorBatch*>(reinterpret_cast<uint8_t*>(part) + offset);
+}
+
 int k_slot(int K) {
   if (K == 4096) return 0;
   if (K == 6656) return 1;
@@ -225,8 +230,41 @@ bool DFlashDraft::load_gguf(Engine& eng, const std::string& path, std::string* e
         !linear(l.down, p + "ffn_down", INTER, H)) return false;
   }
 
-  // selector_{hidden,predecessor,successor} implement a learned vocabulary
-  // shortlist. The full teacher lm_head + argmax already scores every token.
+  // Optional DFlash-2 conditional Markov selector lattice.
+  // Keep predecessor/successor tables in host RAM (0 B VRAM / NON_LOCAL)
+  // and upload only selector_hidden.weight (~3.25 MiB) to GPU.
+  const GgufTensor* t_sel_h = file.find("selector_hidden.weight");
+  const GgufTensor* t_sel_p = file.find("selector_predecessor.weight");
+  const GgufTensor* t_sel_n = file.find("selector_successor.weight");
+  const bool has_any_sel = t_sel_h || t_sel_p || t_sel_n;
+  if (has_any_sel) {
+    if (!t_sel_h || !t_sel_p || !t_sel_n)
+      return fail("partial DFlash selector tensors; expected hidden, predecessor and successor");
+    uint32_t sel_rank = 0, sel_topk = 0;
+    if (!file.get_u32("dflash.selector_rank", sel_rank) || sel_rank != selector::kRank ||
+        !file.get_u32("dflash.selector_top_k", sel_topk) || sel_topk != selector::kTopK)
+      return fail("incompatible dflash.selector_rank or dflash.selector_top_k (expected 256 / 16)");
+    auto check_sel = [&](const GgufTensor* t, uint64_t d0, uint64_t d1, const char* nm) {
+      bool ok = t->type == GGML_TYPE_BF16 && t->dims.size() >= 2 &&
+                t->dims[0] == d0 && t->dims[1] == d1 &&
+                t->nbytes == d0 * d1 * sizeof(uint16_t);
+      for (size_t d = 2; d < t->dims.size(); ++d) ok &= t->dims[d] == 1;
+      if (!ok) return fail(std::string("wrong shape or type for ") + nm);
+      return true;
+    };
+    if (!check_sel(t_sel_h, H, selector::kRank, "selector_hidden.weight") ||
+        !check_sel(t_sel_p, selector::kRank, VOCAB, "selector_predecessor.weight") ||
+        !check_sel(t_sel_n, selector::kRank, VOCAB, "selector_successor.weight"))
+      return false;
+    d_sel_hidden_ = static_cast<uint16_t*>(galloc(t_sel_h->nbytes, gpu_allocs_));
+    CK_HIP(hipMemcpy(d_sel_hidden_, t_sel_h->data, t_sel_h->nbytes, hipMemcpyHostToDevice));
+    sel_prev_.resize(size_t(VOCAB) * selector::kRank);
+    sel_next_.resize(size_t(VOCAB) * selector::kRank);
+    std::memcpy(sel_prev_.data(), t_sel_p->data, t_sel_p->nbytes);
+    std::memcpy(sel_next_.data(), t_sel_n->data, t_sel_n->nbytes);
+    std::printf("[DRAFT] DFlash-2 conditional selector loaded (hidden=3.25 MiB GPU, prev+next=197.31 MiB RAM)\n");
+  }
+
   std::vector<float> mask(H);
   int token = static_cast<int>(mask_id);
   eng.weights().embed.embed_rows(&token, 1, mask.data());
@@ -350,6 +388,9 @@ bool DFlashDraft::load(Engine& eng, const std::string& path, std::string* err) {
     CK_HIP(hipEventRecord(ev_h2d_[s], eng.stream()));
   }
   CK_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_proposal_), sizeof(ProposalStaging), hipHostMallocDefault));
+  if (d_sel_hidden_) {
+    CK_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_selector_), sizeof(selector::SelectorBatch), hipHostMallocDefault));
+  }
 
   eng.set_draft_feats(d_feats_);
   if (eng.config().use_graphs) {
@@ -369,6 +410,7 @@ void DFlashDraft::destroy_graphs() {
   };
   destroy(graph_propose_);
   destroy(graph_propose_tree_);
+  destroy(graph_propose_sel_);
   tree_output_ = nullptr;
   for (auto& exec : graph_inject_) destroy(exec);
   destroy(graph_inject_max_);
@@ -414,6 +456,12 @@ void DFlashDraft::free_all() {
     if (h_pos_[s]) { (void)hipHostFree(h_pos_[s]); h_pos_[s] = nullptr; }
   }
   if (h_proposal_) { (void)hipHostFree(h_proposal_); h_proposal_ = nullptr; }
+  if (h_selector_) { (void)hipHostFree(h_selector_); h_selector_ = nullptr; }
+  sel_prev_.clear();
+  sel_prev_.shrink_to_fit();
+  sel_next_.clear();
+  sel_next_.shrink_to_fit();
+  d_sel_hidden_ = nullptr;
   d_feats_ = nullptr;
   d_denc_ = d_dencn_ = nullptr;
   d_half_ = nullptr;
@@ -587,6 +635,14 @@ bool DFlashDraft::fast_head(Engine& eng) const {
 }
 
 void DFlashDraft::run_propose_body(Engine& eng, bool tree, const SlotDeviceView* slot) {
+  run_propose_head(eng, tree ? ProposeHead::Top128 : ProposeHead::Argmax, slot);
+}
+
+void DFlashDraft::run_propose_selector_body(Engine& eng, const SlotDeviceView* slot) {
+  run_propose_head(eng, ProposeHead::Selector, slot);
+}
+
+void DFlashDraft::run_propose_head(Engine& eng, ProposeHead head_mode, const SlotDeviceView* slot) {
   auto keys = slot ? slot->draft_k : kvK_;
   auto values = slot ? slot->draft_v : kvV_;
   const bool gguf = fc_.format == DraftLinear::Q4_K;
@@ -685,10 +741,29 @@ void DFlashDraft::run_propose_body(Engine& eng, bool tree, const SlotDeviceView*
     float eps = RMS_EPS;
     void* an[] = {&d_dx_, &output_norm_, &d_half_, &eps};
     eng.launch_kernel("draft_head_rms", 15, 1, 1, 256, an);
+    if (head_mode == ProposeHead::Selector) {
+      constexpr size_t sel_off = (selector::kPartials * sizeof(topk::Entry) + 15) & ~size_t(15);
+      static_assert(sel_off + sizeof(selector::SelectorBatch) <= 4 * 16 * INTER * sizeof(float));
+      auto* parts = reinterpret_cast<topk::Entry*>(d_part_);
+      auto* sel_dev = selector_output(d_part_);
+      float* hidden_out = &sel_dev->hidden[0][0];
+      void* ahid[] = {&d_half_, &d_sel_hidden_, &hidden_out};
+      eng.launch_kernel("draft_selector_hidden", selector::kRank, 1, 1, 256, ahid);
+      auto* data = head.data;
+      void* ah[] = {&d_half_, &data, &logits};
+      eng.launch_kernel("draft_head_iq4_xs", (VOCAB+127)/128, 1, 1, 256, ah);
+      auto* raw = logits + VOCAB;
+      void* tiles[] = {&raw, &parts};
+      eng.launch_kernel("draft_top16_tiles", topk::tiles, selector::kRows, 1, topk::threads, tiles);
+      topk::Entry* top_out = &sel_dev->top[0][0];
+      void* rows[] = {&parts, &top_out};
+      eng.launch_kernel("draft_top16_rows", 1, selector::kRows, 1, topk::threads, rows);
+      return;
+    }
     auto* data = head.data;
     void* ah[] = {&d_half_, &data, &logits};
     eng.launch_kernel("draft_head_iq4_xs", (VOCAB+127)/128, 1, 1, 256, ah);
-    if (tree) {
+    if (head_mode == ProposeHead::Top128) {
       auto* raw = logits + VOCAB;
       auto* parts = reinterpret_cast<topk::Entry*>(d_part_);
       auto* out = compact_output(d_part_);
@@ -728,6 +803,7 @@ void DFlashDraft::ensure_graphs(Engine& eng) {
   run_inject_body(eng, 16);
   if (maxt_ > 16) run_inject_body(eng, maxt_);
   run_propose_body(eng);
+  if (d_sel_hidden_ && fast_head(eng)) run_propose_selector_body(eng);
   CK_HIP(hipStreamSynchronize(st));
 
   // Ring stores must stop exactly at the committed prefix, including wraps.
@@ -735,6 +811,9 @@ void DFlashDraft::ensure_graphs(Engine& eng) {
     graph_inject_[t - 1] = capture_draft(st, [&, t]() { run_inject_body(eng, t); });
   if (maxt_ > 16) graph_inject_max_ = capture_draft(st, [&]() { run_inject_body(eng, maxt_); });
   graph_propose_ = capture_draft(st, [&]() { run_propose_body(eng); });
+  if (d_sel_hidden_ && fast_head(eng)) {
+    graph_propose_sel_ = capture_draft(st, [&]() { run_propose_selector_body(eng); });
+  }
 }
 
 void DFlashDraft::inject(Engine& eng, int p0, int T, int feature_row) {
@@ -772,11 +851,31 @@ void DFlashDraft::propose_async(Engine& eng, int anchor_tok, int pos) {
 }
 
 void DFlashDraft::propose(Engine& eng, int anchor_tok, int pos, int out15[15]) {
+  if (has_selector() && fast_head(eng)) {
+    const auto* batch = propose_selector(eng, anchor_tok, pos);
+    selector_view(batch).decode_linear(anchor_tok, out15);
+    return;
+  }
   hipStream_t st = eng.stream();
   propose_async(eng, anchor_tok, pos);
   CK_HIP(hipMemcpyAsync(h_proposal_->picks, eng.d_pick_ids() + 1, 15 * sizeof(int), hipMemcpyDeviceToHost, st));
   CK_HIP(hipStreamSynchronize(st));
   std::memcpy(out15, h_proposal_->picks, 15 * sizeof(int));
+}
+
+const selector::SelectorBatch* DFlashDraft::propose_selector(Engine& eng, int anchor_tok, int pos) {
+  hipStream_t st = eng.stream();
+  eng.weights().embed.embed_rows(&anchor_tok, 1, h_proposal_->anchor);
+  h_proposal_->pos = pos;
+  CK_HIP(hipMemcpyAsync(d_pos_, &h_proposal_->pos, sizeof(int), hipMemcpyHostToDevice, st));
+  CK_HIP(hipMemcpyAsync(d_dx_, h_proposal_->anchor, H * sizeof(float), hipMemcpyHostToDevice, st));
+  CK_HIP(hipMemcpyAsync(d_dx_ + H, mask_rows_ + H, size_t(15) * H * sizeof(float), hipMemcpyDeviceToDevice, st));
+  if (graph_propose_sel_) CK_HIP(hipGraphLaunch(graph_propose_sel_, st));
+  else run_propose_selector_body(eng);
+  CK_HIP(hipMemcpyAsync(h_selector_, selector_output(d_part_), sizeof(selector::SelectorBatch),
+                        hipMemcpyDeviceToHost, st));
+  CK_HIP(hipStreamSynchronize(st));
+  return h_selector_;
 }
 
 bool DFlashDraft::propose_tree(Engine& eng, int anchor_tok, int pos, topk::Batch* pinned_out) {

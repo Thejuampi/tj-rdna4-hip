@@ -3,6 +3,7 @@
 #include "engine.h"
 #include "batch_views.h"
 #include "sample_topk.h"
+#include "selector.h"
 #include <array>
 #include <string>
 #include <vector>
@@ -51,6 +52,17 @@ public:
   // means unsupported, before any staging, graph launch or ring write.
   bool propose_tree(Engine& eng, int anchor_tok, int pos, topk::Batch* pinned_out);
 
+  bool has_selector() const {
+    return ready_ && d_sel_hidden_ && !sel_prev_.empty() && !sel_next_.empty() &&
+           selector::env_enabled();
+  }
+  bool fast_head(Engine& eng) const;
+  selector::SelectorView selector_view(const selector::SelectorBatch* batch) const {
+    return has_selector() && batch ? selector::SelectorView{sel_prev_.data(), sel_next_.data(), batch}
+                                   : selector::SelectorView{};
+  }
+  const selector::SelectorBatch* propose_selector(Engine& eng, int anchor_tok, int pos);
+
   void save_kv_to_host(std::vector<std::vector<uint16_t>>& dk, std::vector<std::vector<uint16_t>>& dv) const;
   void restore_kv_from_host(const std::vector<std::vector<uint16_t>>& dk, const std::vector<std::vector<uint16_t>>& dv);
 
@@ -71,8 +83,10 @@ private:
   void ensure_graphs(Engine& eng);
   void destroy_graphs();
   void run_inject_body(Engine& eng, int T, const SlotDeviceView* slot = nullptr, int first = 0);
-  bool fast_head(Engine& eng) const;
+  enum class ProposeHead { Argmax, Top128, Selector };
   void run_propose_body(Engine& eng, bool tree = false, const SlotDeviceView* slot = nullptr);
+  void run_propose_head(Engine& eng, ProposeHead head, const SlotDeviceView* slot = nullptr);
+  void run_propose_selector_body(Engine& eng, const SlotDeviceView* slot = nullptr);
   void run_gguf_kv(Engine& eng, int layer, int T, float* input, bool prepared, const SlotDeviceView* slot = nullptr);
   void run_npz_gemm(Engine& eng, const DraftLinear& w, float* out, int T);
   // A null output leaves ordered split planes for the next consumer.
@@ -134,6 +148,11 @@ private:
   ProposalStaging* h_proposal_ = nullptr;
   hipGraphExec_t graph_propose_ = nullptr;
   hipGraphExec_t graph_propose_tree_ = nullptr;
+  hipGraphExec_t graph_propose_sel_ = nullptr;
+  uint16_t* d_sel_hidden_ = nullptr; // [256, H] BF16 on GPU (~3.25 MiB)
+  std::vector<uint16_t> sel_prev_;   // [VOCAB, 256] BF16 in host RAM (~98.66 MiB)
+  std::vector<uint16_t> sel_next_;   // [VOCAB, 256] BF16 in host RAM (~98.66 MiB)
+  selector::SelectorBatch* h_selector_ = nullptr;
   topk::Batch* tree_output_ = nullptr; // borrowed D2H destination bound in the graph
   std::array<hipGraphExec_t, 16> graph_inject_{}; // exact width T at index T-1
   hipGraphExec_t graph_inject_max_ = nullptr;

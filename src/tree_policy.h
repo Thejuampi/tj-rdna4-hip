@@ -1,6 +1,7 @@
 #pragma once
 
 #include "sample_tree.h"
+#include "selector.h"
 #include "suffix_draft.h"
 
 namespace rdna4 {
@@ -33,6 +34,10 @@ struct TreePolicyContext {
   const SuffixDraft* suffix;
   int remaining; // draws left, including the miss or bonus
   double greedy_temp = 1.0;
+  selector::SelectorView selector{};
+  double sel_temp = 2.0;
+  double sel_age_decay = 1.0;
+  double sel_temp_sampled = 3.0;
 };
 
 // Scores buy verification rows only. The sampler never sees these estimates.
@@ -50,6 +55,14 @@ struct TreePolicy {
     expand<16>(out, draft, anchor, pos, ctx, query(ctx.suffix));
   }
 
+  static void build(SampleTree& out, const selector::SelectorView& sel, int anchor, int pos,
+                    const TreePolicyContext& ctx) {
+    static const topk::Batch empty{};
+    TreePolicyContext sctx = ctx;
+    sctx.selector = sel;
+    expand<16>(out, empty, anchor, pos, sctx, query(ctx.suffix));
+  }
+
   // The offline 32-node shape shares the frontier but has no nibble paths.
   // A query is injectable so the standalone distribution test can run
   // without linking the tokenizer or the suffix index.
@@ -60,9 +73,10 @@ struct TreePolicy {
     const auto& p = ctx.sampling;
     const bool greedy = (p.temp == 0.0);
     if constexpr (N == 16) {
-      if ((!greedy && !(p.temp > 0 && p.temp <= 2 && p.top_p > 0 && p.top_p <= 1 &&
-                        p.min_p >= 0 && p.min_p <= 1 && p.top_k >= 0 && p.top_k <= topk::width))
-          || p.has_penalties()) {
+      if (!ctx.selector.active() &&
+          ((!greedy && !(p.temp > 0 && p.temp <= 2 && p.top_p > 0 && p.top_p <= 1 &&
+                         p.min_p >= 0 && p.min_p <= 1 && p.top_k >= 0 && p.top_k <= topk::width))
+           || p.has_penalties())) {
         out.build(draft, anchor, pos, p.temp > 0 ? p.temp : 1);
         return;
       }
@@ -76,7 +90,48 @@ struct TreePolicy {
     // both widths, so the first 15 expansions are directly comparable.
     struct Choice { int id; double mass; };
     struct Row { Choice choices[31]; int size; };
+    const bool use_sel = ctx.selector.active();
     Row rows[15]{};
+    Row node_rows[N]{};
+    auto prepare_sel = [&](int node, int d) {
+      auto& row = node_rows[node];
+      row.size = 0;
+      float scores[selector::kTopK];
+      int ids[selector::kTopK];
+      ctx.selector.score_depth(d, out.token[node], scores, ids);
+      int order[selector::kTopK];
+      for (int j = 0; j < selector::kTopK; ++j) order[j] = j;
+      std::sort(order, order + selector::kTopK, [&](int a, int b) {
+        return topk::key(scores[a], ids[a]) > topk::key(scores[b], ids[b]);
+      });
+      const double peak = scores[order[0]];
+      const double sel_t = greedy ? (ctx.sel_temp > 0 ? ctx.sel_temp : 2.0)
+                                  : (p.temp * (ctx.sel_temp_sampled > 0 ? ctx.sel_temp_sampled : 3.0));
+      double sum = 0;
+      const int max_choices = std::min(selector::kTopK, greedy ? 15 : selector::kTopK);
+      for (int j = 0; j < max_choices; ++j) {
+        const int idx = order[j];
+        const int id = ids[idx];
+        const double sc = scores[idx];
+        if (id < 0 || id >= VOCAB || !std::isfinite(sc) || !std::isfinite(peak)) continue;
+        const double w = std::exp((sc - peak) / sel_t);
+        row.choices[row.size++] = {id, w};
+        sum += w;
+      }
+      if (sum > 0) {
+        double cumulative = 0, adjusted = 0;
+        for (int j = 0; j < row.size; ++j) {
+          auto& w = row.choices[j].mass;
+          const bool tail = !greedy &&
+              ((p.top_k && j >= p.top_k) || cumulative >= p.top_p * sum || w < p.min_p);
+          cumulative += w;
+          if (tail) w *= 0.16;
+          adjusted += w;
+        }
+        if (adjusted > 0)
+          for (int j = 0; j < row.size; ++j) row.choices[j].mass /= adjusted;
+      }
+    };
     auto prepare = [&](int d) {
       auto& row = rows[d];
       const auto& src = draft.row[d+1];
@@ -123,6 +178,9 @@ struct TreePolicy {
       int age = 0, rank = 0, sam = -1, next = -1;
       double reach = 0, neural = 0, bonus = 0, score = -1;
     } f[N];
+    auto row_for = [&](int node, int d) -> const Row& {
+      return use_sel ? node_rows[node] : rows[d];
+    };
     auto advance = [&](int node, int used) {
       auto& b = f[node];
       b.score = -1;
@@ -138,7 +196,7 @@ struct TreePolicy {
         b.score = b.bonus;
       }
       if (d >= 15) return;
-      const auto& row = rows[d];
+      const auto& row = row_for(node, d);
       while (b.rank < row.size) {
         const auto& c = row.choices[b.rank];
         if (c.id == b.sam || is_stop_token(c.id) || seen(c.id)) { ++b.rank; continue; }
@@ -152,7 +210,10 @@ struct TreePolicy {
     auto start = [&](int node) {
       const int d = out.layout.depth[node];
       if (ctx.remaining <= d+1 || is_stop_token(out.token[node])) return;
-      if (d < 15 && !rows[d].size) prepare(d);
+      if (d < 15) {
+        if (use_sel) prepare_sel(node, d);
+        else if (!rows[d].size) prepare(d);
+      }
       auto& b = f[node];
       int path[N];
       for (int j = node; j; j = out.parent[j]) path[out.layout.depth[j]-1] = out.token[j];
@@ -162,17 +223,26 @@ struct TreePolicy {
       // Trace calibration on 2,094 greedy rounds showed off-spine top-1 stays
       // well-calibrated by softmax(1.5) alone without age or depth decay.
       constexpr double alignment[] = {1, 0.55, 0.34, 0.22, 0.14};
-      b.neural = greedy ? b.reach : b.reach * alignment[std::min(b.age, 4)] / (1 + 0.012*d);
+      if (use_sel) {
+        const double decay = ctx.sel_age_decay < 1.0 && b.age > 0
+            ? std::pow(ctx.sel_age_decay, double(std::min(b.age, 4))) : 1.0;
+        b.neural = b.reach * decay;
+      } else {
+        b.neural = greedy ? b.reach : b.reach * alignment[std::min(b.age, 4)] / (1 + 0.012*d);
+      }
       if (tail.size && tail.ids[0] >= 0 && tail.ids[0] < VOCAB && !is_stop_token(tail.ids[0])) {
         b.sam = tail.ids[0];
         const double trust = tail.match >= 12 ? 0.86 : 0.70;
         b.bonus = b.reach * trust;
         b.neural *= 1 - trust;
-        if (d < 15) for (int j = 0; j < rows[d].size; ++j)
-          if (rows[d].choices[j].id == b.sam) {
-            b.bonus += b.neural * rows[d].choices[j].mass;
-            break;
-          }
+        if (d < 15) {
+          const auto& row = row_for(node, d);
+          for (int j = 0; j < row.size; ++j)
+            if (row.choices[j].id == b.sam) {
+              b.bonus += b.neural * row.choices[j].mass;
+              break;
+            }
+        }
       }
       advance(node, node+1);
     };
@@ -196,8 +266,9 @@ struct TreePolicy {
       }
       out.token[i] = f[at].next;
       f[i].reach = f[at].score;
+      const auto& prow = row_for(at, d - 1);
       f[i].age = f[at].age ? f[at].age + 1 :
-          int(d > 15 || !rows[d-1].size || out.token[i] != rows[d-1].choices[0].id);
+          int(d > 15 || !prow.size || out.token[i] != prow.choices[0].id);
       if (i+1 < N) {
         advance(at, i+1);
         start(i);
@@ -222,5 +293,20 @@ struct Round {
 };
 static_assert(sizeof(Header) == 56 && sizeof(Round) == 24 + sizeof(topk::Batch));
 } // namespace tree_trace
+
+namespace sel_trace {
+inline constexpr uint32_t magic = 0x32525454; // TTR2
+struct Header {
+  uint32_t tag;
+  int prompt, emitted, rounds, top_k, conditional, max_new, truncated;
+  double temp, top_p, min_p;
+};
+struct Round {
+  int pos, remaining, route_tokens, committed;
+  double elapsed_ms;
+  selector::SelectorBatch batch;
+};
+static_assert(sizeof(Header) == 56 && sizeof(Round) == 32 + sizeof(selector::SelectorBatch));
+} // namespace sel_trace
 
 } // namespace rdna4

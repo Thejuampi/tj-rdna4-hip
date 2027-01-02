@@ -761,3 +761,34 @@ extern "C" __global__ void draft_pick_final(const raw_pick::Pick* __restrict__ p
   if (threadIdx.x < picks) p = parts[blockIdx.x*picks + threadIdx.x];
   raw_pick::reduce<true>(p, nullptr, ids + blockIdx.x+1, values + blockIdx.x+1);
 }
+
+// Project output_norm(d_dx_)[1..15] through selector_hidden [256, H_DIM] BF16.
+// One block computes one rank channel across all 15 draft rows.
+extern "C" __global__ void __launch_bounds__(256)
+draft_selector_hidden(const _Float16* __restrict__ x, const uint16_t* __restrict__ w,
+                      float* __restrict__ out) {
+  const int r = blockIdx.x;
+  const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+  const uint16_t* wr = w + size_t(r) * H_DIM;
+  float acc[15] = {};
+  for (int k = tid; k < H_DIM; k += 256) {
+    const float wv = __builtin_bit_cast(float, uint32_t(wr[k]) << 16);
+    #pragma unroll
+    for (int t = 0; t < 15; ++t) {
+      acc[t] = fmaf(wv, float(x[(t + 1) * H_DIM + k]), acc[t]);
+    }
+  }
+  __shared__ float sm[15][8];
+  #pragma unroll
+  for (int t = 0; t < 15; ++t) {
+    const float sum = wave32_sum_xor(acc[t]);
+    if (!lane) sm[t][wave] = sum;
+  }
+  lc::lds_barrier();
+  if (tid < 15) {
+    float s = 0.f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) s += sm[tid][i];
+    out[tid * 256 + r] = s;
+  }
+}

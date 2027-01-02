@@ -4,7 +4,7 @@ A C++20 and HIP inference engine for Meta Muse-Glimmer-1.5-30B with DFlash-2 spe
 
 [![Watch the 15-second launch trailer](docs/promo_thumb_v2_1.jpg)](https://github.com/Thejuampi/tj-rdna4-hip/releases/download/v2.1.0/tj_rdna4_hip_v2_1_promo.mp4)
 
-[Release v3.7.1](https://github.com/Thejuampi/tj-rdna4-hip/releases/tag/v3.7.1)
+[Release v3.8.0](https://github.com/Thejuampi/tj-rdna4-hip/releases/tag/v3.8.0)
 
 ## Performance
 
@@ -14,7 +14,7 @@ Measured on an RX 9070 XT (16 GB) on Windows with the Muse-Glimmer-1.5-30B `IQ3_
 |---|---:|---|
 | Code / edit (DFlash-2) | **436–924 tok/s** | Short-context (`0K–16K`) verbatim edits with adaptive 16/32-token speculation |
 | Tool calling | **230–404 tok/s** | Multi-turn reasoning |
-| Long-context greedy (`83K–116K`) | **107–144 tok/s** | Non-escaped `<self>` with calibrated Tree16 (`85–108 tok/s` weighted across loop escapes) |
+| Long-context greedy (`83K–116K`) | **107–144 tok/s** | Non-escaped `<self>` with calibrated Tree16 and conditional selector (`89–116 tok/s` weighted across loop escapes) |
 | Sampled decode | **78–170 tok/s** | `T=0.6–1.0`, `P=0.95`, `top_k=0`. `--spec-sample=reject` preserves the exact target distribution |
 | 2-slot concurrent | **169–279 tok/s** | `--max-slots 2`. **40× lower shared-prefix TTFT** (10.9s to 0.27s at 21.5K shared tokens) |
 | Raw decode (no draft) | **47.7 tok/s** | 43.1 tok/s at 142K |

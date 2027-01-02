@@ -11,12 +11,17 @@ root = Path(sys.argv[1])
 dest = Path(__file__).resolve().parent / ".build"
 dest.mkdir(exist_ok=True)
 mtmd = root / "tools/mtmd"
+PINNED_LLAMA_COMMIT = "9731ad3f29da96f588711a0d1eb08cf210721e16"
 
 
 def source(name, digest):
     data = (mtmd / name).read_text(encoding="utf-8")
-    if sha256(data.encode()).hexdigest() != digest:
-        raise RuntimeError(f"Review the vision overlay before using changed upstream file {name}")
+    actual = sha256(data.encode()).hexdigest()
+    if actual != digest:
+        raise RuntimeError(
+            f"Vision overlay hash mismatch for {name} (expected {digest}, got {actual}). "
+            f"Checkout llama.cpp commit {PINNED_LLAMA_COMMIT} or review vision/overlay.py."
+        )
     lines = data.splitlines(keepends=True)
     return lambda first=1, last=None: "".join(lines[first-1:last])
 

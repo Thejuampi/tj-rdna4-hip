@@ -73,6 +73,8 @@ Add `projector` to a model entry and point it at [Compact IQ4_XS](https://huggin
   }
 }
 ```
-After building the engine, run `pwsh -File vision/build.ps1 -LlamaRoot <llama.cpp> -Python <python.exe> -Rebuild` with a static LLVM-MinGW build of llama.cpp with CPU and Vulkan enabled.
+Build all 4 vision DLLs from source (`vision/build.ps1` fetches pinned `llama.cpp` `9731ad3f` and LLVM-MinGW `20260812` if missing; add `-Portable` for `-DGGML_NATIVE=OFF`): `pwsh -File vision/build.ps1 -Bootstrap`. Existing local checkouts still work via `-LlamaRoot <llama.cpp> -Rebuild`.
+
+Once a prebuilt vision bundle is published (or using a custom ZIP URL/path), download and verify it with `pwsh -File vision/build.ps1 -Download` (optional `-DownloadUrl <url>` and `-ExpectedSha256 <sha256>`).
 
 The server accepts inline base64 images in OpenAI `image_url` parts. On-demand GPU vision can temporarily park FFN weights in RAM while KV and DFlash stay on the GPU, then restore and verify the weights before decoding, leaving text-only turns untouched.

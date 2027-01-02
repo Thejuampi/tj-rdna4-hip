@@ -545,6 +545,69 @@ struct Suite {
                   s.aligned_pos, bytes / 1048576.0, elapsed, static_cast<unsigned long long>(written));
     }
   }
+  void mixed_images() const {
+    auto dir = root / "mixed";
+    auto c = open(dir);
+    auto make_img = [](float val, uint8_t tag) {
+      auto img = std::make_shared<ProjectedImage>();
+      img->width = 4;
+      img->rows = 4;
+      img->raw_bytes = {tag};
+      img->fp32.assign(16, val);
+      return img;
+    };
+    auto exact_mixed = [](const PrefixSnapshot& a, const PrefixSnapshot& b) {
+      CHECK(a.replayable == b.replayable && b.full && a.aligned_pos == b.aligned_pos);
+      CHECK(a.prefix_ids == b.prefix_ids && a.slide_k == b.slide_k && a.slide_v == b.slide_v);
+      CHECK(a.draft_k == b.draft_k && a.draft_v == b.draft_v);
+      CHECK(a.image_spans.size() == b.image_spans.size());
+      for (size_t i = 0; i < a.image_spans.size(); ++i) {
+        CHECK(a.image_spans[i].begin == b.image_spans[i].begin &&
+              a.image_spans[i].count == b.image_spans[i].count &&
+              a.image_spans[i].row0 == b.image_spans[i].row0 &&
+              a.image_spans[i].image == b.image_spans[i].image);
+      }
+      CHECK(!std::memcmp(a.full.get(), b.full.get(), a.full_bytes()));
+    };
+    auto img_a = make_img(0.5f, 1);
+    auto img_b = make_img(0.5f, 1);
+    img_b->fp32[7] = 0.5001f; // identical digest/raw_bytes, 1 float changed
+    auto text_only = sample(1);
+    CHECK(c->save(text_only));
+    for (bool cold : {false, true}) {
+      auto a = sample(4);
+      a.replayable = cold;
+      std::fill_n(a.prefix_ids.begin() + 510, 4, kImageRow);
+      a.image_spans.push_back({510, 4, 0, img_a}); // straddles page boundary 512
+      auto b = sample(4);
+      b.replayable = cold;
+      b.prefix_ids = a.prefix_ids;
+      b.image_spans.push_back({510, 4, 0, img_b});
+      if (!cold) std::fill_n(b.full.get(), 1024, uint8_t(0x5a));
+      CHECK(c->save(a) && c->save(b));
+
+      auto pa = prompt(a);
+      exact_mixed(a, c->load(pa, 0, false, nullptr, cold, a.image_spans));
+      exact_mixed(b, c->load(pa, 0, false, nullptr, cold, b.image_spans));
+
+      // Same raw_bytes/digest but unseen fp32 must fall back to the pre-image text tip.
+      auto img_c = make_img(0.5f, 1);
+      img_c->fp32[7] = -0.5f;
+      std::vector<ImageSpan> spans_c{{510, 4, 0, img_c}};
+      exact(text_only, c->load(pa, 0, false, nullptr, cold, spans_c));
+      miss(c->load(pa, 0, false, nullptr, cold, {}));
+    }
+    // Restart persistence check with exact span restoration.
+    c.reset();
+    c = open(dir);
+    auto a_re = sample(4);
+    std::fill_n(a_re.prefix_ids.begin() + 510, 4, kImageRow);
+    auto img_copy = make_img(0.5f, 1);
+    std::vector<ImageSpan> spans_re{{510, 4, 0, img_copy}};
+    auto loaded = c->load(prompt(a_re), 0, false, nullptr, false, spans_re);
+    CHECK(loaded.full && loaded.aligned_pos == 1024 && loaded.image_spans.size() == 1);
+    CHECK(loaded.image_spans[0].begin == 510 && loaded.image_spans[0].count == 4);
+  }
 };
 } // namespace
 
@@ -568,7 +631,8 @@ int main(int argc, char** argv) {
     t.draft_migration();
     t.corrupt();
     t.quota();
-    std::puts("Disk KV: 10 suites passed");
+    t.mixed_images();
+    std::puts("Disk KV: 11 suites passed");
     if (argc == 5) t.timing(argv[3], argv[4]);
     return 0;
   } catch (const std::exception& e) {

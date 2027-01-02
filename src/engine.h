@@ -210,6 +210,7 @@ private:
   PrefixSnapshot ckpt_;
   PrefixSnapshot replay_anchor_;  // earlier prompt boundary for edits and exact-prompt retries
   int last_prompt_ = 0;
+  std::array<SuffixDraft, 2> cached_prompt_sam_{};
   std::list<PrefixSnapshot> inactive_;  // MRU first, scoped to this loaded model
   std::unique_ptr<DiskKVCache> disk_cache_;
   void forget_live_checkpoint();
@@ -218,7 +219,8 @@ private:
   size_t inactive_bytes() const;
   void archive_prefix(bool flush = false);
   bool archive_snapshot(PrefixSnapshot& snapshot, bool flush);
-  PrefixSnapshot take_prefix(const std::vector<int>& prompt, int longer_than, bool prefer_draft);
+  PrefixSnapshot take_prefix(const std::vector<int>& prompt, const std::vector<ImageSpan>& spans,
+                             int longer_than, bool prefer_draft);
   bool transfer_full_prefix(PrefixSnapshot& snapshot, bool restore);
   float* d_draft_feats_ = nullptr;
 

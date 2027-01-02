@@ -63,7 +63,8 @@ public:
   bool save(const PrefixSnapshot& snapshot) noexcept;
   // Prefer draft KV on equal-length hits. A longer target-only prefix always wins.
   PrefixSnapshot load(const std::vector<int>& prompt, int longer_than, bool prefer_draft,
-                      uint64_t* bytes_read = nullptr, bool cold_only = false) noexcept;
+                      uint64_t* bytes_read = nullptr, bool cold_only = false,
+                      const std::vector<ImageSpan>& image_spans = {}) noexcept;
   // Optional FIFO for the batch owner. Jobs only own host buffers. Drain
   // before switching back to the synchronous API or unloading the model.
   struct Lookup {
@@ -71,7 +72,8 @@ public:
     PrefixSnapshot snapshot;
     uint64_t bytes = 0;
   };
-  std::shared_ptr<Lookup> lookup_async(std::vector<int> prompt, int floor, bool draft, bool cold);
+  std::shared_ptr<Lookup> lookup_async(std::vector<int> prompt, int floor, bool draft, bool cold,
+                                       std::vector<ImageSpan> image_spans = {});
   void save_async(PrefixSnapshot snapshot);
   void drain_io();
 private:

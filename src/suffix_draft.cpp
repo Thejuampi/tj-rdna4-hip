@@ -48,6 +48,7 @@ void SuffixDraft::extend(int token, bool online) {
   const int cur = static_cast<int>(states_.size());
   const int length = states_[last_].length + 1;
   states_.push_back({length, 0, -1, 1, length, 0});
+  if (!online) endpoint_.push_back(1);
   int p = last_;
   last_ = cur;
   while (p >= 0) {
@@ -66,7 +67,10 @@ void SuffixDraft::extend(int token, bool online) {
       copy.length = states_[p].length + 1;
       copy.head = -1;
       copy.degree = 0;
-      if (!online) copy.count = 0;
+      if (!online) {
+        copy.count = 0;
+        endpoint_.push_back(0);
+      }
       states_.push_back(copy);
       for (int i = states_[q].head; i >= 0; i = edges_[i].next) {
         const Edge e = edges_[i];
@@ -116,8 +120,8 @@ void SuffixDraft::count_prompt() {
 
 size_t SuffixDraft::reserved_bytes() const {
   return sizeof(*this) + states_.capacity() * sizeof(State) + edges_.capacity() * sizeof(Edge)
-       + (slots_.capacity() + edit_.capacity()) * sizeof(int)
-       + identifiers_.capacity() + prefix_.capacity() + 2;
+       + (slots_.capacity() + edit_.capacity() + prompt_ids_.capacity()) * sizeof(int)
+       + endpoint_.capacity() + identifiers_.capacity() + prefix_.capacity() + 2;
 }
 
 void SuffixDraft::reset(std::span<const int> prompt, int max_new, const Tokenizer* tokenizer) {
@@ -125,16 +129,84 @@ void SuffixDraft::reset(std::span<const int> prompt, int max_new, const Tokenize
   if (prompt.size() > max_tokens || max_new < 0) return;
   limit_ = static_cast<int>(prompt.size()) +
            std::min(max_new, max_tokens - static_cast<int>(prompt.size()));
+  cap_limit_ = limit_;
   if (!limit_) return;
   states_.reserve(2 * limit_ + 1);
   edges_.reserve(3 * limit_);
   slots_.assign(4 * limit_, -1);
+  prompt_ids_.assign(prompt.begin(), prompt.end());
+  endpoint_.reserve(2 * limit_ + 1);
   states_.push_back({0, -1, -1, 0, 0, 0});
+  endpoint_.push_back(0);
   for (int token : prompt) extend(token, false);
   count_prompt();
   tokenizer_ = tokenizer;
   if (tokenizer_) prepare_text(prompt);
   peak_bytes_ = std::max(peak_bytes_, reserved_bytes());
+}
+
+void SuffixDraft::prepare_cached_prompt(std::span<const int> prompt, int max_new,
+                                        const Tokenizer* tokenizer, int slack_tokens) {
+  if (prompt.size() > max_tokens || max_new < 0) { *this = SuffixDraft{}; return; }
+  const int exact = static_cast<int>(prompt.size()) +
+                    std::min(max_new, max_tokens - static_cast<int>(prompt.size()));
+  const int cap = std::min(max_tokens, exact + std::max(0, slack_tokens));
+  *this = SuffixDraft{};
+  if (!exact) return;
+  limit_ = exact;
+  cap_limit_ = cap;
+  states_.reserve(2 * cap + 1);
+  edges_.reserve(3 * cap);
+  slots_.assign(4 * cap, -1);
+  prompt_ids_.assign(prompt.begin(), prompt.end());
+  endpoint_.reserve(2 * cap + 1);
+  states_.push_back({0, -1, -1, 0, 0, 0});
+  endpoint_.push_back(0);
+  for (int token : prompt) extend(token, false);
+  count_prompt();
+  tokenizer_ = tokenizer;
+  if (tokenizer_) prepare_text(prompt);
+  peak_bytes_ = std::max(peak_bytes_, reserved_bytes());
+}
+
+bool SuffixDraft::try_extend_prompt(std::span<const int> prompt, int max_new,
+                                    const Tokenizer* tokenizer, SuffixDraft& out) {
+  if (generated_ || prompt_ids_.empty() || !cap_limit_ || prompt.size() > max_tokens || max_new < 0)
+    return false;
+  if (prompt.size() < prompt_ids_.size()) return false;
+  const int needed = static_cast<int>(prompt.size()) +
+                     std::min(max_new, max_tokens - static_cast<int>(prompt.size()));
+  if (needed > cap_limit_) return false;
+  const size_t added = prompt.size() - prompt_ids_.size();
+  if (added > prompt_ids_.size() / 2) return false;
+  if (!std::equal(prompt_ids_.begin(), prompt_ids_.end(), prompt.begin())) return false;
+  if (added > 0) {
+    for (int token : prompt.subspan(prompt_ids_.size())) extend(token, false);
+    prompt_ids_.insert(prompt_ids_.end(), prompt.begin() + prompt_ids_.size(), prompt.end());
+    const int n = static_cast<int>(states_.size());
+    states_[0].count = 0;
+    states_[0].end = 0;
+    for (int i = 1; i < n; ++i) {
+      states_[i].count = endpoint_[i];
+      states_[i].end = endpoint_[i] ? states_[i].length : 0;
+    }
+    count_prompt();
+  }
+  limit_ = needed;
+  if (added > 0 || tokenizer_ != tokenizer) {
+    tokenizer_ = tokenizer;
+    edit_.clear();
+    edit_cursor_ = {};
+    identifiers_.clear();
+    prefix_.clear();
+    prefix_ids_ = {};
+    if (tokenizer_) prepare_text(prompt);
+  }
+  peak_bytes_ = std::max(peak_bytes_, reserved_bytes());
+  out = *this;
+  out.prompt_ids_.clear();
+  out.endpoint_.clear();
+  return true;
 }
 
 void SuffixDraft::advance_edit(Cursor& cursor, int token) const {
@@ -147,7 +219,7 @@ void SuffixDraft::advance_edit(Cursor& cursor, int token) const {
   // Freeze the source cursor while SAM/DFlash/decode supplies more target
   // tokens. Include the mismatch itself (it may start a deletion anchor)
   // and search from the cursor itself (the insertion case).
-  constexpr int window = 64;
+  constexpr int window = 128;
   constexpr int width = 3;
   const int end = std::min(cursor.pos + window, static_cast<int>(edit_.size()));
   cursor.anchor = {cursor.anchor[1], cursor.anchor[2], token};
@@ -180,11 +252,15 @@ void SuffixDraft::append(int token) {
   advance_edit(edit_cursor_, token);
   if (!identifiers_.empty() && generated_ < int(prefix_ids_.size())) {
     prefix_ids_[generated_] = token;
-    auto piece = tokenizer_->decode_token(token);
-    if (piece.empty() || tokenizer_->is_special(token) || prefix_.size() + piece.size() > 96)
+    if (token < 0 || token >= tokenizer_->vocab_size()) {
       identifiers_.clear();
-    else
-      prefix_.append(piece);
+    } else {
+      auto piece = tokenizer_->decode_token(token);
+      if (piece.empty() || tokenizer_->is_special(token) || prefix_.size() + piece.size() > 96)
+        identifiers_.clear();
+      else
+        prefix_.append(piece);
+    }
   }
   ++generated_;
 }
@@ -493,7 +569,7 @@ void SuffixDraft::prepare_text(std::span<const int> prompt) {
     number = separator = false;
   };
   for (auto it = prompt.begin(); it != prompt.end(); ++it) {
-    if (tok.is_special(*it)) { finish(); continue; }
+    if (*it < 0 || *it >= tok.vocab_size() || tok.is_special(*it)) { finish(); continue; }
     const auto piece = tok.decode_token(*it);
     if (small && it >= begin && it < end) {
       if (message.size() + piece.size() <= max_edit_bytes) message += piece;
@@ -560,7 +636,7 @@ SpeculationGate::SpeculationGate(int context) {
   };
   decode_ms_ = prior(21.16, 22.54, 23.25);
   verify16_ms_ = prior(22.95, 26.26, 28.23);
-  verify32_ms_ = prior(28.5, 32.5, 35.0);
+  verify32_ms_ = prior(29.15, 35.38, 39.48);
   draft_ms_ = prior(4.48, 5.19, 5.21);
 }
 

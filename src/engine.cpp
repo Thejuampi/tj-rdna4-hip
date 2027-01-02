@@ -200,8 +200,11 @@ bool mixed_pos_equal(const std::vector<int>& a_ids, const std::vector<ImageSpan>
   const auto* b = image_at(b_spans, pos);
   return a && b && a->image && b->image &&
          a->row0 + (pos - a->begin) == b->row0 + (pos - b->begin) &&
-         (a->image == b->image || (a->image->digest == b->image->digest &&
-                                   a->image->raw_bytes == b->image->raw_bytes));
+         (a->image == b->image || (a->image->width == b->image->width &&
+                                   a->image->rows == b->image->rows &&
+                                   a->image->digest == b->image->digest &&
+                                   a->image->raw_bytes == b->image->raw_bytes &&
+                                   a->image->fp32 == b->image->fp32));
 }
 
 int mixed_lcp(const std::vector<int>& a_ids, const std::vector<ImageSpan>& a_spans,
@@ -686,7 +689,8 @@ bool Engine::transfer_full_prefix(PrefixSnapshot& s, bool restore) {
   return size_t(cursor - s.full.get()) == s.full_bytes();
 }
 
-PrefixSnapshot Engine::take_prefix(const std::vector<int>& prompt, int longer_than, bool prefer_draft) {
+PrefixSnapshot Engine::take_prefix(const std::vector<int>& prompt, const std::vector<ImageSpan>& spans,
+                                   int longer_than, bool prefer_draft) {
   auto best = inactive_.end();
   for (auto it = inactive_.begin(); it != inactive_.end(); ++it) {
     if (it->aligned_pos <= longer_than || size_t(it->aligned_pos) >= prompt.size()) continue;
@@ -696,7 +700,7 @@ PrefixSnapshot Engine::take_prefix(const std::vector<int>& prompt, int longer_th
       const bool better_draft = prefer_draft && best->draft_k.empty() && !it->draft_k.empty();
       if (it->aligned_pos == best->aligned_pos && !better_draft) continue;
     }
-    if (!checkpoint_matches(*it, prompt, {})) continue;
+    if (!checkpoint_matches(*it, prompt, spans)) continue;
     best = it;
   }
   if (best == inactive_.end()) return {};
@@ -707,7 +711,6 @@ PrefixSnapshot Engine::take_prefix(const std::vector<int>& prompt, int longer_th
 
 // Called just before a different prompt can overwrite the live full KV.
 void Engine::archive_prefix(bool flush) {
-  if (!resident_spans_.empty()) return;
   // A checkpoint including the last prompt token cannot serve an identical
   // retry. Keep its shorter prompt boundary too, with the newest entry MRU.
   const bool retry = last_prompt_ > 0 && ckpt_.aligned_pos >= last_prompt_ &&
@@ -735,8 +738,8 @@ void Engine::evict_for(size_t bytes) {
 }
 
 bool Engine::archive_snapshot(PrefixSnapshot& s, bool flush) {
-  if (s.aligned_pos <= 0 || s.aligned_pos > pos_ || s.aligned_pos % PAGE_TOKENS || !s.image_spans.empty() ||
-      !resident_spans_.empty() || !s.valid_windows() || !checkpoint_matches(s, resident_ids_, {}) ||
+  if (s.aligned_pos <= 0 || s.aligned_pos > pos_ || s.aligned_pos % PAGE_TOKENS ||
+      !s.valid_windows() || !checkpoint_matches(s, resident_ids_, resident_spans_) ||
       (cfg_.cold_prefix_only && !s.replayable)) return false;
   const size_t budget = size_t(cfg_.context_cache_mib) << 20;
   const size_t bytes = s.host_bytes();
@@ -2358,26 +2361,20 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
     int local = hot ? lcp : 0;
     if (use_live) local = ckpt_.aligned_pos;
     if (use_anchor) local = replay_anchor_.aligned_pos;
-    // Archived snapshots contain only text. Both lookup APIs leave one
-    // token unconsumed, so the first image row is an exclusive boundary.
-    const int limit = mixed ? int(req.image_spans.front().begin) : P - 1;
-    std::vector<int> prefix;
-    if (mixed && local < limit / PAGE_TOKENS * PAGE_TOKENS)
-      prefix.assign(prompt.begin(), prompt.begin() + limit + 1);
-    const auto& lookup = mixed ? prefix : prompt;
-    if (!lookup.empty()) incoming = take_prefix(lookup, local, draft_on);
+    const int limit = P - 1;
+    incoming = take_prefix(prompt, req.image_spans, local, draft_on);
     const int floor = std::max(local, incoming.aligned_pos);
     if (disk_cache_ && floor < limit / PAGE_TOKENS * PAGE_TOKENS) {
       disk_start = now_ms();
       PrefixSnapshot disk;
       if constexpr (Batch) {
-        seq->lookup = disk_cache_->lookup_async(lookup, floor, draft_on, cfg_.cold_prefix_only);
+        seq->lookup = disk_cache_->lookup_async(prompt, floor, draft_on, cfg_.cold_prefix_only, req.image_spans);
         seq->yield(Phase::Prefill);
         seq->lookup->ready.wait(false);
         disk_bytes = seq->lookup->bytes;
         disk = std::move(seq->lookup->snapshot);
         seq->lookup.reset();
-      } else disk = disk_cache_->load(lookup, floor, draft_on, &disk_bytes, cfg_.cold_prefix_only);
+      } else disk = disk_cache_->load(prompt, floor, draft_on, &disk_bytes, cfg_.cold_prefix_only, req.image_spans);
       if (disk.full) {
         if (incoming.full) {
           if constexpr (Batch) evict_for(incoming.host_bytes());
@@ -2714,7 +2711,13 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
       // resident_ids_ includes all committed inputs except the pending anchor.
       // Image placeholders are opaque to SAM and must never reach the tokenizer.
       const auto context = std::span<const int>(resident_ids_).first(P + route_tokens);
-      suffix.reset(context, max_new - static_cast<int>(route_tokens), mixed ? nullptr : cfg_.tokenizer);
+      const int rem_ctx = max_new - static_cast<int>(route_tokens);
+      auto& cached_sam = cached_prompt_sam_[Batch ? seq->lane : 0];
+      if (!cached_sam.try_extend_prompt(context, rem_ctx, cfg_.tokenizer, suffix)) {
+        cached_sam.prepare_cached_prompt(context, rem_ctx, cfg_.tokenizer);
+        if (!cached_sam.try_extend_prompt(context, rem_ctx, cfg_.tokenizer, suffix))
+          suffix.reset(context, rem_ctx, cfg_.tokenizer);
+      }
       indexed = route_tokens;
     }
     while (indexed < res.out_ids.size()) suffix.append(res.out_ids[indexed++]);
@@ -2981,8 +2984,13 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
           auto end = std::find_if(candidate.ids.begin() + 15, candidate.ids.begin() + candidate.size,
                                   [](int id) { return id < 0 || id >= VOCAB; });
           candidate.size = int(end - candidate.ids.begin());
-          // Keep long DFlash + suffix continuations on the linear verifier.
-          if (candidate.size > 15) use_tree = false;
+          // Keep long DFlash + suffix continuations on the linear verifier
+          // only when the gate will actually choose verify32.
+          if (candidate.size > 15) {
+            const auto stop_ext = std::find_if(candidate.ids.begin(), candidate.ids.begin() + candidate.size, is_stop_token);
+            const int horizon_ext = std::min(rem, 1 + static_cast<int>(stop_ext - candidate.ids.begin()));
+            if (gate.width(candidate, horizon_ext) == 32) use_tree = false;
+          }
         }
         if (use_tree) {
           const auto& batch = *tree_batch;

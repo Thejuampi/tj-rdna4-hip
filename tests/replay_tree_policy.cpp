@@ -336,6 +336,48 @@ void synthetic() {
   }
   const double ms = std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
   std::printf("Conditional build mean %.5f ms (%d shuffled batches, checksum %d)\n",ms/runs,runs,checksum);
+
+  // Verify incremental SuffixDraft prompt-prefix reuse matches fresh reset().
+  {
+    IDs base_p{1,2,3,4,5,2,3,4,6,7,2,3,4,5,8,9,2,3,4,5,6,7};
+    IDs ext_p = base_p;
+    ext_p.insert(ext_p.end(), {2,3,4,5,8,9,10,11,2,3});
+    IDs too_big_p = ext_p;
+    too_big_p.insert(too_big_p.end(), 20, 42);
+    SuffixDraft cached, reused, fresh;
+    cached.prepare_cached_prompt(base_p, 64, nullptr, 128);
+    CHECK(cached.try_extend_prompt(base_p, 64, nullptr, reused));
+    fresh.reset(base_p, 64, nullptr);
+    CHECK(reused.longest_match() == fresh.longest_match());
+    CHECK(!cached.try_extend_prompt(too_big_p, 64, nullptr, reused));
+    CHECK(cached.try_extend_prompt(ext_p, 64, nullptr, reused));
+    fresh.reset(ext_p, 64, nullptr);
+    CHECK(reused.longest_match() == fresh.longest_match());
+    for (int tok : {9, 10, 11}) { reused.append(tok); fresh.append(tok); }
+    auto pr = reused.propose(), pf = fresh.propose();
+    CHECK(pr.route == pf.route && pr.size == pf.size && pr.match == pf.match &&
+          pr.support == pf.support && pr.total == pf.total &&
+          std::equal(pr.ids.begin(), pr.ids.begin() + pr.size, pf.ids.begin()));
+    // Diverged or shorter prompt must be rejected.
+    IDs bad_p = ext_p;
+    bad_p[5] = 999;
+    CHECK(!cached.try_extend_prompt(bad_p, 64, nullptr, reused));
+    CHECK(!cached.try_extend_prompt(base_p, 64, nullptr, reused));
+    // Mixed-image out-of-vocab placeholder safety (without tokenizer).
+    IDs mixed_p{1, 2, -1, 3, 4, 2, 3, 4};
+    SuffixDraft mix_s;
+    mix_s.reset(mixed_p, 16, nullptr);
+    mix_s.append(2);
+    mix_s.append(3);
+    mix_s.append(4);
+    (void)mix_s.propose();
+    // Gate verify32 priors updated to measured RX 9070 XT timings.
+    SpeculationGate g0(0), g80(80 * 1024);
+    DraftProposal wide{};
+    wide.route = DraftRoute::Edit;
+    wide.size = 31;
+    CHECK(g0.width(wide, 64) == 32 && g80.width(wide, 64) == 32);
+  }
 }
 } // namespace
 

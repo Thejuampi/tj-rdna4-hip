@@ -69,6 +69,13 @@ class SuffixDraft {
 public:
   static constexpr int max_tokens = 300 * 1024;
   void reset(std::span<const int> prompt, int max_new, const Tokenizer* tokenizer = nullptr);
+  // Reuse this prompt-only SAM across turns when prompt extends prompt_ids_.
+  // Updates *this to the extended prompt-only state and copies it into out.
+  // Never call append() on the cached instance.
+  bool try_extend_prompt(std::span<const int> prompt, int max_new, const Tokenizer* tokenizer,
+                         SuffixDraft& out);
+  void prepare_cached_prompt(std::span<const int> prompt, int max_new, const Tokenizer* tokenizer,
+                             int slack_tokens = 8192);
   void append(int token);
   DraftProposal propose() const;
   // The pending anchor is already indexed. Only path is hypothetical.
@@ -87,7 +94,9 @@ private:
   std::vector<State> states_;
   std::vector<Edge> edges_;
   std::vector<int> slots_;
-  int last_ = 0, limit_ = 0, generated_ = 0;
+  std::vector<int> prompt_ids_;
+  std::vector<uint8_t> endpoint_;
+  int last_ = 0, limit_ = 0, cap_limit_ = 0, generated_ = 0;
   size_t peak_bytes_ = 0;
   size_t slot(int from, int token) const;
   int find_edge(int from, int token) const;

@@ -195,7 +195,7 @@ __device__ __forceinline__ void split_k(
     const auto* Ksrc = Kb + (int64_t)slot * KV_DIM + kv * HD;
     const auto* Vsrc = Sliding ? Vtp + kv * HD * ring + slot
                                : Vtp + (int64_t)pagekv * HD * PAGE_TOKENS + off;
-    const int bank = Shared16 && !Tree ? (kb >> 5) & 1 : 0;
+    const int bank = Shared16 && (!Tree || Interior) ? (kb >> 5) & 1 : 0;
     const _Float16 *ks = nullptr, *vs = nullptr;
     const KV<DirectQ8> *K = nullptr, *V = nullptr;
     if constexpr (Shared16) {
@@ -461,7 +461,7 @@ __device__ __forceinline__ void split_k(
         if ((d + 1) % (Decode ? 4 : 2) == 0) asm volatile("" : : "v"(O[d-1]), "v"(O[d]) : "memory");
       }
     }
-    if constexpr (Tree || (Verify && !Shared16)) __syncthreads();
+    if constexpr ((Tree && !Interior) || (Verify && !Shared16)) __syncthreads();
   };
 
   // Verify intervals and page lookups are uniform across the workgroup.
@@ -477,6 +477,7 @@ __device__ __forceinline__ void split_k(
         tile.template operator()<true>(kb, next_page);
         kb += 32;
       } while (kb < tiles.limit);
+      if constexpr (Tree) __syncthreads();
     }
   }
   if constexpr (DirectSlide) {

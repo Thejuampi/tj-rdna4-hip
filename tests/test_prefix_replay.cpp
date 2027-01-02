@@ -1143,9 +1143,44 @@ int run_cases() {
     CHECK(f.e.ckpt_.draft_k.empty() == target_only);
     CHECK(f.e.has_draft());
     CHECK(f.e.generate(req).cached_tokens == 1299);
+    // Switching to a text-only subagent now archives the mixed snapshot so returning restores past the image.
     f.run(IDs(32, 6), true);
-    CHECK(f.e.inactive_.empty());
-    CHECK(dir.tips() == (cache_mib ? 0 : 1));
+    CHECK(f.e.inactive_.size() == size_t(cache_mib ? 1 : 0));
+    // mixed snapshots have replayable=false, so DiskKVCache persists the 1280 tip even with RAM cache.
+    CHECK(dir.tips() == (cache_mib ? 1 : 2));
+    CHECK(f.e.generate(req).cached_tokens == 1280);
+    // A mutated image at 1024 must not hit past 1024; it may fall back to the pre-image 1024 text tip.
+    f.run(IDs(32, 6), true);
+    auto mutated = std::make_shared<ProjectedImage>(*image);
+    mutated->fp32.assign(H, -0.5f);
+    req.image_spans[0].image = mutated;
+    const int after_mut = f.e.generate(req).cached_tokens;
+    CHECK(after_mut == 1024 || (cache_mib && after_mut == 0));
+  });
+  for (int cache_mib : {0, 384})
+  test("mixed chat survives subagent switch via RAM and NVMe KV cache", [=] {
+    CacheDir dir;
+    Fixture f(true);
+    f.disk(dir.path, cache_mib, 55, 3072);
+    auto image = std::make_shared<ProjectedImage>();
+    image->width = H;
+    image->rows = 4;
+    image->raw_bytes = {9};
+    image->fp32.assign(4 * H, 0.25f);
+    GenRequest mixed;
+    mixed.external = true;
+    mixed.max_new = 1;
+    mixed.prompt_ids.assign(2620, 3);
+    std::fill_n(mixed.prompt_ids.begin() + 1024, 4, kImageRow);
+    mixed.image_spans.push_back({1024, 4, 0, image});
+    CHECK(f.e.generate(mixed).cached_tokens == 0);
+    f.run(IDs(64, 7), true);
+    CHECK(f.e.generate(mixed).cached_tokens == 2560);
+    auto changed = std::make_shared<ProjectedImage>(*image);
+    changed->fp32[17] = -0.25f;
+    mixed.image_spans[0].image = changed;
+    f.run(IDs(64, 7), true);
+    CHECK(f.e.generate(mixed).cached_tokens == 0);
   });
   for (bool cold : {false, true}) for (bool edit : {false, true})
   test("removing an image beyond ring slack reuses only matching text windows", [=] {
@@ -1180,7 +1215,8 @@ int run_cases() {
     CHECK(back.cached_tokens == (edit ? 0 : 4096));
     CHECK(draft_proposals == 1 && back.spec_accepted == 1);
     CHECK(f.e.resident_spans_.empty() && f.e.ckpt_.image_spans.empty());
-    CHECK(!f.e.replay_anchor_.aligned_pos && f.e.inactive_.empty());
+    CHECK(!f.e.replay_anchor_.aligned_pos && f.e.inactive_.size() == 1);
+    CHECK(f.e.generate(mixed).cached_tokens == 5888);
   });
   test("rejected image preserves hot text and draft", [] {
     Fixture f(true);

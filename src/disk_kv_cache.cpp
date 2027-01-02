@@ -10,6 +10,7 @@
 #include <list>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <thread>
 #include <stdexcept>
 #include <unordered_map>
@@ -20,7 +21,8 @@
 namespace rdna4 {
 
 size_t PrefixSnapshot::host_bytes() const {
-  size_t bytes = full_bytes() + prefix_ids.capacity() * sizeof(int);
+  size_t bytes = full_bytes() + prefix_ids.capacity() * sizeof(int) +
+                 image_spans.capacity() * sizeof(ImageSpan);
   bytes += (slide_k.capacity() + slide_v.capacity()) * sizeof(uint16_t);
   for (const auto& k : draft_k) bytes += k.capacity() * sizeof(uint16_t);
   for (const auto& v : draft_v) bytes += v.capacity() * sizeof(uint16_t);
@@ -319,14 +321,62 @@ Hash fingerprint(const Model& model, ModelInputs& inputs, const ModelInputs* pre
   return sha.finish();
 }
 
-std::vector<Hash> chain(Hash parent, const int* ids, size_t count) {
+bool valid_spans(const int* ids, size_t n, std::span<const ImageSpan> spans) {
+  size_t cursor = 0;
+  for (const auto& sp : spans) {
+    if (!sp.count || !sp.image || sp.image->width <= 0 || sp.image->rows <= 0) return false;
+    const size_t width = size_t(sp.image->width);
+    const size_t rows = size_t(sp.image->rows);
+    if (rows > SIZE_MAX / width || sp.image->fp32.size() != rows * width) return false;
+    if (sp.begin < cursor || sp.begin > n || sp.count > n - sp.begin) return false;
+    if (sp.row0 > rows || sp.count > rows - sp.row0) return false;
+    for (size_t i = cursor; i < sp.begin; ++i)
+      if (ids[i] == kImageRow) return false;
+    const size_t end = size_t(sp.begin) + sp.count;
+    for (size_t i = sp.begin; i < end; ++i)
+      if (ids[i] != kImageRow) return false;
+    cursor = end;
+  }
+  for (size_t i = cursor; i < n; ++i)
+    if (ids[i] == kImageRow) return false;
+  return true;
+}
+
+std::vector<ImageSpan> clip_spans_kv(std::span<const ImageSpan> spans, uint32_t limit) {
+  std::vector<ImageSpan> out;
+  for (const auto& sp : spans) {
+    if (sp.begin >= limit) break;
+    ImageSpan c = sp;
+    if (c.begin + c.count > limit) c.count = limit - c.begin;
+    if (c.count) out.push_back(std::move(c));
+  }
+  return out;
+}
+
+std::vector<Hash> chain(Hash parent, const int* ids, std::span<const ImageSpan> spans, size_t count) {
   std::vector<Hash> pages(count);
-  for (auto& page : pages) {
+  size_t si = 0;
+  for (size_t p = 0; p < count; ++p) {
+    const size_t p0 = p * tokens, p1 = p0 + tokens;
     Sha256 h;
     h.field(parent);
-    h.add(ids, tokens * sizeof(int));
-    page = parent = h.finish();
-    ids += tokens;
+    h.add(ids + p0, tokens * sizeof(int));
+    while (si < spans.size() && size_t(spans[si].begin) + spans[si].count <= p0) ++si;
+    for (size_t j = si; j < spans.size() && spans[j].begin < p1; ++j) {
+      const auto& sp = spans[j];
+      const size_t lo = std::max(p0, size_t(sp.begin));
+      const size_t hi = std::min(p1, size_t(sp.begin) + sp.count);
+      const uint32_t width = uint32_t(sp.image->width);
+      const uint32_t rel = uint32_t(lo - p0);
+      const uint32_t len = uint32_t(hi - lo);
+      h.field("TJ-KV-IMG");
+      h.field(rel);
+      h.field(len);
+      h.field(width);
+      const float* rows = sp.image->fp32.data() + (size_t(sp.row0) + (lo - sp.begin)) * width;
+      h.add(rows, size_t(len) * width * sizeof(float));
+    }
+    pages[p] = parent = h.finish();
   }
   return pages;
 }
@@ -414,9 +464,10 @@ bool rings(Snapshot& s, Visit visit) {
 }
 
 bool valid(const PrefixSnapshot& s) {
-  return s.full && s.image_spans.empty() && s.aligned_pos > 0 &&
+  return s.full && s.aligned_pos > 0 &&
          s.aligned_pos % tokens == 0 && s.prefix_ids.size() == size_t(s.aligned_pos) &&
-         s.valid_windows();
+         s.valid_windows() &&
+         valid_spans(s.prefix_ids.data(), s.prefix_ids.size(), s.image_spans);
 }
 
 // File locks serialize admission, publication, lookup and GC across engines
@@ -645,7 +696,7 @@ struct Store {
     h.has_draft = !s.draft_k.empty();
     if (h.total() > budget) return false;
     tip.stored_bytes = h.bytes();
-    tip.pages = chain(key, s.prefix_ids.data(), h.count());
+    tip.pages = chain(key, s.prefix_ids.data(), s.image_spans, h.count());
     auto page = std::make_unique_for_overwrite<uint8_t[]>(page_bytes);
     if (!s.replayable) {
       for (size_t i = 0; i < tip.pages.size(); ++i) {
@@ -708,8 +759,8 @@ struct Store {
   }
 
   PrefixSnapshot load(const std::vector<int>& prompt, int floor, bool prefer_draft,
-                      uint64_t* bytes, bool cold_only) {
-    if (prompt.size() <= tokens) return {};
+                      uint64_t* bytes, bool cold_only, const std::vector<ImageSpan>& spans) {
+    if (prompt.size() <= tokens || !valid_spans(prompt.data(), prompt.size(), spans)) return {};
     DirectoryLock lock(root);
     if (fs::last_write_time(root / "tips") != indexed) {
       scan();
@@ -728,7 +779,7 @@ struct Store {
         return a->header.has_draft > b->header.has_draft;
       return a->used > b->used;
     });
-    auto expected = chain(key, prompt.data(), candidates.front()->pages.size());
+    auto expected = chain(key, prompt.data(), spans, candidates.front()->pages.size());
     for (auto* tip : candidates) {
       const bool cold = tip->header.model == key;
       if (cold && !std::equal(tip->pages.begin(), tip->pages.end(), expected.begin())) continue;
@@ -750,6 +801,7 @@ struct Store {
       touch(*tip);
       if (bytes) *bytes = tip->header.total();
       result.replayable = cold;
+      result.image_spans = clip_spans_kv(spans, uint32_t(result.aligned_pos));
       return result;
     }
     return {};
@@ -763,6 +815,7 @@ struct DiskKVCache::Worker {
     std::vector<int> prompt;
     int floor = 0;
     bool draft = false, cold = false;
+    std::vector<ImageSpan> spans;
     PrefixSnapshot write;
   };
   DiskKVCache& cache;
@@ -785,7 +838,7 @@ struct DiskKVCache::Worker {
       if (job.read) {
         if (job.read.use_count() == 1) continue; // cancelled before lookup
         auto& r = *job.read;
-        r.snapshot = cache.load(job.prompt, job.floor, job.draft, &r.bytes, job.cold);
+        r.snapshot = cache.load(job.prompt, job.floor, job.draft, &r.bytes, job.cold, job.spans);
         r.ready.store(true);
         r.ready.notify_all();
       } else cache.save(job.write);
@@ -806,10 +859,10 @@ struct DiskKVCache::Worker {
 };
 
 std::shared_ptr<DiskKVCache::Lookup> DiskKVCache::lookup_async(
-    std::vector<int> prompt, int floor, bool draft, bool cold) {
+    std::vector<int> prompt, int floor, bool draft, bool cold, std::vector<ImageSpan> image_spans) {
   if (!worker_) worker_ = std::make_unique<Worker>(*this);
   auto result = std::make_shared<Lookup>();
-  worker_->submit({result, std::move(prompt), floor, draft, cold, {}});
+  worker_->submit({result, std::move(prompt), floor, draft, cold, std::move(image_spans), {}});
   return result;
 }
 
@@ -880,10 +933,11 @@ bool DiskKVCache::save(const PrefixSnapshot& snapshot) noexcept {
 }
 
 PrefixSnapshot DiskKVCache::load(const std::vector<int>& prompt, int longer_than, bool prefer_draft,
-                                 uint64_t* bytes_read, bool cold_only) noexcept {
+                                 uint64_t* bytes_read, bool cold_only,
+                                 const std::vector<ImageSpan>& image_spans) noexcept {
   if (bytes_read) *bytes_read = 0;
   try {
-    return impl_->load(prompt, longer_than, prefer_draft, bytes_read, cold_only);
+    return impl_->load(prompt, longer_than, prefer_draft, bytes_read, cold_only, image_spans);
   } catch (const std::exception& e) {
     std::fprintf(stderr, "[KV-DISK] miss: %s\n", e.what());
     return {};

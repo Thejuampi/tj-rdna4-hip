@@ -24,6 +24,7 @@ struct SequenceState {
   bool exclusive = false, cancelled = false, started = false;
   bool protect_draft = false;
   bool pressure_stop = false, clean_stop = false;
+  bool client_stop = false;
   int pos = 0, last_prompt = 0;
   int immutable_pos = 0; // Published prefill boundary, never advanced by decode.
   std::vector<int> resident;
@@ -45,6 +46,7 @@ struct SequenceState {
   int ids[32]{}, picks[16]{}, proposal[15]{};
   VerifyPosition position{};
   topk::Batch top{};
+  double top_exp_sum[16]{};
   selector::SelectorBatch sel_batch{};
   BatchGpu* gpu = nullptr;
   bool draft_on = false;
@@ -78,6 +80,14 @@ struct SequenceState {
     SwitchToFiber(caller);
     if (cancelled) throw Cancelled{};
   }
+  // Lookup and pinned transfers also use Prefill. Only a completed slice
+  // or a published decode may return to the cancellation fence.
+  [[nodiscard]] bool yield_committed(Phase next) {
+    phase = next;
+    SwitchToFiber(caller);
+    if (cancelled && !client_stop) throw Cancelled{};
+    return !client_stop;
+  }
   static void WINAPI run(void* arg) {
     auto& s = *static_cast<SequenceState*>(arg);
     try {
@@ -87,6 +97,7 @@ struct SequenceState {
       }
     } catch (Cancelled&) {
       // Stack unwinding invalidates partial writes through InvalidateOnError.
+      s.client_stop = false;
     } catch (...) {
       s.failure = std::current_exception();
     }
@@ -357,6 +368,10 @@ class EngineBatchBackend final : public BatchBackend {
     if (!s.fiber) r.completed.push_back({s.ticket, std::move(s.result), s.failure});
   }
   void abort(SequenceState& s, OwnerFiber& owner, std::exception_ptr error = {}) {
+    // Only cancel(ticket) requests a transport stop. A bare release, drain
+    // or owner-side fault must unwind even at a nominal Decode boundary.
+    s.client_stop = s.cancelled && !error && !s.failure && !draining && !s.paired &&
+                    s.request.image_spans.empty() && !kv.shared->pages[s.lane].pins;
     s.cancelled = true;
     s.immutable_pos = 0;
     if (s.fiber) resume(s, owner);
@@ -619,7 +634,7 @@ public:
     s.horizon = plan.end;
     s.exclusive = d.exclusive;
     s.protect_draft = d.protect_draft;
-    s.cancelled = s.started = false;
+    s.cancelled = s.started = s.client_stop = false;
     s.pressure_stop = s.clean_stop = false;
     s.failure = {};
     return {AdmitStatus::Granted, s.ticket, {}};
@@ -784,8 +799,11 @@ public:
 
   void cancel(SlotTicket t) noexcept override {
     if (valid(t)) {
-      slots[t.slot].cancelled = true;
-      if (!slots[t.slot].clean_stop) slots[t.slot].immutable_pos = 0;
+      auto& s = slots[t.slot];
+      // The transport can also close after a callback ended the round.
+      if (!s.cancelled && !s.fiber && !s.failure) s.client_stop = true;
+      s.cancelled = true;
+      if (!s.clean_stop) s.immutable_pos = 0;
     }
   }
   void release(SlotTicket t) override {
@@ -793,15 +811,28 @@ public:
     RecoverHip recover;
     auto& s = slots[t.slot];
     if (s.fiber) { OwnerFiber owner; abort(s, owner); }
-    CK_HIP(hipStreamSynchronize(e.stream_));
+    try { CK_HIP(hipStreamSynchronize(e.stream_)); }
+    catch (...) {
+      // Keep the mapping leased until a successful fence. A subsequent
+      // drain/release must never archive rows from this failed stream.
+      s.failure = std::current_exception();
+      s.clean_stop = s.client_stop = false;
+      s.immutable_pos = 0;
+      s.checkpoint = {}; s.replay_anchor = {};
+      throw;
+    }
     // A lone primary may remain hot. Secondary KV pages always retire on
     // release, while secondary rings & paired graphs stay warm across clean
     // turns and are reclaimed immediately on drain, fault, cancel or VRAM pressure.
     // A refused round or pre-launch cancellation never wrote the hot KV.
-    if (t.slot || live(1) || draining || (s.started && !s.clean_stop && (s.cancelled || s.failure))) {
-      if (s.failure || s.cancelled) {
+    const bool fault = s.failure && !s.clean_stop;
+    const bool discard = fault || (s.started && s.cancelled && !s.clean_stop && !s.client_stop);
+    if (t.slot || live(1) || draining || discard || kv.shared->pages[t.slot].shared) {
+      if (discard) {
         s.checkpoint = {}; s.replay_anchor = {};
       }
+      // With a peer, detach only validated snapshots while the full pages
+      // are still mapped. Never keep a secondary or shared mapping hot.
       archive(s);
       kv.shared->pages.retire(t.slot);
       if (t.slot && (draining || s.cancelled || s.failure)) drop_secondary();

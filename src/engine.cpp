@@ -528,7 +528,8 @@ size_t Engine::workspace_layout(int M, bool gguf, bool allocate) {
   static_assert(32 * 2 * FFN_SPLITS * INTER == partials);
   static_assert(gguf_splits(VOCAB, H) == 1 && INTER * sizeof(float) % 256 == 0);
   static_assert(2ull * DEFAULT_MAXT * INTER >= 32ull * VOCAB);
-  static_assert(topk::partials * sizeof(topk::Entry) + sizeof(topk::Batch) <=
+  static_assert(topk::partials * sizeof(topk::Entry) + sizeof(topk::Batch) +
+                size_t(topk::rows) * 4 * sizeof(float) <=
                 partials * sizeof(float));
   size_t part_floats = std::max<size_t>(partials, (size_t)16 * M * KV_DIM);
   size_t o_part     = reserve(part_floats * 4);
@@ -593,6 +594,7 @@ void Engine::free_workspace() {
   }
   if (h_pick_ids_) { (void)hipHostFree(h_pick_ids_); h_pick_ids_ = nullptr; }
   if (h_top128_) { (void)hipHostFree(h_top128_); h_top128_ = nullptr; }
+  if (h_exp_parts_) { (void)hipHostFree(h_exp_parts_); h_exp_parts_ = nullptr; }
   if (h_verify_logits_) { (void)hipHostFree(h_verify_logits_); h_verify_logits_ = nullptr; }
 }
 
@@ -1909,20 +1911,42 @@ void Engine::verify32(const int* ids, int pos0, int* picks, float* logits) {
   read_verify(32, picks, logits);
 }
 
-const topk::Batch* Engine::read_top128() {
+const topk::Batch* Engine::read_top128(double temp, double* out_exp_sum) {
   if (!h_top128_)
     CK_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_top128_), sizeof(topk::Batch), hipHostMallocDefault));
+  read_top128_into(d_logits_batch_, *h_top128_, temp, out_exp_sum);
+  return h_top128_;
+}
+
+void Engine::read_top128_into(float* logits, topk::Batch& host, double temp, double* out_exp_sum) {
+  constexpr size_t exp_bytes = size_t(topk::rows) * 4 * sizeof(float);
+  const bool need_exp = temp > 0.0 && out_exp_sum;
+  if (need_exp && !h_exp_parts_)
+    CK_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_exp_parts_), exp_bytes, hipHostMallocDefault));
   // The graph has finished with projection scratch. Leave the original logits
   // intact until the last reached row in case a mask or cutoff needs them.
   auto* parts = reinterpret_cast<topk::Entry*>(d_part_);
   auto* out = reinterpret_cast<topk::Batch*>(parts + topk::partials);
-  void* tiles[] = {&d_logits_batch_, &parts};
+  void* tiles[] = {&logits, &parts};
   launch_kernel("sample_top128_tiles", topk::tiles, topk::rows, 1, topk::threads, tiles);
   void* rows[] = {&parts, &out};
   launch_kernel("sample_top128_rows", 1, topk::rows, 1, topk::threads, rows);
-  CK_HIP(hipMemcpyAsync(h_top128_, out, sizeof(*out), hipMemcpyDeviceToHost, stream_));
+  float* exp_dev = reinterpret_cast<float*>(out + 1);
+  if (need_exp) {
+    float inv_temp = static_cast<float>(1.0 / temp);
+    void* es[] = {&logits, &out, &inv_temp, &exp_dev};
+    launch_kernel("sample_exp_sum", 4, topk::rows, 1, topk::threads, es);
+  }
+  CK_HIP(hipMemcpyAsync(&host, out, sizeof(*out), hipMemcpyDeviceToHost, stream_));
+  if (need_exp)
+    CK_HIP(hipMemcpyAsync(h_exp_parts_, exp_dev, exp_bytes, hipMemcpyDeviceToHost, stream_));
   CK_HIP(hipStreamSynchronize(stream_));
-  return h_top128_;
+  if (need_exp) {
+    for (int r = 0; r < topk::rows; ++r) {
+      const float* p = h_exp_parts_ + r * 4;
+      out_exp_sum[r] = double(p[0]) + double(p[1]) + double(p[2]) + double(p[3]);
+    }
+  }
 }
 
 float* Engine::read_logit_rows(int first, int count) {
@@ -2210,7 +2234,7 @@ namespace rdna4 {
 // The owner still runs independent single-lane steps and private target KV.
 void BatchGpu::submit_pair(const PairInput&) { throw std::logic_error("paired GPU unavailable"); }
 void BatchGpu::read_picks(int*) { throw std::logic_error("paired GPU unavailable"); }
-void BatchGpu::read_top128(int, topk::Batch&) { throw std::logic_error("paired GPU unavailable"); }
+void BatchGpu::read_top128(int, topk::Batch&, double, double*) { throw std::logic_error("paired GPU unavailable"); }
 void BatchGpu::read_logits(int, float*) { throw std::logic_error("paired GPU unavailable"); }
 void BatchGpu::commit_tree(const SlotDeviceView&, int, int, uint64_t, int) { throw std::logic_error("paired GPU unavailable"); }
 void BatchGpu::propose_async(const SlotDeviceView&, int, int) { throw std::logic_error("paired GPU unavailable"); }
@@ -2361,17 +2385,25 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
   }
   // Before the first wrap, even a rewind deeper than the ring's slack
   // is safe. After wrap, count physical writes including rejected proposals.
+  // A cancelled prefill can leave a target-only continuation even without
+  // a host cache. Distinguish this from rewinding an otherwise ready draft.
+  const bool warming = draft_on && !draft_writes_.retains(pos_, WIN, draft_ring);
   bool hot = lcp > 0 && target_writes_.retains(lcp, WIN, WINP) &&
-      (shared || live_cache || !draft_on || draft_writes_.retains(lcp, WIN, draft_ring));
+      (shared || live_cache || warming || !draft_on || draft_writes_.retains(lcp, WIN, draft_ring));
   auto usable = [&](const PrefixSnapshot& s) {
-    return s.aligned_pos > 0 && s.aligned_pos >= shared && s.aligned_pos < P && s.valid_windows() &&
-           (shared || live_cache || !draft_on || !s.draft_k.empty()) &&
+    return s.aligned_pos > 0 && s.aligned_pos % PAGE_TOKENS == 0 &&
+           s.aligned_pos >= shared && s.aligned_pos < P && s.valid_windows() &&
+           (shared || live_cache || warming || !draft_on || !s.draft_k.empty()) &&
            checkpoint_matches(s, prompt, req.image_spans);
   };
+  // If a rewind exceeds physical slack, restore the newest matching
+  // aligned window. Never lower either high-water mark on a hot retry.
   bool use_live = !hot && usable(ckpt_);
   // An edit can invalidate the newest snapshot while its earlier aligned
   // anchor still matches. Both reference the same untouched full KV pages.
-  const bool use_anchor = !hot && !use_live && (shared || cache_enabled) && usable(replay_anchor_);
+  const bool use_anchor = !hot && (shared || cache_enabled || warming) &&
+      (!use_live || replay_anchor_.aligned_pos > ckpt_.aligned_pos) && usable(replay_anchor_);
+  if (use_anchor) use_live = false;
   if (shared && (lcp < shared || (!hot && !use_live && !use_anchor)))
     throw std::logic_error("shared CoW prefix unavailable");
   PrefixSnapshot incoming;
@@ -2597,7 +2629,10 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
             cancelled = true;
             break;
           }
-          seq->yield(Phase::Prefill);
+          if (!seq->yield_committed(Phase::Prefill)) {
+            cancelled = true;
+            break;
+          }
         }
         continue;
       }
@@ -2627,11 +2662,15 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
     CK_HIP(hipStreamSynchronize(stream_));
     res.prefill_ms = now_ms() - t_pre0;
     if (cancelled) {
-      // Only completed rows are reusable. An early draft gap invalidates
-      // the resident ring, but writes after a snapshot cannot damage its pages.
-      if (skipped_draft && shared) draft_writes_ = {pos_ + draft_ring};
-      else if (skipped_draft) reset();
-      else if (mixed) resident_spans_ = clip_spans(resident_spans_, pos_);
+      // The fence covers even the host lead beyond the last progress event.
+      // Keep target rows and both older snapshots. Require WIN contiguous
+      // injections after a gap before saving or proposing from the draft.
+      // Replace an older reload sentinel after a rewind. A full window
+      // starting here supersedes every row before the new gap.
+      if (skipped_draft) draft_writes_ = {pos_ + draft_ring};
+      if (mixed) resident_spans_ = clip_spans(resident_spans_, pos_);
+      if (track_growth && !ckpt_.aligned_pos && !replay_anchor_.aligned_pos)
+        capture_checkpoint(pos_ / PAGE_TOKENS * PAGE_TOKENS, replayable);
       return res;
     }
     if (on_prefill && !on_prefill(P, P, cached, P - cached, res.prefill_ms)) return res;
@@ -2704,8 +2743,8 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
       greedy_temp = parsed;
   }
   const auto sel_temp_env = tree_option("RDNA4_SEL_TEMP");
-  double sel_temp = 2.0;
-  double sel_temp_sampled = 3.0;
+  double sel_temp = 1.5;
+  double sel_temp_sampled = 2.5;
   if (sel_temp_env) {
     char* end = nullptr;
     const double parsed = std::strtod(sel_temp_env.get(), &end);
@@ -2783,11 +2822,13 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
                     [](int id) { return id < 0 || id >= VOCAB; })) return {};
     return candidate;
   };
+  bool stopped_by_client = false;
   auto emit_one = [&](int em, bool constrained = false) -> bool {
     if (constrained && route_tokens == res.out_ids.size()) ++route_tokens;
     res.out_ids.push_back(em);
     if (req.on_token) {
       if (!req.on_token(em)) {
+        stopped_by_client = true;
         if constexpr (Batch) seq->immutable_pos = 0;
         return false;
       }
@@ -2863,7 +2904,10 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
 
   while (cont) {
     if constexpr (Batch) {
-      seq->yield(Phase::Decode);
+      if (!seq->yield_committed(Phase::Decode)) {
+        stopped_by_client = true;
+        break;
+      }
       if (seq->pressure_stop) break; // Pending anchor has not been written.
     }
     // Invariant here: resident_ids_.size() == P + res.out_ids.size() - 1 == pos_
@@ -3128,14 +3172,18 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
           return logits_buf.data();
         };
         const bool paired = Batch && seq->paired;
+        double row_exp[16]{};
+        const double exp_temp = sampling && live.params().can_use_top128(allowed) &&
+            live.params().top_k == 0 && live.params().top_p < 1.0 && live.params().min_p == 0.0
+            ? live.params().temp : 0.0;
         if (paired) {
           if (sampling && live.params().can_use_top128(allowed)) {
-            seq->gpu->read_top128(seq->lane * 16, seq->top);
+            seq->gpu->read_top128(seq->lane * 16, seq->top, exp_temp, exp_temp > 0.0 ? seq->top_exp_sum : nullptr);
             compact = &seq->top;
           } else if (!sampling) std::copy_n(seq->picks, 16, picks);
         } else if (sampling) {
           submit_verify(ids, pos_, 16, use_tree ? &tree.layout : nullptr);
-          if (live.params().can_use_top128(allowed)) compact = read_top128();
+          if (live.params().can_use_top128(allowed)) compact = read_top128(exp_temp, exp_temp > 0.0 ? row_exp : nullptr);
           else full = (Batch || reject) ? read_single(0) : read_logit_rows(0, 16);
         } else if (width == 32) {
           verify32(ids, pos_, picks);
@@ -3160,7 +3208,7 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
           const int next = live.sample_row(compact, row, history, allowed, [&](int r) {
             if (Batch || reject) return full && !r ? full : read_single(r);
             return full ? full + r * VOCAB : read_logit_rows(r, 1);
-          });
+          }, -1, exp_temp > 0.0 ? (paired ? seq->top_exp_sum[row] : row_exp[row]) : -1.0);
           sample_ms += now_ms() - start;
           if (escaping) --escape_steps;
           return next;
@@ -3276,9 +3324,11 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
     if (seq->pressure_stop) return res; // Keep the committed windows exactly as fenced.
   }
   else last_spec = spec;
-  // Serving can retain a complete target while the draft window warms across turns.
-  if (draft_on && (draft_disabled || (!live_cache && !draft_writes_.retains(pos_, WIN, draft_ring)))) {
-    if (shared_floor()) draft_writes_ = {pos_ + draft_ring};
+  // A callback can stop inside a walk. Fence only after compaction,
+  // injection and advance_decode have published the committed inputs.
+  if (stopped_by_client) CK_HIP(hipStreamSynchronize(stream_));
+  if (draft_on && (draft_disabled || (!live_cache && !warming && !draft_writes_.retains(pos_, WIN, draft_ring)))) {
+    if (shared_floor() || stopped_by_client) draft_writes_ = {pos_ + draft_ring};
     else reset();
   }
   return res;

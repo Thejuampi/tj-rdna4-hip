@@ -116,7 +116,7 @@ if main_isa.exists() or delta_isa.exists():
                b'lc_attn_ver16_slide', b'ggml_gemm_v16_full_IQ4_XS', b'ggml_gemm_v16_full_IQ3_XXS',
                b'ver16_kv_q8_0', b'raw_pick_final', b'prefill_wmma_full_q8', b'draft_qkv16',
                b'ggml_gemm_pre64_direct_silu_IQ3_S', b'sample_top128_tiles', b'sample_top128_rows',
-               b'draft_inject_kv16', b'draft_inject_finish')
+               b'sample_exp_sum', b'draft_inject_kv16', b'draft_inject_finish')
         for symbol in (*hot, b'weight_delta'):
             src = delta if symbol == b'weight_delta' else main
             start = src.index(b'<' + symbol + b'>:')

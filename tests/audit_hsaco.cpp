@@ -382,7 +382,7 @@ void audit_isa(const Kernels& ks, const char* path, bool delta) {
     "ver16_norm_split4", "ver16_norm_delta", "f32_to_f16_plain", "ggml_sum_silu_f16",
     "r3_norm_pack256", "r3_add_norm_pack256", "r3_q8_kv256",
     "prefill_wmma_full_q8", "prefill_wmma_full_f16", "prefill_wmma_slide_q8", "prefill_wmma_slide_f16",
-    "sample_top128_tiles", "sample_top128_rows", "draft_inject_kv16", "draft_inject_finish",
+    "sample_top128_tiles", "sample_top128_rows", "sample_exp_sum", "draft_inject_kv16", "draft_inject_finish",
     "draft_selector_hidden", "draft_top16_tiles", "draft_top16_rows"
   };
   // Check the launch bound in the object independently of the host grid in replay.
@@ -478,7 +478,7 @@ unsigned audit(const char* path, const char* isa = nullptr, bool delta = false) 
     paired += batch;
     bool grouped = k.name == "draft_inject_kv16" || k.name == "draft_inject_finish";
     inject += grouped;
-    if (batch || grouped) {
+    if (batch || grouped || k.name == "sample_exp_sum") {
       std::printf("%.*s: VGPR %llu, SGPR %llu, LDS %llu B, spills 0/0, private 0 B\n",
                   int(k.name.size()), k.name.data(), k.vgpr, k.sgpr, k.group);
     }
@@ -486,7 +486,7 @@ unsigned audit(const char* path, const char* isa = nullptr, bool delta = false) 
     if (k.sgpr > sg) sg = k.sgpr;
   }
   if (!(ks.size() == 2 && (ks[0].name == "weight_delta" || ks[0].name == "weight_delta_split4"))) {
-    require(ks.size() == 350 + std::size(paired_kernels) && drafts == 37, "unexpected main or draft kernel count");
+    require(ks.size() == 351 + std::size(paired_kernels) && drafts == 37, "unexpected main or draft kernel count");
     require(paired == std::size(paired_kernels), "missing mandatory paired kernel");
     require(inject == 2, "missing mandatory draft injection kernel");
   }

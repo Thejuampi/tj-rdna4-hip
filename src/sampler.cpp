@@ -72,7 +72,7 @@ Sampler::Sampler(const SamplerParams& params)
     : params_(params),
       rng_(params.has_seed ? params.seed : std::random_device{}()) {}
 
-int Sampler::try_top128(const topk::Batch& batch, int row) {
+int Sampler::try_top128(const topk::Batch& batch, int row, double total_exp_gpu) {
   // Raw top-K and FP32 softcapped top-K can differ at ties. Rank 129
   // bounds every omitted logit. Fall back BEFORE drawing if
   // a tie can straddle the cutoff, including saturation of tanh.
@@ -133,15 +133,33 @@ int Sampler::try_top128(const topk::Batch& batch, int row) {
   constexpr double kGuard = 1e-12;
   double raw_cum = 0.0;
   size_t cut = 0;
-  for (size_t i = 0; i < topk::width; ++i) {
-    const double prev_cum = raw_cum;
-    raw_cum += w[i];
-    if (raw_cum / sum_w >= params_.top_p) {
-      if (scores[ord[i]] <= bound) return -1;
-      if (i > 0 && prev_cum / sum_w >= params_.top_p - kGuard) return -1;
-      if (raw_cum / (sum_w + tail_max) < params_.top_p + kGuard) return -1;
-      cut = i + 1;
-      break;
+  if (total_exp_gpu > 0.0 && std::isfinite(total_exp_gpu) && params_.min_p == 0.0 && params_.top_k == 0) {
+    // Both extremes of the GPU error interval must select the same nucleus.
+    constexpr double kGpuRelErr = 1e-3;
+    const double total_upper = std::min(sum_w + tail_max, std::max(sum_w, total_exp_gpu * (1.0 + kGpuRelErr) + 1e-6));
+    const double total_lower = std::max(sum_w, total_exp_gpu * (1.0 - kGpuRelErr) - 1e-6);
+    for (size_t i = 0; i < topk::width; ++i) {
+      const double prev_cum = raw_cum;
+      raw_cum += w[i];
+      if (raw_cum / total_lower >= params_.top_p) {
+        if (scores[ord[i]] <= bound) return -1;
+        if (i > 0 && prev_cum / total_lower >= params_.top_p - kGuard) return -1;
+        if (raw_cum / total_upper < params_.top_p + kGuard) return -1;
+        cut = i + 1;
+        break;
+      }
+    }
+  } else {
+    for (size_t i = 0; i < topk::width; ++i) {
+      const double prev_cum = raw_cum;
+      raw_cum += w[i];
+      if (raw_cum / sum_w >= params_.top_p) {
+        if (scores[ord[i]] <= bound) return -1;
+        if (i > 0 && prev_cum / sum_w >= params_.top_p - kGuard) return -1;
+        if (raw_cum / (sum_w + tail_max) < params_.top_p + kGuard) return -1;
+        cut = i + 1;
+        break;
+      }
     }
   }
   if (!cut) return -1;

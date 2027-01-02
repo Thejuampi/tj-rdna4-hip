@@ -26,6 +26,7 @@ $cases = [ordered]@{
   skipShed = 'PostGrowRecovery'; skipRecheck = 'PostGrowRecovery'
   ignoreHardCap = 'PressureStopsLaunch'; skipLaunchRecheck = 'PressureStopsLaunch'
   wipeCleanStop = 'CleanStopPreservesKV'
+  wipeCleanCancel = 'CleanCancelPreservesKV'
   earlyTrim = 'ReclaimSafe'; logicalOnly = 'ReclaimSafe'; lateBound = 'ReclaimSafe'
   projectedReload = 'ReloadRechecked'
   creditRetired = 'TierSafe'; forcePadding = 'TierSafe'; mapSpare = 'TierSafe'
@@ -43,6 +44,7 @@ $passed = $names | ForEach-Object -ThrottleLimit 8 -Parallel {
   if (!(Test-Path -LiteralPath $cfg)) {
     $cfg = "$out.cfg"
     (Get-Content -Raw "$base.cfg").Replace('Bug = "none"', ('Bug = "' + $case + '"')) | Set-Content $cfg
+    Add-Content -LiteralPath $cfg -Value 'INVARIANT CleanCancelPreservesKV'
   }
   if ($case -eq 'none' -or $using:Charts) {
     $null = & 'G:/nodejs/node.exe' --disable-warning=ExperimentalWarning $using:chart "$base.tla" --config $cfg --view "$base.view.mjs" --out $out

@@ -225,6 +225,71 @@ void penalty_traces() {
   std::printf("PASS %d masked, penalized ID and MT19937-64 comparisons, only reached rows sampled\n", steps);
 }
 
+void nucleus_sums() {
+  constexpr int row = 9;
+  topk::Batch batch{};
+  Floats raw(VOCAB), capped(VOCAB);
+  for (double t : {0.6, 0.7, 0.8, 1.0}) {
+    auto p = params(t, 101, 0);
+    p.min_p = 0;
+    auto prepare = [&] {
+      extract(raw.data(), batch, row);
+      reference_logits(raw.data(), capped.data());
+      const double peak = *std::max_element(capped.begin(), capped.end());
+      double sum = 0;
+      for (float x : capped) sum += std::exp((x - peak) / t);
+      return sum;
+    };
+    // Observe try_top128's -1 at the full-row callback, before any RNG draw.
+    auto check = [&](double total, bool fallback, int draws = 1) {
+      Sampler live(p), oracle(p);
+      for (int n = 0; n < draws; ++n) {
+        int reads = 0;
+        Floats copy;
+        const int got = live.sample_row(&batch, row, {}, nullptr, [&](int r) {
+          CHECK(r == row && ++reads == 1 && live.rng_state() == oracle.rng_state());
+          copy = raw;
+          return copy.data();
+        }, -1, total);
+        CHECK(reads == int(fallback));
+        CHECK(got == oracle.pick(capped.data(), VOCAB, {}));
+        CHECK(live.rng_state() == oracle.rng_state());
+      }
+    };
+    auto raw_weight = [t](double w) {
+      return float(std::atanh(t * std::log(w) / SOFTCAP) * SOFTCAP / SOFTMULT);
+    };
+
+    // Rank 129 has weight .001, but only a small part of the tail is that heavy.
+    std::fill(raw.begin(), raw.end(), -1000.f);
+    std::fill_n(raw.begin(), 200, raw_weight(0.001));
+    for (int i = 0; i < 10; ++i) raw[VOCAB - 1 - 997*i] = 0.f;
+    const double exact = prepare();
+    check(-1.0, true);
+    check(exact, false, 32);
+    check(std::numeric_limits<double>::quiet_NaN(), true);
+    batch.row[row].raw[7] = std::numeric_limits<float>::quiet_NaN();
+    check(exact, true);
+
+    // The first token carries 95% of the mass, within the GPU error interval.
+    std::fill(raw.begin(), raw.end(), -1000.f);
+    raw[0] = 0.f;
+    std::fill_n(raw.begin() + 1, 256, raw_weight(1.0 / (19 * 256)));
+    const double boundary = prepare();
+    CHECK(1 / (boundary * 0.999) > p.top_p && 1 / (boundary * 1.001) < p.top_p);
+    check(boundary, true);
+
+    // Both mass bounds select rank 128, tied with the first omitted token.
+    std::fill(raw.begin(), raw.end(), -1000.f);
+    std::fill_n(raw.begin(), 134, 0.f);
+    const double tied = prepare();
+    CHECK(127 / (tied * 0.999) < p.top_p && 128 / (tied * 1.001) > p.top_p);
+    CHECK(batch.row[row].excluded == 0.f);
+    check(tied, true);
+  }
+  std::puts("PASS top-p GPU sums at 4 temperatures, 128 exact ID/RNG comparisons, wide tail, boundary, NaN and tie fallbacks");
+}
+
 void boundaries() {
   Floats raw(VOCAB, -50.f), capped(VOCAB);
   topk::Batch batch{};
@@ -468,6 +533,7 @@ int main() {
     tree_distribution(false);
     tree_distribution(true);
     boundaries();
+    nucleus_sums();
     compact_traces();
     penalty_traces();
     std::puts("PASS CPU-only fast sampled speculation");

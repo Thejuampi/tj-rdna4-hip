@@ -27,7 +27,7 @@ public:
                    int accepted_rows);
 
   void read_picks(int out32[32]);
-  void read_top128(int first_row, topk::Batch& out);
+  void read_top128(int first_row, topk::Batch& out, double temp = 0.0, double* out_exp_sum = nullptr);
   void read_logits(int global_row, float* dst);
 
   void inject(const SlotDeviceView& slot,

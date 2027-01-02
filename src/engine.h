@@ -187,7 +187,8 @@ private:
   void submit_verify(const int* ids, int pos0, int T, const VerifyPosition* layout = nullptr);
   void commit_tree(uint64_t path, int rows);
   void read_verify(int T, int* picks, float* logits);
-  const topk::Batch* read_top128();
+  const topk::Batch* read_top128(double temp = 0.0, double* out_exp_sum = nullptr);
+  void read_top128_into(float* logits, topk::Batch& host, double temp, double* out_exp_sum);
   float* read_logit_rows(int first, int count);
 
   void run_linear(const TernaryWeight& w, float* xin, float* out, int T);
@@ -277,6 +278,7 @@ private:
   int* h_pick_ids_ = nullptr;       // [32]
   // Lazy pinned staging. Greedy requests allocate neither buffer.
   topk::Batch* h_top128_ = nullptr;
+  float* h_exp_parts_ = nullptr;
   float* h_verify_logits_ = nullptr;
 
   // Only ordinary text can trade a resident draft for memory headroom.

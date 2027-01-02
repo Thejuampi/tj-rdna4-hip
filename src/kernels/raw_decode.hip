@@ -364,6 +364,67 @@ sample_top128_rows(rdna4::topk::Entry* parts, rdna4::topk::Batch* out) {
   rdna4::topk::extract<true>(nullptr, parts, out);
 }
 
+static __device__ __forceinline__ float softcap_dev(float x) {
+  return rdna4::SOFTCAP * tanhf((x * rdna4::SOFTMULT) / rdna4::SOFTCAP);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+sample_exp_sum(const float* __restrict__ raw, const rdna4::topk::Batch* __restrict__ batch,
+               float inv_temp, float* __restrict__ out_parts) {
+  using namespace rdna4;
+  constexpr int kSplits = 4, kChunk = VOCAB / kSplits;
+  static_assert(kChunk * kSplits == VOCAB);
+  const int split = blockIdx.x, row = blockIdx.y, tid = threadIdx.x;
+  const int lane = tid & 31, wave = tid >> 5;
+  __shared__ float sm[8];
+  __shared__ int snan[8];
+  // topk::key ranks NaNs first, so the compact row also detects any NaN.
+  if (tid < topk::width) {
+    const float x = batch->row[row].raw[tid];
+    float m = softcap_dev(x);
+    int any_nan = isnan(x);
+    #pragma unroll
+    for (int d = 16; d; d >>= 1) {
+      m = fmaxf(m, __shfl_xor(m, d, 32));
+      any_nan |= __shfl_xor(any_nan, d, 32);
+    }
+    if (!lane) { sm[wave] = m; snan[wave] = any_nan; }
+  }
+  lc::lds_barrier();
+  if (!tid) {
+    sm[0] = fmaxf(fmaxf(sm[0], sm[1]), fmaxf(sm[2], sm[3]));
+    snan[0] |= snan[1] | snan[2] | snan[3];
+  }
+  lc::lds_barrier();
+  const float max_sc = sm[0];
+  const int bad = snan[0];
+  lc::lds_barrier(); // All waves must read the maximum before reusing sm.
+  if (isnan(max_sc) || !isfinite(max_sc) || !(inv_temp > 0.0f) || bad) {
+    if (!tid) out_parts[row * kSplits + split] = NAN;
+    return;
+  }
+
+  const float sc_cut = max_sc - 30.0f / inv_temp;
+  const float x_cut = sc_cut <= -SOFTCAP + 1e-4f ? -1e30f :
+                      sc_cut >= SOFTCAP - 1e-4f ? 1e30f :
+                      atanhf(sc_cut / SOFTCAP) * (SOFTCAP / SOFTMULT) - 1e-3f;
+  float acc = 0.0f;
+  for (int i = split * kChunk + tid; i < (split + 1) * kChunk; i += 256) {
+    const float x = raw[size_t(row) * VOCAB + i];
+    if (x >= x_cut) acc += expf((softcap_dev(x) - max_sc) * inv_temp);
+  }
+  #pragma unroll
+  for (int d = 16; d; d >>= 1) acc += __shfl_xor(acc, d, 32);
+  if (!lane) sm[wave] = acc;
+  lc::lds_barrier();
+  if (!tid) {
+    float sum = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) sum += sm[i];
+    out_parts[row * kSplits + split] = sum;
+  }
+}
+
 #include "../selector.h"
 
 namespace rdna4::selector {

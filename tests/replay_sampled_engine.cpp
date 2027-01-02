@@ -42,6 +42,8 @@ struct Replay {
   IDs oracle, inputs;
   int next = 0, proposals = 0, verifies = 0, tiles = 0, rows = 0;
   int compact = 0, full = 0, single = 0, injected = 0;
+  int exp_launches = 0, exp_copies = 0;
+  double exp_temp = 0;
   int prompt = 16;
   bool forcing_loop = false;
   int recovery_rounds = 0, gathers = 0;
@@ -81,10 +83,28 @@ struct Replay {
       ++gathers;
       return hipSuccess;
     }
-    if (!name.starts_with("sample_top128_")) return hipSuccess;
+    if (!name.starts_with("sample_top128_") && name != "sample_exp_sum") return hipSuccess;
     CHECK(gy == 16 && gz == 1 && bx == topk::threads);
     auto* base = reinterpret_cast<topk::Entry*>(engine->d_part_);
-    if (name == "sample_top128_tiles") {
+    if (name == "sample_exp_sum") {
+      CHECK(gx == 4 && exp_temp > 0 && ++exp_launches == verifies && rows == compact + 1);
+      CHECK(*static_cast<float**>(args[0]) == engine->d_logits_batch_);
+      auto* batch = *static_cast<topk::Batch**>(args[1]);
+      CHECK(batch == reinterpret_cast<topk::Batch*>(base + topk::partials));
+      CHECK(*static_cast<float*>(args[2]) == float(1.0 / exp_temp));
+      auto* parts = *static_cast<float**>(args[3]);
+      CHECK(parts == reinterpret_cast<float*>(batch + 1));
+      // Every row permutes the same 251 scores within the first split.
+      const double max_sc = softcap_logit(score(0));
+      auto weight = [&](float x) { return std::exp((softcap_logit(x) - max_sc) / exp_temp); };
+      const double background = weight(-100.f);
+      double first = (VOCAB / 4 - 251) * background;
+      for (int j = 0; j < 251; ++j) first += weight(score(j));
+      for (int r = 0; r < topk::rows; ++r) {
+        parts[4*r] = float(first);
+        std::fill_n(parts + 4*r + 1, 3, float((VOCAB / 4) * background));
+      }
+    } else if (name == "sample_top128_tiles") {
       CHECK(gx == topk::tiles && *static_cast<float**>(args[0]) == engine->d_logits_batch_);
       CHECK(*static_cast<topk::Entry**>(args[1]) == base);
       ++tiles;
@@ -115,6 +135,12 @@ struct Replay {
   hipError_t copy(void* dst, const void* src, size_t bytes, hipMemcpyKind kind) {
     if (kind == hipMemcpyDeviceToHost) {
       if (bytes == sizeof(topk::Batch)) ++compact;
+      else if (bytes == topk::rows * 4 * sizeof(float)) {
+        CHECK(++exp_copies == exp_launches && compact == rows);
+        CHECK(dst == engine->h_exp_parts_);
+        CHECK(src == reinterpret_cast<topk::Batch*>(
+            reinterpret_cast<topk::Entry*>(engine->d_part_) + topk::partials) + 1);
+      }
       else if (bytes == 16 * VOCAB * sizeof(float)) {
         ++full;
         if (prompt > WIN && !forcing_loop) ++recovery_rounds;
@@ -178,6 +204,8 @@ bool KVPool::shrink_to(int) { return false; }
 void KVPool::save_sliding_to_host(std::vector<uint16_t>&, std::vector<uint16_t>&) const { CHECK(false); }
 void KVPool::restore_sliding_from_host(const std::vector<uint16_t>&, const std::vector<uint16_t>&) { CHECK(false); }
 DFlashDraft::~DFlashDraft() = default;
+bool DFlashDraft::fast_head(Engine&) const { return false; }
+const selector::SelectorBatch* DFlashDraft::propose_selector(Engine&, int, int) { CHECK(false); }
 bool DFlashDraft::load(Engine&, const std::string&, std::string*) { CHECK(false); }
 void DFlashDraft::save_kv_to_host(std::vector<std::vector<uint16_t>>&, std::vector<std::vector<uint16_t>>&) const { CHECK(false); }
 void DFlashDraft::restore_kv_from_host(const std::vector<std::vector<uint16_t>>&, const std::vector<std::vector<uint16_t>>&) { CHECK(false); }
@@ -220,6 +248,7 @@ struct Case {
   int published = 0;
   bool wrapped = false;
   bool unbounded = false;
+  bool nucleus = false;
   bool weak_draft = false;
 };
 
@@ -250,7 +279,7 @@ void compare(Case test) {
   req.external = false;
   req.max_new = test.loop ? 90 + test.published : 48;
   req.sampler = {.temp=test.greedy ? 0.0 : 0.7, .top_p=test.unbounded ? 1.0 : 0.95,
-                 .min_p=test.unbounded ? 0.0 : 0.05, .top_k=test.unbounded ? 0 : test.k,
+                 .min_p=test.unbounded || test.nucleus ? 0.0 : 0.05, .top_k=test.unbounded ? 0 : test.k,
                  .penalty=test.penalty ? 1.21 : 1.0, .frequency=test.penalty ? 0.17 : 0.0,
                  .presence=test.penalty ? 0.29 : 0.0, .seed=101, .has_seed=true};
   const IDs allowed = test.stop ? IDs{STOP_EOT} : IDs{253, 254};
@@ -286,9 +315,12 @@ void compare(Case test) {
     emitted = 0;
     replay = {&e, expected, {}};
     replay.weak_draft = weak;
+    replay.exp_temp = test.nucleus ? req.sampler.temp : 0.0;
     replay.prompt = int(req.prompt_ids.size());
     replay.forcing_loop = test.loop;
     auto result = e.generate(req);
+    CHECK(replay.exp_launches == (test.nucleus ? replay.verifies : 0));
+    CHECK(replay.exp_copies == replay.exp_launches);
     CHECK(emitted == (test.cancel || test.stop ? 4 : req.max_new));
     CHECK(result.escapes == int(test.loop));
     CHECK(e.pos() == replay.prompt + emitted - 1 && replay.injected == e.pos());
@@ -361,6 +393,7 @@ int main() {
   try {
     std::puts("CPU graph replay with synthetic logits and host-only arena storage");
     for (int k : {0, 64, 128, 129}) compare({.k=k});
+    compare({.k=0, .nucleus=true});
     compare({.unbounded=true});
     compare({.penalty=true});
     compare({.penalty=true, .greedy=true});

@@ -366,17 +366,10 @@ void BatchGpu::commit_tree(const SlotDeviceView& slot, int base, int first, uint
 
 void BatchGpu::read_picks(int out[32]) { eng_.read_verify(32, out, nullptr); }
 
-void BatchGpu::read_top128(int first, topk::Batch& out) {
+void BatchGpu::read_top128(int first, topk::Batch& out, double temp, double* out_exp_sum) {
   if (!batch_detail::half(first)) throw std::out_of_range("top128 half");
   auto* logits = eng_.d_logits_batch_ + first*VOCAB;
-  auto* parts = reinterpret_cast<topk::Entry*>(eng_.d_part_);
-  auto* result = reinterpret_cast<topk::Batch*>(parts + topk::partials);
-  void* a[] = {&logits, &parts};
-  eng_.launch_kernel("sample_top128_tiles", topk::tiles, topk::rows, 1, topk::threads, a);
-  void* b[] = {&parts, &result};
-  eng_.launch_kernel("sample_top128_rows", 1, topk::rows, 1, topk::threads, b);
-  CK_HIP(hipMemcpyAsync(&out, result, sizeof(out), hipMemcpyDeviceToHost, eng_.stream_));
-  CK_HIP(hipStreamSynchronize(eng_.stream_));
+  eng_.read_top128_into(logits, out, temp, out_exp_sum);
 }
 
 void BatchGpu::read_logits(int row, float* dst) {

@@ -62,9 +62,10 @@ public:
   // them. A new mask, or an ambiguous FP32 cutoff, can force a late read.
   template<class FullRow>
   int sample_row(const topk::Batch* compact, int row, const std::vector<int>& history,
-                 const std::vector<int>* allowed_ids, FullRow&& full_row, int avoid = -1) {
+                 const std::vector<int>* allowed_ids, FullRow&& full_row, int avoid = -1,
+                 double total_exp_gpu = -1.0) {
     if (compact && params_.can_use_top128(allowed_ids, avoid)) {
-      const int tok = try_top128(*compact, row);
+      const int tok = try_top128(*compact, row, total_exp_gpu);
       if (tok >= 0) return tok;
     }
     float* scores = full_row(row);
@@ -73,7 +74,7 @@ public:
   }
 
 private:
-  int try_top128(const topk::Batch& batch, int row);
+  int try_top128(const topk::Batch& batch, int row, double total_exp_gpu = -1.0);
   SamplerParams params_;
   std::mt19937_64 rng_;
   std::vector<double> work_;

@@ -62,8 +62,10 @@ void BatchGpu::read_picks(int* out) {
   }
   for (int i : {0,1}) if (oracle.stops[i]) out[16*i+oracle.stops[i]-1] = STOP_EOM;
 }
-void BatchGpu::read_top128(int first, topk::Batch& out) {
+void BatchGpu::read_top128(int first, topk::Batch& out, double temp, double* out_exp_sum) {
   CHECK(first == 0 || first == 16);
+  CHECK((temp > 0.0) == (out_exp_sum != nullptr));
+  if (out_exp_sum) std::fill_n(out_exp_sum, topk::rows, -1.0);
   out = oracle.scores;
 }
 void BatchGpu::read_logits(int, float*) { CHECK(false); }
@@ -852,9 +854,150 @@ void extension_refusal() {
   }
 }
 
+void clean_client_stops() {
+  for (bool prefill : {true,false}) for (bool through_step : {true,false}) {
+    Owner f(true,true);
+    auto& s = f.b->slots[0];
+    auto& pages = f.e.kv_.shared->pages;
+    auto req = f.req(512,1);
+    req.external = true;
+    f.b->start_round(f.t[0],req);
+    CHECK(f.finish(0).out_ids.size() == 1);
+    f.b->release(f.t[0]);
+    f.t[0] = f.grant(2,{4608,24});
+    req.max_new = 24;
+    if (prefill) req.prompt_ids.resize(4608,46);
+    else req.prompt_ids.push_back(46);
+    if (prefill) {
+      f.b->start_round(f.t[0],req);
+      for (int i=1;i<=3;++i) {
+        CHECK(f.step(1).kind == StepKind::Prefill);
+        CHECK(s.pos == 512+256*i && s.phase == Phase::Prefill);
+      }
+    } else {
+      f.prefill(0,req);
+      CHECK(f.step(1).completed.empty() && s.phase == Phase::Decode && s.pos > 513);
+    }
+    const auto ids = s.resident, map = pages[0].map;
+    const auto end = s.target.end, draft = s.draft.end;
+    const auto* checkpoint = s.checkpoint.slide_k.data();
+    const auto* anchor = s.replay_anchor.slide_k.data();
+    const int launches = replay_launches;
+    f.b->cancel(f.t[0]);
+    if (through_step) CHECK(f.step(0).completed.size() == 1);
+    f.b->release(f.t[0]);
+    CHECK(!s.fiber && !s.failure && !s.decode && !s.ticket.incarnation && replay_launches == launches);
+    CHECK(s.resident == ids && size_t(s.pos) == ids.size() && pages[0].map == map);
+    CHECK(s.target.end == end && s.draft.end == (prefill ? s.pos+WINP : draft));
+    CHECK(s.checkpoint.aligned_pos == 512 && s.checkpoint.slide_k.data() == checkpoint);
+    CHECK(s.replay_anchor.aligned_pos == 256 && s.replay_anchor.slide_k.data() == anchor);
+    CHECK(s.checkpoint.valid_windows() && s.replay_anchor.valid_windows());
+    req.prompt_ids = ids;
+    req.prompt_ids.push_back(45);
+    req.max_new = 1;
+    CHECK(f.e.generate(req).cached_tokens == int(ids.size()));
+  }
+}
+
+void concurrent_client_stops() {
+  for (int lane : {0,1}) for (bool prefill : {true,false}) {
+    Owner f(!prefill,true);
+    auto& pages = f.e.kv_.shared->pages;
+    auto& s = f.b->slots[lane];
+    auto& peer = f.b->slots[1-lane];
+    auto req = f.req(prefill ? 1025 : 513,24);
+    req.external = true;
+    if (prefill) {
+      f.t[1] = f.grant(2);
+      f.prefill(1-lane,f.req(33,3));
+      f.b->start_round(f.t[lane],req);
+      CHECK(f.step(1<<lane).kind == StepKind::Prefill && s.pos == 256);
+      CHECK(f.step(1<<lane).kind == StepKind::Prefill && s.pos == 512);
+    } else {
+      f.prefill(0,req);
+      f.t[1] = f.grant(2,{513,24,0,false,req.prompt_ids.data(),req.prompt_ids.size()});
+      f.prefill(1,req);
+      CHECK(pages.shared_pages() == 2);
+      CHECK(f.step().kind == StepKind::PairedVerify && s.phase == Phase::Decode && !s.paired);
+    }
+    const auto map = pages[1-lane].map, ids = peer.resident;
+    const int high = peer.target.end;
+    f.b->cancel(f.t[lane]);
+    f.b->release(f.t[lane]);
+    CHECK(!s.fiber && !s.failure && !s.pos && pages[lane].map.empty() && !pages.shared_pages());
+    CHECK(pages[1-lane].map == map && peer.resident == ids && peer.target.end == high);
+    CHECK(f.e.inactive_.size() == 1);
+    const auto& snap = f.e.inactive_.front();
+    CHECK(snap.full && snap.valid_windows() && snap.aligned_pos == 512 && snap.prefix_ids == IDs(512,47));
+    // Retry while the other fiber is still suspended, using the detached mirror.
+    f.t[lane] = f.grant(3);
+    req.max_new = 1;
+    f.b->start_round(f.t[lane],req);
+    CHECK(f.finish(lane).cached_tokens == 512 && peer.resident == ids && pages[1-lane].map == map);
+    f.b->release(f.t[lane]);
+    CHECK(f.finish(1-lane).out_ids.size() == (prefill ? 3u : 24u));
+    f.b->release(f.t[1-lane]);
+  }
+}
+
+void cancelled_after_reload_rewind() {
+  Owner f(true,true,32);
+  f.b->release(f.t[0]);
+  auto req = f.req(3840,1);
+  CHECK(f.e.generate(req).cached_tokens == 0);
+  auto& s = f.b->slots[0];
+  // TLC staleCancelDraft: reload at 4104, then rewind to the 3840
+  // checkpoint. Only the target window has been restored.
+  s.target = {3840+WINP-WIN};
+  s.draft = {4104+WINP};
+  f.t[0] = f.grant(3,{7168,24});
+  req.prompt_ids.resize(7168,47);
+  f.b->start_round(f.t[0],req);
+  CHECK(f.step(1).kind == StepKind::Prefill && s.pos == 4096);
+  f.b->cancel(f.t[0]);
+  f.b->release(f.t[0]);
+  CHECK(s.draft.end == 4096+WINP && !s.draft.retains(6143,WIN,WINP));
+  req.prompt_ids.resize(6144);
+  req.max_new = 3;
+  const int proposals = oracle.neural;
+  CHECK(f.e.generate(req).cached_tokens == 4096 && oracle.neural > proposals);
+}
+
+void unsafe_client_stops() {
+  enum Cause { Verify, CancelFence, ReleaseFence };
+  for (auto cause : {Verify,CancelFence,ReleaseFence}) {
+    Owner f(true,true);
+    auto& s = f.b->slots[0];
+    auto req = f.req(512);
+    req.external = true;
+    f.prefill(0,req);
+    if (cause == Verify) {
+      OwnerFiber owner;
+      f.b->resume(s,owner);
+      CHECK(s.phase == Phase::Proposal);
+      f.b->resume(s,owner);
+      CHECK(s.phase == Phase::Verify && s.draft.end > s.pos);
+    }
+    f.b->cancel(f.t[0]);
+    fail_next_fence = cause == CancelFence;
+    auto step = f.step(0,true);
+    CHECK(step.completed.size() == 1 && bool(step.completed[0].failure) == (cause == CancelFence));
+    if (cause == ReleaseFence) {
+      fail_next_fence = true;
+      bool failed = false;
+      try { f.b->release(f.t[0]); } catch (const std::runtime_error&) { failed = true; }
+      CHECK(failed && s.failure && s.ticket.incarnation && !s.checkpoint.aligned_pos);
+    }
+    f.b->release(f.t[0]);
+    CHECK(!fail_next_fence && !s.pos && !s.fiber && s.resident.empty() && !s.immutable_pos);
+    CHECK(!s.checkpoint.aligned_pos && !s.replay_anchor.aligned_pos && f.e.inactive_.empty());
+    CHECK(f.e.kv_.shared->pages[0].map.empty());
+  }
+}
+
 void destructive_stops() {
-  enum Cause { Cancel, WriteFault, MidPrefill, Recovery };
-  for (auto cause : {Cancel, WriteFault, MidPrefill, Recovery}) {
+  enum Cause { WriteFault, MidPrefill, Recovery };
+  for (auto cause : {WriteFault, MidPrefill, Recovery}) {
     Owner f(false, true);
     auto& s = f.b->slots[0];
     auto req = f.req(512, 2);
@@ -874,14 +1017,15 @@ void destructive_stops() {
       simulated_memory = over_cap();
     } else {
       f.prefill(0, req);
-      if (cause == Cancel) f.b->cancel(f.t[0]);
-      else fail_next_launch = true;
+      fail_next_launch = true;
     }
     auto r = f.step(1, true);
-    CHECK(r.completed.size() == 1 && bool(r.completed[0].failure) == (cause != Cancel));
+    CHECK(r.completed.size() == 1 && r.completed[0].failure);
     CHECK(!fail_next_launch && !s.clean_stop && !s.pos && s.resident.empty());
+    f.b->cancel(f.t[0]);
     f.b->release(f.t[0]);
     CHECK(!s.checkpoint.aligned_pos && !s.replay_anchor.aligned_pos && !s.immutable_pos);
+    CHECK(f.e.inactive_.empty());
     CHECK(f.e.kv_.shared->pages[0].map.empty());
   }
 }
@@ -1292,6 +1436,11 @@ int main() {
     launch_recovery();
     clean_pressure_retry();
     extension_refusal();
+    clean_client_stops();
+    concurrent_client_stops();
+    cancelled_after_reload_rewind();
+    unsafe_client_stops();
+    std::puts("PASS clean client cancellation, immediate hot retry, shared and secondary archive isolation");
     destructive_stops();
     std::puts("PASS pre-launch trim, shed and bounded retry, zero-launch refusal, cached 512, extension denial, partial growth, write fault and cancellation");
     admission_faults();

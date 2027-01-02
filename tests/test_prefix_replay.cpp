@@ -19,6 +19,7 @@
 #include <optional>
 #include <stdexcept>
 #include <thread>
+#include <tuple>
 #include <unordered_set>
 #include <utility>
 #include <iomanip>
@@ -70,14 +71,21 @@ void softcap_logits(float* row, int n) {
 #include "draft.h"
 
 #define CHECK(c) do { if (!(c)) throw std::runtime_error("line " + std::to_string(__LINE__) + ": " #c); } while (0)
+#ifdef RDNA4_BATCH_REPLAY
+bool fail_next_fence = false;
+#endif
 hipError_t replay_sync(hipStream_t) {
+#ifdef RDNA4_BATCH_REPLAY
+  if (std::exchange(fail_next_fence,false)) return hipErrorLaunchFailure;
+#endif
   // Charge only the next stream wait, never the watchdog's subsequent trim.
   rdna4::replay_clock.now += std::exchange(rdna4::replay_clock.next_sync_ms, 0.0);
   return hipSuccess;
 }
 // With stub device pointers, tag each physical sliding slot by its absolute
 // input row. The staged upload width includes all rejected verification rows.
-std::array<uint16_t,rdna4::WINP> target_rows;
+// Keep the high word too, so long-context replay detects stale wraps.
+std::array<uint16_t,2*rdna4::WINP> target_rows;
 #ifdef RDNA4_BATCH_REPLAY
 int ring_copies = 0, fail_ring_copy = -1;
 std::vector<std::pair<int,int>> target_writes;
@@ -102,7 +110,10 @@ hipError_t replay_upload(void* dst, const void* src, size_t n, hipMemcpyKind kin
 #ifdef RDNA4_BATCH_REPLAY
       target_writes.emplace_back(pos, count);
 #endif
-      for (int i=pos; i<pos+count; ++i) target_rows[i % rdna4::WINP] = uint16_t(i+1);
+      for (int i=pos; i<pos+count; ++i) {
+        target_rows[i % rdna4::WINP] = uint16_t(i+1);
+        target_rows[rdna4::WINP + i % rdna4::WINP] = uint16_t((i+1) >> 16);
+      }
     }
   }
   return hipSuccess;
@@ -706,8 +717,64 @@ int run_cases() {
       auto cancel=[](int loaded,int,int,int,double) { return !loaded; };
       CHECK(f.run(a,false,1,cancel).out_ids.empty());
       const int safe = f.e.pos_;
-      CHECK(draft ? safe == 0 : safe > 0 && safe < 10000);
-      CHECK(f.run(a).cached_tokens == safe);
+      CHECK(safe > 0 && safe < 10000 && safe % 256 == 0 && f.e.target_writes_.end == safe);
+      CHECK(f.e.resident_ids_ == IDs(safe,3));
+      if (draft) {
+        CHECK(f.e.draft_writes_.end == safe + WINP);
+        f.e.cfg_.use_spec = true;
+        CHECK(f.run(IDs(safe+WIN-3,3),false,3).cached_tokens == safe);
+        CHECK(!draft_proposals && !f.e.draft_writes_.retains(f.e.pos_,WIN,WINP));
+        auto next = f.e.resident_ids_;
+        next.push_back(4);
+        CHECK(f.run(next,false,3).cached_tokens == safe+WIN-1);
+        CHECK(draft_proposals && f.e.draft_writes_.retains(f.e.pos_,WIN,WINP));
+      } else CHECK(f.run(a).cached_tokens == safe);
+    });
+    test("Pi Stop 193178 -> 193192 -> 193206", [=] {
+      // Exact token counts, including two diverging generation-header IDs.
+      // Only sliding rings and token IDs are materialized, no full planes.
+      IDs prompt(193206,3);
+      auto turn = [&](int n) {
+        IDs ids(prompt.begin(),prompt.begin()+n);
+        ids[n-2] = ids[n-1] = 4;
+        return ids;
+      };
+      auto physical = [](const Engine& e) {
+        for (int i=e.pos_-WIN; i<e.pos_; ++i) {
+          const int slot = i % WINP;
+          CHECK((target_rows[slot] | (int(target_rows[WINP+slot]) << 16)) == i+1);
+        }
+      };
+      auto replay = [&](bool stop) {
+        Fixture f(draft);
+        f.e.kv_.cap_pages = 760;
+        f.e.cfg_.context_cache_mib = 256;
+        f.e.cfg_.use_spec = draft;
+        std::fill_n(f.picks,16,2);
+        constexpr int base = 173299;
+        f.run(IDs(base,3),true);
+        const auto* old = f.e.ckpt_.slide_k.data();
+        int cached = base;
+        if (stop) for (int n : {193178,193192}) {
+          auto r = f.run(turn(n),true,9,[](int,int,int,int computed,double) { return computed < 3072; });
+          CHECK(r.out_ids.empty() && r.cached_tokens == cached);
+          // Progress reports a completed event. The final fence also covers
+          // the next 256 rows already queued by this synchronous fixture.
+          cached += 3072+256;
+          CHECK(f.e.pos_ == cached && f.e.target_writes_.end == cached);
+          CHECK(f.e.resident_ids_ == IDs(cached,3) && f.e.ckpt_.slide_k.data() == old);
+          CHECK(!draft_proposals && (!draft || f.e.draft_writes_.end == cached+WINP));
+          physical(f.e);
+        }
+        auto r = f.run(turn(193206),true,9);
+        CHECK(r.cached_tokens == cached && f.e.pos_ == 193214);
+        CHECK(f.e.ckpt_.aligned_pos == 193024 && f.e.ckpt_.valid_windows());
+        CHECK(!draft || (draft_proposals && r.spec_accepted && f.e.draft_writes_.retains(f.e.pos_,WIN,WINP)));
+        physical(f.e);
+        return std::make_tuple(r.out_ids, f.e.resident_ids_, target_rows, draft_rows);
+      };
+      auto uninterrupted = replay(false);
+      CHECK(replay(true) == uninterrupted);
     });
     test("cancel during decode then append", [=] {
       Fixture f(draft);
@@ -717,6 +784,25 @@ int run_cases() {
       a.insert(a.end(),5,1);
       a.push_back(5);
       CHECK(f.run(a).cached_tokens == 5004);
+    });
+    test("cancelled prefill checkpoint survives forced RAM eviction", [=] {
+      CacheDir dir;
+      Fixture f(draft);
+      f.disk(dir.path,256,37,2048);
+      IDs a(10000,3);
+      CHECK(f.run(a,true,1,[](int n,int,int,int,double){return !n;}).out_ids.empty());
+      const int safe = f.e.pos_;
+      CHECK(safe == 1280 && f.e.ckpt_.aligned_pos == safe && f.e.ckpt_.draft_k.empty());
+      f.run(IDs(8,5),true);
+      CHECK(f.e.inactive_.size() == 1 && !dir.tips());
+      f.e.evict_for(256ull << 20);
+      CHECK(f.e.inactive_.empty() && dir.tips() == 1);
+      std::fill(f.full.begin(),f.full.end(),0);
+      std::fill(f.slide.begin(),f.slide.end(),0);
+      a.resize(safe+1);
+      CHECK(f.run(a,true).cached_tokens == safe);
+      CHECK(f.full.front() == 37 && f.slide.back() == 38);
+      CHECK(!draft || !f.e.draft_writes_.retains(f.e.pos_,WIN,WINP));
     });
     test("10K to 100K growth, compact and shrink", [=] {
       Fixture f(draft);
@@ -1054,7 +1140,12 @@ int run_cases() {
     f.run(a,true);
     a.resize(12000,4);
     CHECK(f.run(a,true,1,[](int n,int,int cached,int,double){return n == cached;}).out_ids.empty());
-    CHECK(f.e.pos_ == 0 && f.run(a,true).cached_tokens == 4096);
+    const int kept = f.e.pos_;
+    CHECK(kept > 4101 && f.e.ckpt_.aligned_pos == 4096 && f.e.ckpt_.valid_windows());
+    CHECK(f.e.draft_writes_.end == kept+WINP);
+    // An edit outside physical slack must still recover the old snapshot.
+    a[4101] = 5;
+    CHECK(f.run(a,true).cached_tokens == 4096);
   });
   test("interrupted callback invalidates writes", [] {
     Fixture f(true);

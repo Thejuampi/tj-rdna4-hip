@@ -39,6 +39,21 @@ SwitchInit == [queue |-> <<1,2,3,4>>, leases |-> {}, done |-> {},
                epoch |-> 1, barrier |-> FALSE, bypass |-> FALSE]
 hardCap == 107374182
 Committed == [pos |-> 512, checkpoint |-> 512, anchor |-> 256, map |-> <<2,1,3>>]
+\* Owner at a client stop. The peer may share the first immutable page.
+\* The pending output and the speculative tail are outside committed IDs.
+PeerMap(kind) == CASE kind="solo" -> <<>> [] kind="cow" -> <<2,4>> [] OTHER -> <<4>>
+ClientInit(i,kind,at) ==
+  LET peer == PeerMap(kind)
+      m == i :> Committed.map @@ (1-i) :> peer
+      p == IF at="prefill" THEN 768 ELSE 513
+  IN [PageInit EXCEPT !.map=m, !.reserved=[j \in S |-> Len(m[j])],
+        !.shared=Both(IF kind="cow" THEN 1 ELSE 0),
+        !.free=Pages \ (Range(m[0]) \cup Range(m[1])),
+        !.ref=[q \in Pages |-> Cardinality({j \in S : q \in Range(m[j])})]] @@
+     [lane |-> i, kind |-> kind, at |-> at,
+      phase |-> "cancel", committed |-> p, pos |-> p, checkpoint |-> 512,
+      anchor |-> 256, high |-> IF at="prefill" THEN p ELSE p+15,
+      archive |-> 0, cached |-> 0, fault |-> FALSE]
 PressureInit == Committed @@
   [phase |-> "admit", budget |-> 6, usage |-> 3, peak |-> 0, nonlocal |-> 0,
    pair |-> FALSE, draft |-> TRUE, rechecked |-> TRUE, retries |-> 0,
@@ -109,6 +124,10 @@ TierSafe == IF mode="tier" THEN
   /\ (x.phase="done" /\ x.free>=2 => x.mapped=2)
   ELSE TRUE
 Init == \/ mode = "joined" /\ \E cow \in BOOLEAN : x = JoinedInit(cow)
+        \/ mode = "client" /\ \E i \in S, kind \in {"solo","pair","cow"},
+                                  at \in {"prefill","decode","verify","transfer"} :
+             /\ (kind # "solo" \/ i=0)
+             /\ x = ClientInit(i,kind,at)
         \/ mode = "tier" /\ \E free \in 1..6 : x = TierInit(free)
         \/ mode = "reclaim" /\ \E cold \in BOOLEAN, last \in {2,3} : x = ReclaimInit(cold,last)
         \/ mode = "window" /\ \E cow, strict \in BOOLEAN : x = WindowInit(cow, strict)
@@ -141,12 +160,46 @@ Unpin(i) == [x EXCEPT !.pins = @ \ {i}, !.pinned[i] = {}]
 
 \* BatchPages::retire/reclaim. Unsharing leaves the survivor's map and
 \* reservation intact, including its original prefix contents.
-Release(i) ==
+Unmap(i) ==
   LET held == Range(x.map[i])
       reclaim == {p \in held : x.ref[p]=1 \/ Bug="freeShared"}
-  IN [x EXCEPT !.phase[i] = "idle", !.map[i] = <<>>, !.reserved[i] = 0,
+  IN [x EXCEPT !.map[i] = <<>>, !.reserved[i] = 0,
        !.shared = Both(0), !.free = @ \cup reclaim,
        !.ref = [p \in Pages |-> IF p \in held THEN x.ref[p]-1 ELSE x.ref[p]]]
+Release(i) == [Unmap(i) EXCEPT !.phase[i]="idle"]
+
+\* abort resumes the suspended stack before release. A failed fence, a
+\* pending transfer or a speculative write can only unwind destructively.
+\* A successful archive assumes space and a valid matching host snapshot.
+Client ==
+  LET i == x.lane IN
+  \/ /\ x.phase="cancel"
+     /\ \E fenceOK \in BOOLEAN :
+       LET fault == ~fenceOK \/ x.at \in {"verify","transfer"}
+           wipe == fault \/ Bug="wipeCleanCancel"
+       IN x' = [x EXCEPT !.fault=fault, !.pos=IF wipe THEN 0 ELSE @,
+                 !.checkpoint=IF wipe THEN 0 ELSE @, !.anchor=IF wipe THEN 0 ELSE @,
+                 !.phase=IF wipe THEN "retire" ELSE IF x.kind="solo" THEN "retry" ELSE "copy"]
+  \/ /\ x.phase="copy"
+     /\ x' = [Pin(i) EXCEPT !.phase="detach"]
+  \/ /\ x.phase="detach" /\ i \in x.pins
+     /\ x' = [Unpin(i) EXCEPT !.archive=x.checkpoint, !.phase="retire"]
+  \/ /\ x.phase="retire" /\ i \notin x.pins
+     /\ x' = [Unmap(i) EXCEPT !.pos=0, !.checkpoint=0, !.anchor=0, !.phase="retry"]
+  \/ /\ x.phase="retry"
+     /\ x' = [x EXCEPT !.cached=Max(x.pos,x.archive), !.phase="done"]
+
+CleanCancelPreservesKV == IF mode="client" THEN
+  LET i == x.lane IN
+  /\ x.map[1-i]=PeerMap(x.kind)
+  /\ (~x.fault /\ x.phase \in {"retry","done"} =>
+      IF x.kind="solo" THEN
+        x.pos=x.committed /\ x.checkpoint=512 /\ x.anchor=256 /\ x.map[i]=Committed.map /\
+        x.high=(IF x.at="prefill" THEN x.pos ELSE x.pos+15)
+      ELSE x.archive=512 /\ x.map[i]= <<>> /\ x.pos=0)
+  /\ (~x.fault /\ x.phase="done" =>
+      x.cached=(IF x.kind="solo" THEN x.committed ELSE 512))
+  ELSE TRUE
 
 \* As in BatchPages::map, extend a contiguous run when possible,
 \* otherwise take the first free ID. Keep all first-page placements.
@@ -515,6 +568,7 @@ Terminal == CASE mode="joined" -> x.epoch=2
               [] OTHER -> x.phase="done"
 Work == /\ UNCHANGED mode
         /\ CASE mode="joined" -> Joined
+             [] mode="client" -> Client
              [] mode="pool" -> \E i \in S : Pool(i)
              [] mode="commit" -> Verify \/ \E i \in S :
                     Prefill(i) \/ Walk(i) \/ Inject(i) \/ Publish(i) \/ Rewind(i) \/ Cancel(i)
@@ -533,7 +587,7 @@ DrainCompletes == (IF mode \in {"switch","joined"} THEN x.barrier ELSE FALSE) ~>
 DecodeProgress == \A i \in S : (IF mode="commit" THEN x.phase[i]="walk" ELSE FALSE)
                                   ~> (IF mode="commit" THEN x.phase[i]="done" ELSE TRUE)
 
-HasPages == mode \in {"pool","joined","window"}
+HasPages == mode \in {"pool","joined","window","client"}
 NoAliasing == IF HasPages THEN
   LET h == x.shared[0] IN
   /\ x.shared = Both(h) /\ h \in 0..Min(Len(x.map[0]),Len(x.map[1]))
@@ -600,6 +654,8 @@ CleanStopPreservesKV == IF mode="pressure" THEN x.cleanStop =>
   x.anchor=Committed.anchor /\ x.map=Committed.map ELSE TRUE
 DiskAtomicity == IF mode="cache" THEN x.visible=0 \/ (x.complete /\ x.visible=x.id) ELSE TRUE
 ExceptionClean == CASE mode="commit" -> \A i \in x.cancelled : x.tag[i]= <<>> /\ x.inputs[i]=0
+                    [] mode="client" -> x.fault =>
+                         x.pos=0 /\ x.checkpoint=0 /\ x.anchor=0 /\ x.archive=0 /\ x.cached=0
                     [] mode="cache" -> x.complete \/ x.visible=0
                     [] OTHER -> TRUE
 =============================================================================

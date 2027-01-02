@@ -35,9 +35,9 @@ struct TreePolicyContext {
   int remaining; // draws left, including the miss or bonus
   double greedy_temp = 1.0;
   selector::SelectorView selector{};
-  double sel_temp = 2.0;
+  double sel_temp = 1.5;
   double sel_age_decay = 1.0;
-  double sel_temp_sampled = 3.0;
+  double sel_temp_sampled = 2.5;
 };
 
 // Scores buy verification rows only. The sampler never sees these estimates.
@@ -105,8 +105,8 @@ struct TreePolicy {
         return topk::key(scores[a], ids[a]) > topk::key(scores[b], ids[b]);
       });
       const double peak = scores[order[0]];
-      const double sel_t = greedy ? (ctx.sel_temp > 0 ? ctx.sel_temp : 2.0)
-                                  : (p.temp * (ctx.sel_temp_sampled > 0 ? ctx.sel_temp_sampled : 3.0));
+      const double sel_t = greedy ? (ctx.sel_temp > 0 ? ctx.sel_temp : 1.5)
+                                  : (p.temp * (ctx.sel_temp_sampled > 0 ? ctx.sel_temp_sampled : 2.5));
       double sum = 0;
       const int max_choices = std::min(selector::kTopK, greedy ? 15 : selector::kTopK);
       for (int j = 0; j < max_choices; ++j) {

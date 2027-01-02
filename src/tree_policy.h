@@ -42,11 +42,11 @@ struct TreePolicyContext {
 
 // Scores buy verification rows only. The sampler never sees these estimates.
 struct TreePolicy {
-  static auto query(const SuffixDraft* suffix) {
+  static auto query(const SuffixDraft* suffix, int min_match = 8) {
     // Avoid walking an unbounded chain of suffix links on degenerate runs.
     if (suffix && suffix->longest_match() > 512) suffix = nullptr;
-    return [suffix](std::span<const int> path) {
-      return suffix ? suffix->continuation_after(path, 1) : DraftProposal{};
+    return [suffix, min_match](std::span<const int> path) {
+      return suffix ? suffix->continuation_after(path, 1, min_match) : DraftProposal{};
     };
   }
 
@@ -60,7 +60,9 @@ struct TreePolicy {
     static const topk::Batch empty{};
     TreePolicyContext sctx = ctx;
     sctx.selector = sel;
-    expand<16>(out, empty, anchor, pos, sctx, query(ctx.suffix));
+    // W3 held-out greedy selector replay: 1199 vs 1179 tokens / 296 rounds.
+    const int min_match = sel.active() && ctx.sampling.temp == 0 ? 6 : 8;
+    expand<16>(out, empty, anchor, pos, sctx, query(ctx.suffix, min_match));
   }
 
   // The offline 32-node shape shares the frontier but has no nibble paths.

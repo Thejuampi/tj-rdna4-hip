@@ -1976,7 +1976,8 @@ __device__ __forceinline__ void gemm_v16_ffn(const _Float16* __restrict__ xh,
   }
 }
 
-// Verify32 uses one K256 bank with the same padded row pitch as verify16.
+// Two K128 banks. Each producer moves one half8 per token tile, swizzling
+// the low three pack bits to distribute the column reads across LDS banks.
 // Each wave owns 16 output columns. Both token tiles consume the very same
 // decoded A fragment, retaining independent, ordered FP32 WMMA chains.
 enum class V32Op { Linear, KV, Gate, Up };
@@ -1989,8 +1990,9 @@ __device__ __forceinline__ void gemm_v32(const _Float16* __restrict__ xh,
   constexpr bool per_lane = QT == 16 || QT == 17 || QT == 18 || QT == 21 || QT == 22;
   constexpr int words = QT == 23 ? 256 : IqGridLds<QT>::WORDS;
   constexpr int N16 = sb256_bytes<QT>() >> 1;
-  __shared__ alignas(16) _Float16 Xsh[32 * 264];
+  __shared__ half8 Xsh[2][32][16];
   __shared__ alignas(16) uint32_t grid[words];
+  static_assert(sizeof(Xsh) == 16384 && sizeof(grid) <= 8192);
   int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   int c = lane & 15, h = lane >> 4;
   if constexpr (QT == 23)
@@ -2016,31 +2018,61 @@ __device__ __forceinline__ void gemm_v32(const _Float16* __restrict__ xh,
   const auto* wrb = reinterpret_cast<const uint16_t*>(value ? wv : w) +
                     (int64_t)(valid ? rb : 0) * nsb * N16 * 16;
   struct Pair { float8 lo, hi; };
+  const int t = tid >> 4, col = c ^ (t & 7);
+  const int last = ffn ? nsb : stop;
+  struct Packs { half8 lo, hi; };
+  auto fetch = [&](int k) {
+    const auto* x = xh + t * K + k + c * 8;
+    return Packs{*(const half8*)x, *(const half8*)(x + 16 * K)};
+  };
+  auto publish = [&](int bank, Packs x) {
+    Xsh[bank][t][col] = x.lo;
+    Xsh[bank][t + 16][col] = x.hi;
+    pre64_lds_barrier();
+  };
+  // The barrier publishing one bank also retires readers of the other.
+  // Carry the pipeline through the FFN split, restarting only the sums.
+  if (first < last) publish(0, fetch(first * 256));
   auto partition = [&](int begin, int end) {
     Pair acc{};
     #pragma unroll 1
     for (int sb = begin; sb < end; ++sb) {
-      const auto* x = xh + warp * K + sb * 256 + lane * 8;
-      // Retire the previous readers before reusing the single bank,
-      // including at the local FFN partition boundary.
-      if (sb != first) pre64_lds_barrier();
-      #pragma unroll
-      for (int j = 0; j < 4; ++j)
-        *(uint4*)&Xsh[(warp + 8*j) * 264 + lane * 8] = *(const uint4*)(x + 8*j * K);
-      pre64_lds_barrier();
-      for_each_u_r16<QT, packed_wmma_r16<QT>, false, false, QT == 23, per_lane, per_lane>(
-          wrb + sb * N16 * 16, 0, 16, h, c, grid, [&](int u, auto wfrag) {
+      Packs next = fetch(sb * 256 + 128);
+      auto advance = [&] {
+        publish(1, next);
+        if (sb + 1 < last) next = fetch((sb + 1) * 256);
+      };
+      auto consume = [&](int u, auto wfrag) {
         half8 a = wmma_half8_r16(true, wfrag);
-        const auto* b = Xsh + c * 264 + u * 16 + h * 8;
-        acc.lo = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(*(const half8*)b, a, acc.lo);
-        acc.hi = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(*(const half8*)(b + 16 * 264), a, acc.hi);
-        if constexpr (lane_r16<QT> || QT == 13) {
+        const int bank = u >> 3, k8 = (2 * (u & 7) + h) ^ (c & 7);
+        acc.lo = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(Xsh[bank][c][k8], a, acc.lo);
+        acc.hi = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(Xsh[bank][c+16][k8], a, acc.hi);
+        if constexpr (lane_r16<QT> || QT == 13 || QT == 23) {
           if (QT == 13 || (u & 1)) asm volatile("" : "+v"(acc.lo), "+v"(acc.hi));
         }
         if constexpr (QT == 16 || QT == 17 || QT == 19 || QT == 29) {
           if (u & 1) __builtin_amdgcn_sched_barrier(0);
         }
-      }, true, masks, scale);
+      };
+      const auto* weights = wrb + sb * N16 * 16;
+      if constexpr (lane_r16<QT> || QT == 23) {
+        // These unrolled readers always emit all 16 fragments, even when
+        // passed a subrange. Switch banks inside their ordered callback.
+        for_each_u_r16<QT, packed_wmma_r16<QT>, false, false, QT == 23, per_lane, per_lane>(
+            weights, 0, 16, h, c, grid, [&](int u, auto wfrag) {
+          consume(u, wfrag);
+          if (u == 7) advance();
+        }, true, masks, scale);
+      } else {
+        auto half_block = [&](int start) {
+          for_each_u_r16<QT, packed_wmma_r16<QT>, false, false, false, per_lane, per_lane>(
+              weights, start, start + 8, h, c, grid, consume, true, masks, scale);
+        };
+        half_block(0);
+        advance();
+        half_block(8);
+      }
+      if (sb + 1 < last) publish(0, next);
     }
     return acc;
   };

@@ -383,7 +383,7 @@ void audit_isa(const Kernels& ks, const char* path, bool delta) {
     "r3_norm_pack256", "r3_add_norm_pack256", "r3_q8_kv256",
     "prefill_wmma_full_q8", "prefill_wmma_full_f16", "prefill_wmma_slide_q8", "prefill_wmma_slide_f16",
     "sample_top128_tiles", "sample_top128_rows", "sample_exp_sum", "draft_inject_kv16", "draft_inject_finish",
-    "draft_selector_hidden", "draft_top16_tiles", "draft_top16_rows"
+    "lc_attn_ver32_q8", "lc_attn_ver32_slide", "sample_exp_sum_dev", "draft_rms_bf16_layer0", "draft_selector_hidden", "draft_top16_tiles", "draft_top16_rows"
   };
   // Check the launch bound in the object independently of the host grid in replay.
   constexpr struct { Bytes name; U vgpr, lds; } original[] = {
@@ -456,7 +456,7 @@ void audit_isa(const Kernels& ks, const char* path, bool delta) {
     }
   }
   require(found == std::size(required) + std::size(paired_kernels) && gemv == 15 && pairs == 15 &&
-          mix == 14 && tiles == 15 && draft == 37 && compact == std::size(original) &&
+          mix == 14 && tiles == 15 && draft == 38 && compact == std::size(original) &&
           direct == 45 && four == 9 && fused == 6, "incomplete ISA coverage");
   std::printf("ISA: 0 global_inv in %u stages (decode, verify, prefill, sampling and fallbacks), "
               "%u GEMV, %u pairs, %u V16 full, %u direct (%u four-wave, %u fused) and %u draft kernels. "
@@ -478,7 +478,7 @@ unsigned audit(const char* path, const char* isa = nullptr, bool delta = false) 
     paired += batch;
     bool grouped = k.name == "draft_inject_kv16" || k.name == "draft_inject_finish";
     inject += grouped;
-    if (batch || grouped || k.name == "sample_exp_sum") {
+    if (batch || grouped || k.name == "sample_exp_sum" || k.name == "sample_exp_sum_dev" || k.name == "draft_selector_hidden" || k.name == "draft_rms_bf16_layer0" || k.name == "lc_attn_ver32_q8" || k.name == "lc_attn_ver32_slide") {
       std::printf("%.*s: VGPR %llu, SGPR %llu, LDS %llu B, spills 0/0, private 0 B\n",
                   int(k.name.size()), k.name.data(), k.vgpr, k.sgpr, k.group);
     }
@@ -486,7 +486,7 @@ unsigned audit(const char* path, const char* isa = nullptr, bool delta = false) 
     if (k.sgpr > sg) sg = k.sgpr;
   }
   if (!(ks.size() == 2 && (ks[0].name == "weight_delta" || ks[0].name == "weight_delta_split4"))) {
-    require(ks.size() == 351 + std::size(paired_kernels) && drafts == 37, "unexpected main or draft kernel count");
+    require(ks.size() == 355 + std::size(paired_kernels) && drafts == 38, "unexpected main or draft kernel count");
     require(paired == std::size(paired_kernels), "missing mandatory paired kernel");
     require(inject == 2, "missing mandatory draft injection kernel");
   }

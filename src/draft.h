@@ -136,7 +136,8 @@ private:
   float* d_dvraw_ = nullptr;
   float* d_part_ = nullptr; // reusable FP32 split-K partials
   size_t part_bytes_ = 0;
-  int* d_pos_ = nullptr;
+  int* d_pos_ = nullptr; // injection and BatchGpu positions
+  int* d_prop_pos_ = nullptr; // single-slot proposal, same allocation
   int* h_pos_[2] = {nullptr, nullptr};
   hipEvent_t ev_h2d_[2] = {nullptr, nullptr};
   int h2d_slot_ = 0;
@@ -145,7 +146,12 @@ private:
     int picks[15];
     float anchor[H];
   };
+  // Slot 0 is synchronous / BatchGpu staging. Async calls alternate 1 and 2.
   ProposalStaging* h_proposal_ = nullptr;
+  hipEvent_t ev_proposal_[2]{};
+  int proposal_slot_ = 0;
+  void upload_proposal(Engine& eng, int anchor_tok, int pos, ProposalStaging& host);
+  void run_selector_copy(Engine& eng);
   hipGraphExec_t graph_propose_ = nullptr;
   hipGraphExec_t graph_propose_tree_ = nullptr;
   hipGraphExec_t graph_propose_sel_ = nullptr;

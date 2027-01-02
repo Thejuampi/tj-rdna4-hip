@@ -336,10 +336,10 @@ extern "C" __global__ void draft_bf16_sum13(const float* __restrict__ part,
 // needs the FP32 result too, so emit both representations in one pass.
 using draft_bf16x4 = __bf16 __attribute__((ext_vector_type(4)));
 using draft_f32x4 = float __attribute__((ext_vector_type(4)));
-extern "C" __global__ void draft_rms_bf16(const draft_f32x4* __restrict__ x,
-                                          const draft_f32x4* __restrict__ w,
-                                          draft_f32x4* __restrict__ y,
-                                          draft_bf16x4* __restrict__ tiles, float eps) {
+template<bool Layer0>
+static __device__ __forceinline__ void draft_rms_bf16_impl(
+    const draft_f32x4* x, const draft_f32x4* __restrict__ w, draft_f32x4* __restrict__ y,
+    draft_bf16x4* __restrict__ tiles, float eps, draft_f32x4* residual) {
   int t = blockIdx.x, start = t * (H_DIM/4);
   float ss = 0;
   for (int i = threadIdx.x; i < H_DIM/4; i += 256) {
@@ -349,7 +349,10 @@ extern "C" __global__ void draft_rms_bf16(const draft_f32x4* __restrict__ x,
   __shared__ float waves[8];
   float inv = rsqrtf(raw_norm::sum(ss, waves) / float(H_DIM) + eps);
   for (int i = threadIdx.x; i < H_DIM/4; i += 256) {
-    auto v = x[start+i] * inv * w[i];
+    auto input = x[start+i];
+    // draft_sum_conv_add reads the original residual before updating it.
+    if constexpr (Layer0) if (t) residual[start+i] = input;
+    auto v = input * inv * w[i];
     asm volatile("" : "+v"(v)); // BF16 residual must start from the rounded RMS output
     y[start+i] = v;
     int dst = (i/4)*128 + (i&2)*16 + 2*t + (i&1);
@@ -357,6 +360,19 @@ extern "C" __global__ void draft_rms_bf16(const draft_f32x4* __restrict__ x,
     tiles[dst] = hi;
     tiles[dst+64] = __builtin_convertvector(v - __builtin_convertvector(hi, draft_f32x4), draft_bf16x4);
   }
+}
+
+extern "C" __global__ void draft_rms_bf16(const draft_f32x4* __restrict__ x,
+                                          const draft_f32x4* __restrict__ w,
+                                          draft_f32x4* __restrict__ y,
+                                          draft_bf16x4* __restrict__ tiles, float eps) {
+  draft_rms_bf16_impl<false>(x, w, y, tiles, eps, nullptr);
+}
+
+extern "C" __global__ void draft_rms_bf16_layer0(draft_f32x4* x0, const draft_f32x4* mask_rows,
+                                                 const draft_f32x4* w, draft_f32x4* y,
+                                                 draft_bf16x4* tiles, float eps) {
+  draft_rms_bf16_impl<true>(blockIdx.x ? mask_rows : x0, w, y, tiles, eps, x0);
 }
 
 namespace draft_fast {
@@ -769,26 +785,41 @@ draft_selector_hidden(const _Float16* __restrict__ x, const uint16_t* __restrict
                       float* __restrict__ out) {
   const int r = blockIdx.x;
   const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
-  const uint16_t* wr = w + size_t(r) * H_DIM;
-  float acc[15] = {};
-  for (int k = tid; k < H_DIM; k += 256) {
-    const float wv = __builtin_bit_cast(float, uint32_t(wr[k]) << 16);
+  static_assert(H_DIM % 256 == 0);
+  using Half8 = _Float16 __attribute__((ext_vector_type(8)));
+  using Bits8 = uint16_t __attribute__((ext_vector_type(8)));
+  const auto* wr = reinterpret_cast<const uint4*>(w + size_t(r) * H_DIM);
+  const auto* xr = reinterpret_cast<const Half8*>(x + (wave + 1) * H_DIM);
+  // One wave owns rows wave and wave+8. Keep eight independent original
+  // stride-256 FMA chains per lane so vector loads do not reassociate them.
+  float acc[2][8] = {};
+  #pragma unroll 2
+  for (int k = lane; k < H_DIM / 8; k += 32) {
+    const auto bits = __builtin_bit_cast(Bits8, wr[k]);
+    const Half8 a = xr[k];
+    const Half8 b = wave < 7 ? xr[H_DIM + k] : Half8{};
     #pragma unroll
-    for (int t = 0; t < 15; ++t) {
-      acc[t] = fmaf(wv, float(x[(t + 1) * H_DIM + k]), acc[t]);
+    for (int j = 0; j < 8; ++j) {
+      const float wv = __builtin_bit_cast(float, uint32_t(bits[j]) << 16);
+      acc[0][j] = fmaf(wv, float(a[j]), acc[0][j]);
+      acc[1][j] = fmaf(wv, float(b[j]), acc[1][j]);
     }
   }
-  __shared__ float sm[15][8];
+  // Original XOR 16,8 now crosses lanes, XOR 4,2,1 is local.
   #pragma unroll
-  for (int t = 0; t < 15; ++t) {
-    const float sum = wave32_sum_xor(acc[t]);
-    if (!lane) sm[t][wave] = sum;
-  }
-  lc::lds_barrier();
-  if (tid < 15) {
+  for (int t = 0; t < 2; ++t) {
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      acc[t][j] += __shfl_xor(acc[t][j], 2, 32);
+      acc[t][j] += __shfl_xor(acc[t][j], 1, 32);
+    }
+    #pragma unroll
+    for (int d = 4; d; d >>= 1)
+      #pragma unroll
+      for (int j = 0; j < d; ++j) acc[t][j] += acc[t][j+d];
     float s = 0.f;
     #pragma unroll
-    for (int i = 0; i < 8; ++i) s += sm[tid][i];
-    out[tid * 256 + r] = s;
+    for (int i = 0; i < 8; ++i) s += __shfl(acc[t][0], 4*i, 32);
+    if (!lane && wave + 8*t < 15) out[(wave + 8*t) * 256 + r] = s;
   }
 }

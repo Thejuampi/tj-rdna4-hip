@@ -18,6 +18,9 @@
 #include "batch_scheduler.h"
 #include "chat_template.h"
 #include "tokenizer.h"
+#ifdef RDNA4_HAS_SERVER
+#include "suffix_draft.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -961,6 +964,9 @@ ChatResult HttpServer::Impl::run_batch(SOCKET socket, BatchRequest request, cons
       guard.done = true;
       if (final->deferred_content) {
         auto delta = json::Value::object();
+#ifdef RDNA4_HAS_SERVER
+        if (auto* corpus = CrossSessionCorpus::global()) corpus->enqueue(final->content);
+#endif
         delta.set("content", std::move(final->content));
         if (!events.on_delta(delta)) return {};
       }
@@ -1188,6 +1194,10 @@ void HttpServer::Impl::handle_chat_completions(std::string_view body, const Http
       send_json_response(client, 200, result.usage);
       return;
     }
+#ifdef RDNA4_HAS_SERVER
+    if (!result.content.empty())
+      if (auto* corpus = CrossSessionCorpus::global()) corpus->enqueue(result.content);
+#endif
     const bool has_call = !result.tool_calls.empty();
     json::Value message = json::Value::object();
     if (has_call) {

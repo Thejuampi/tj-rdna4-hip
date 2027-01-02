@@ -86,15 +86,71 @@ hipError_t replay_sync(hipStream_t) {
 // input row. The staged upload width includes all rejected verification rows.
 // Keep the high word too, so long-context replay detects stale wraps.
 std::array<uint16_t,2*rdna4::WINP> target_rows;
+struct WideReplay {
+  bool copy = false;
+  int mismatch = -1, heads = 0, halves = 0, sums = 0;
+  float* logits = nullptr;
+  float* residual = nullptr;
+  std::vector<int> fallback;
+} wide_replay;
+
+// Check the actual launch offsets, independently of the staged readbacks.
+hipError_t wide_launch(std::string_view name, int gx, void** args) {
+  auto& w = wide_replay;
+  if (w.copy && name == "rms_norm" && gx == 32 && *static_cast<int*>(args[5]) == 1)
+    CHECK(*static_cast<float**>(args[0]) == w.residual + w.heads * 32 * rdna4::H);
+  if (w.logits && (name == "sample_top128_tiles" || name == "sample_exp_sum"))
+    CHECK(*static_cast<float**>(args[0]) == w.logits + w.halves * 16 * rdna4::VOCAB);
+  return hipSuccess;
+}
 #ifdef RDNA4_BATCH_REPLAY
 int ring_copies = 0, fail_ring_copy = -1;
 std::vector<std::pair<int,int>> target_writes;
 #endif
 hipError_t replay_upload(void* dst, const void* src, size_t n, hipMemcpyKind kind) {
   static int pos;
+  auto& w = wide_replay;
+  if (kind == hipMemcpyDeviceToHost && w.copy && n == 32 * sizeof(int)) {
+    for (int i = 0; i < 32; ++i) {
+      const int row = 32 * w.heads + i;
+      static_cast<int*>(dst)[i] = row == w.mismatch ? 300 : row + 2;
+    }
+    ++w.heads;
+  }
+  if (kind == hipMemcpyDeviceToHost && w.logits) {
+    if (n == sizeof(rdna4::topk::Batch)) {
+      auto& batch = *static_cast<rdna4::topk::Batch*>(dst);
+      for (int i = 0; i < 16; ++i) {
+        const int row = 16 * w.halves + i;
+        const int id = row == w.mismatch ? 40 : row + 2;
+        for (int j = 0; j < 128; ++j) batch.row[i].store(j, {j ? -60.f : 60.f, id+j});
+        // Force a late full-row read on each side of the half boundary.
+        batch.row[i].excluded = row == 15 || row == 16 || row == 31 ? NAN : -60.f;
+      }
+      ++w.halves;
+    } else if (n == 16 * 4 * sizeof(float)) {
+      std::fill_n(static_cast<float*>(dst), 64, 0.25f);
+      ++w.sums;
+    } else if (n == rdna4::VOCAB * sizeof(float)) {
+      const auto row = (static_cast<const float*>(src) - w.logits) / rdna4::VOCAB;
+      CHECK(row >= 0 && row < 32);
+      if (w.halves) w.fallback.push_back(int(row));
+      auto* out = static_cast<float*>(dst);
+      std::fill_n(out, rdna4::VOCAB, -60.f);
+      out[w.halves ? row + 2 : 1] = 60.f;
+    }
+  }
 #ifdef RDNA4_BATCH_REPLAY
   if (kind == hipMemcpyDeviceToDevice) {
     CHECK(dst && src && dst != src);
+    if (w.copy) {
+      constexpr size_t stride = 5 * rdna4::H * sizeof(float);
+      CHECK(n && n <= 16 * stride && n % stride == 0);
+      const auto offset = static_cast<const char*>(src) - static_cast<char*>(dst);
+      CHECK(offset >= 32 * stride && offset % (16 * stride) == 0 && offset+n <= 256 * stride);
+      std::memcpy(dst, src, n);
+      return hipSuccess;
+    }
     CHECK(n == 2 * rdna4::disk_kv::slide_words || n == 2 * rdna4::disk_kv::draft_words);
     if (++ring_copies == fail_ring_copy) return hipErrorOutOfMemory;
     std::memcpy(dst, src, n);
@@ -206,13 +262,13 @@ hipError_t replay_launch() {
 #define hipGraphInstantiate(...) hipSuccess
 #define hipGraphExecDestroy(...) hipSuccess
 #define hipGraphLaunch(...) hipSuccess
-#define hipModuleLaunchKernel(...) REPLAY_NOOP(hipModuleLaunchKernel(__VA_ARGS__))
+#define hipModuleLaunchKernel(...) ((void)sizeof(hipModuleLaunchKernel(__VA_ARGS__)), wide_launch(name, gx, args))
 #endif
 #define hipMemsetAsync(...) hipSuccess
 #define hipMemcpyAsync(dst,src,n,kind,stream) replay_upload(dst,src,n,kind)
 #define hipModuleGetFunction(...) hipSuccess
 #define hipModuleUnload(...) hipSuccess
-#define hipHostMalloc(...) hipErrorOutOfMemory // This fixture only stages greedy picks.
+#define hipHostMalloc(...) hipErrorOutOfMemory // Pinned buffers must be supplied by the fixture.
 #define hipHostFree(...) hipSuccess
 #define hipStreamDestroy(...) hipSuccess
 #define hipStreamSynchronize replay_sync
@@ -253,7 +309,8 @@ bool DFlashDraft::load(Engine&,const std::string& path,std::string*) {
   return true;
 }
 void DFlashDraft::inject(Engine&,int p,int n,int feature_row) {
-  CHECK(feature_row == 0 || (feature_row == 16 && n <= 16));
+  CHECK(feature_row == 0 || (feature_row > 0 && feature_row % 16 == 0 &&
+                             n > 0 && n <= 16 && feature_row + n <= 256));
   if (interrupt_tail && feature_row) throw std::runtime_error("interrupted second injection");
   injections.push_back({p,n,feature_row});
   for (int i=p; i<p+n; ++i) draft_rows[i % WINP] = i;
@@ -299,6 +356,7 @@ struct Fixture {
   std::vector<uint8_t> full, slide;
   Engine e;
   Fixture(bool draft = false) {
+    wide_replay = {};
     target_rows.fill(0);
     replay_clock = {};
     simulated_memory = {};
@@ -421,6 +479,107 @@ int run_cases() {
     try { body(); ++passed; }
     catch (const std::exception& e) { ++failed; std::fprintf(stderr,"FAIL %s: %s\n",name,e.what()); }
   };
+  auto copy_prompt = [](int p, int span) {
+    IDs prompt(p, 60);
+    for (int i = 0; i < 31; ++i) prompt[100+i] = prompt[p-31+i] = 260+i;
+    for (int i = 1; i <= span; ++i) prompt[130+i] = i;
+    return prompt;
+  };
+  for (int miss : {5, -1}) test("sampled verify32 lazy halves and absolute fallback", [=] {
+    Fixture f(true);
+    f.wide();
+    topk::Batch compact{};
+    float sums[64]{};
+    std::vector<float> logits(32 * VOCAB);
+    f.e.h_top128_ = &compact;
+    f.e.h_exp_parts_ = sums;
+    f.e.d_logits_batch_ = wide_replay.logits = logits.data();
+    wide_replay.mismatch = miss;
+    GenRequest req;
+    req.prompt_ids = copy_prompt(4088, 32);
+    req.max_new = 33;
+    req.sampler.temp = 0.7;
+    req.sampler.top_p = 0.95;
+    req.sampler.has_seed = true;
+    int emitted = 0;
+    req.on_token = [&](int id) {
+      ++emitted;
+      if (emitted == 1) injections.clear();
+      if (emitted <= 17) CHECK(wide_replay.halves <= 1);
+      return id != 40;
+    };
+    auto gen = f.e.generate(req);
+    const int count = miss < 0 ? 32 : miss+1;
+    CHECK(gen.out_ids.size() == size_t(1+count));
+    for (int i = 0; i <= count; ++i) CHECK(gen.out_ids[i] == (i == count && miss >= 0 ? 40 : i+1));
+    CHECK(wide_replay.halves == (miss < 0 ? 2 : 1) && wide_replay.sums == wide_replay.halves);
+    CHECK(wide_replay.fallback == (miss < 0 ? IDs{15,16,31} : IDs{}));
+    CHECK(f.e.target_writes_.end == 4088+32 && f.e.draft_writes_.end == 4088+count);
+    CHECK(f.e.pos_ == 4088+count && f.e.resident_ids_.back() == count);
+    CHECK(injections.size() == size_t((count+15)/16));
+  });
+  struct CopySetting {
+    char* old = nullptr;
+    CopySetting() { _dupenv_s(&old, nullptr, "TJ_COPY_VERIFY"); }
+    ~CopySetting() { _putenv_s("TJ_COPY_VERIFY", old ? old : ""); std::free(old); }
+  };
+  auto replay_copy = [=](int active, int miss, int cancel, bool disabled = false) {
+    CopySetting saved;
+    CHECK(_putenv_s("TJ_COPY_VERIFY", disabled ? "0" : "1") == 0);
+    Fixture f(true);
+    f.wide();
+    f.embedding.resize(320 * H);
+    f.e.weights_.embed.bf16 = f.embedding.data();
+    const bool snapshot = active == 256 && (miss == 65 || (miss < 0 && !cancel));
+    const int p = snapshot ? 4088 : 2*WINP-8;
+    if (snapshot) f.e.cfg_.context_cache_mib = 384;
+    IDs prompt = copy_prompt(p, active);
+    const int width = disabled ? 32 : active <= 64 ? 64 : active <= 128 ? 128 : 256;
+    const int n = cancel ? cancel : miss >= 0 ? miss+1 : active;
+    int emitted = 0;
+    auto gen = f.run(prompt, snapshot, active+1, {}, [&](int id) {
+      if (++emitted == 1) {
+        injections.clear();
+        wide_replay.copy = true;
+        wide_replay.mismatch = miss;
+        wide_replay.residual = f.e.d_x_;
+      }
+      if (emitted > n+1) {
+        // A real mismatch returned to the next round without a callback stop.
+        CHECK(miss >= 0 && f.e.pos_ == p+n);
+        return false;
+      }
+      CHECK(id == (miss >= 0 && emitted == n+1 ? 300 : emitted));
+      return !cancel || emitted < cancel+1;
+    });
+    CHECK(emitted == 1+n+(miss >= 0) && gen.out_ids.size() == size_t(emitted));
+    CHECK(wide_replay.heads == (n+31)/32);
+    CHECK(f.e.target_writes_.end == p+width && f.e.target_writes_.retains(p,WIN,WINP));
+    CHECK(f.e.pos_ == p+n+(miss >= 0));
+    CHECK(injections.size() == size_t((n+15)/16 + (miss >= 0)));
+    for (int off = 0; off < n; off += 16)
+      CHECK((injections[off/16] == std::array<int,3>{p+off,std::min(16,n-off),off}));
+    if (miss < 0) CHECK(f.e.draft_writes_.end == p+n && gen.spec_accepted == n-1);
+    for (int i = p-WIN; i < p+width; ++i) CHECK(target_rows[i%WINP] == i+1);
+    if (snapshot) {
+      CHECK(f.e.ckpt_.aligned_pos == 4096 && !f.e.ckpt_.draft_k.empty());
+      CHECK(f.e.ckpt_.prefix_ids.back() == 8);
+    }
+    if (width == 256) {
+      CHECK(!f.e.target_writes_.retains(p-1, WIN, WINP));
+      CHECK(target_rows[(p-1-WIN)%WINP] != p-WIN);
+    }
+    wide_replay = {};
+    prompt.push_back(59);
+    CHECK(f.run(prompt).cached_tokens == p);
+  };
+  for (int active : {49,64,97,128,193,256})
+    test("CopyVerify padded or full hit", [=] { replay_copy(active,-1,0); });
+  for (int row : {0,1,17,31,32,63,65,127,223})
+    test("CopyVerify early mismatch and rewind", [=] { replay_copy(256,row,0); });
+  for (int count : {1,32,33,81,255})
+    test("CopyVerify clean callback cancellation", [=] { replay_copy(256,-1,count); });
+  test("TJ_COPY_VERIFY=0 keeps verify32", [=] { replay_copy(256,-1,32,true); });
   test("verify32 commits, DFlash tail, checkpoint and rewind", [] {
     for (int c = 1; c <= 32; ++c) {
       Fixture f(true);

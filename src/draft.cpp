@@ -380,14 +380,16 @@ bool DFlashDraft::load(Engine& eng, const std::string& path, std::string* err) {
   static_assert(4 * INTER >= 8 * H && 4 * INTER >= 26 * 1024);
   part_bytes_ = (gguf ? std::max(4 * 16 * INTER, 4 * maxt_ * 1024) : 39 * 16 * H) * sizeof(float);
   d_part_ = borrow ? eng.d_part_ : static_cast<float*>(galloc(part_bytes_, gpu_allocs_));
-  d_pos_ = static_cast<int*>(galloc(16, gpu_allocs_));
+  d_pos_ = static_cast<int*>(galloc(4 * sizeof(int), gpu_allocs_));
+  d_prop_pos_ = d_pos_ + 2; // first two words reserved for BatchGpu
 
   for (int s = 0; s < 2; s++) {
     CK_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_pos_[s]), sizeof(int), hipHostMallocDefault));
     CK_HIP(hipEventCreateWithFlags(&ev_h2d_[s], hipEventDisableTiming));
     CK_HIP(hipEventRecord(ev_h2d_[s], eng.stream()));
+    CK_HIP(hipEventCreateWithFlags(&ev_proposal_[s], hipEventDisableTiming));
   }
-  CK_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_proposal_), sizeof(ProposalStaging), hipHostMallocDefault));
+  CK_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_proposal_), 3 * sizeof(ProposalStaging), hipHostMallocDefault));
   if (d_sel_hidden_) {
     CK_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_selector_), sizeof(selector::SelectorBatch), hipHostMallocDefault));
   }
@@ -453,6 +455,7 @@ void DFlashDraft::free_all() {
   gpu_allocs_.clear();
   for (int s = 0; s < 2; s++) {
     if (ev_h2d_[s]) { (void)hipEventDestroy(ev_h2d_[s]); ev_h2d_[s] = nullptr; }
+    if (ev_proposal_[s]) { (void)hipEventDestroy(ev_proposal_[s]); ev_proposal_[s] = nullptr; }
     if (h_pos_[s]) { (void)hipHostFree(h_pos_[s]); h_pos_[s] = nullptr; }
   }
   if (h_proposal_) { (void)hipHostFree(h_proposal_); h_proposal_ = nullptr; }
@@ -464,6 +467,7 @@ void DFlashDraft::free_all() {
   d_sel_hidden_ = nullptr;
   d_feats_ = nullptr;
   d_denc_ = d_dencn_ = nullptr;
+  d_pos_ = d_prop_pos_ = nullptr;
   d_half_ = nullptr;
   d_part_ = nullptr;
   part_bytes_ = 0;
@@ -643,6 +647,7 @@ void DFlashDraft::run_propose_selector_body(Engine& eng, const SlotDeviceView* s
 }
 
 void DFlashDraft::run_propose_head(Engine& eng, ProposeHead head_mode, const SlotDeviceView* slot) {
+  int* pos = slot ? d_pos_ : d_prop_pos_;
   auto keys = slot ? slot->draft_k : kvK_;
   auto values = slot ? slot->draft_v : kvV_;
   const bool gguf = fc_.format == DraftLinear::Q4_K;
@@ -654,11 +659,16 @@ void DFlashDraft::run_propose_head(Engine& eng, ProposeHead head_mode, const Slo
   int conv_grid = (16 * H + 255) / 256;
   int side0 = 0, side1 = 1, h32 = 32, h8 = 8, n_xh = 16 * H, n_act = 16 * INTER;
 
-  auto conv_in = [&](float* norm, const DraftLinear& proj, float* base) {
+  auto conv_in = [&](float* norm, const DraftLinear& proj, float* base, bool direct_mask = false) {
     if (gguf) {
       float eps = RMS_EPS;
-      void* ar[] = {&d_dx_, &norm, &d_du_, &d_half_, &eps};
-      eng.launch_kernel("draft_rms_bf16", 16, 1, 1, 256, ar);
+      if (direct_mask) {
+        void* ar[] = {&d_dx_, &mask_rows_, &norm, &d_du_, &d_half_, &eps};
+        eng.launch_kernel("draft_rms_bf16_layer0", 16, 1, 1, 256, ar);
+      } else {
+        void* ar[] = {&d_dx_, &norm, &d_du_, &d_half_, &eps};
+        eng.launch_kernel("draft_rms_bf16", 16, 1, 1, 256, ar);
+      }
       run_gguf_linear(eng, proj, nullptr, d_dd_, 16, true);
       void* ac[] = {&d_du_, &d_dd_, &base, &d_half_};
       eng.launch_kernel("draft_conv_half", conv_grid, 1, 1, 256, ac);
@@ -689,27 +699,27 @@ void DFlashDraft::run_propose_head(Engine& eng, ProposeHead head_mode, const Slo
 
   for (int i = 0; i < 5; i++) {
     DraftLayer& L = layers_[i];
-    conv_in(L.attn_norm, L.attn_conv_proj, L.attn_conv_base);
+    conv_in(L.attn_norm, L.attn_conv_proj, L.attn_conv_base, !slot && i == 0);
     if (gguf) {
       // Same split boundaries, one grid and one ordered Q/K/V consumer.
       void* ag[] = {&d_half_, &L.q.data, &L.k.data, &L.v.data, &logits};
       eng.launch_kernel("draft_qkv16", 32*8 + 2*8*26, 1, 1, 256, ag);
-      void* af[] = {&logits, &L.attn_q_norm, &L.attn_k_norm, &invf_, &d_dq_, &keys[i], &values[i], &d_pos_};
+      void* af[] = {&logits, &L.attn_q_norm, &L.attn_k_norm, &invf_, &d_dq_, &keys[i], &values[i], &pos};
       eng.launch_kernel("draft_qkv_finish", 48, 16, 1, 128, af);
     } else {
       run_lin(eng, L.q, d_du2_, d_dq_, 16);
-      void* arq[] = {&d_dq_, &L.attn_q_norm, &invf_, &d_dq_, &d_pos_, &h32};
+      void* arq[] = {&d_dq_, &L.attn_q_norm, &invf_, &d_dq_, &pos, &h32};
       eng.launch_kernel("draft_norm_rope", 16 * 32, 1, 1, 128, arq);
       run_lin(eng, L.k, d_du2_, d_dk_, 16);
-      void* ark[] = {&d_dk_, &L.attn_k_norm, &invf_, &d_dkn_, &d_pos_, &h8};
+      void* ark[] = {&d_dk_, &L.attn_k_norm, &invf_, &d_dkn_, &pos, &h8};
       eng.launch_kernel("draft_norm_rope", 16 * 8, 1, 1, 128, ark);
-      void* ask[] = {&d_dkn_, &keys[i], &d_pos_};
+      void* ask[] = {&d_dkn_, &keys[i], &pos};
       eng.launch_kernel("draft_store", 64, 1, 1, 256, ask);
       run_lin(eng, L.v, d_du2_, d_dv_, 16);
-      void* asv[] = {&d_dv_, &values[i], &d_pos_};
+      void* asv[] = {&d_dv_, &values[i], &pos};
       eng.launch_kernel("draft_store", 64, 1, 1, 256, asv);
     }
-    void* aat[] = {&d_dq_, &keys[i], &values[i], gguf ? (void*)&d_half_ : (void*)&d_da_, &d_pos_};
+    void* aat[] = {&d_dq_, &keys[i], &values[i], gguf ? (void*)&d_half_ : (void*)&d_da_, &pos};
     eng.launch_kernel(gguf ? "draft_att_half" : "draft_att2", gguf ? 256 : 512, 1, 1, 256, aat);
     if (gguf) output_parts(L.o, d_half_);
     else run_lin(eng, L.o, d_da_, d_dout_, 16);
@@ -790,8 +800,7 @@ void DFlashDraft::run_propose_head(Engine& eng, ProposeHead head_mode, const Slo
 void DFlashDraft::ensure_graphs(Engine& eng) {
   if (graph_propose_) return;
   hipStream_t st = eng.stream();
-  int zero = 0;
-  CK_HIP(hipMemcpyAsync(d_pos_, &zero, 4, hipMemcpyHostToDevice, st));
+  CK_HIP(hipMemsetAsync(d_pos_, 0, 4 * sizeof(int), st));
   CK_HIP(hipMemcpyAsync(d_dx_, mask_rows_, 16 * H * sizeof(float), hipMemcpyDeviceToDevice, st));
   CK_HIP(hipStreamSynchronize(st));
 
@@ -812,7 +821,7 @@ void DFlashDraft::ensure_graphs(Engine& eng) {
   if (maxt_ > 16) graph_inject_max_ = capture_draft(st, [&]() { run_inject_body(eng, maxt_); });
   graph_propose_ = capture_draft(st, [&]() { run_propose_body(eng); });
   if (d_sel_hidden_ && fast_head(eng)) {
-    graph_propose_sel_ = capture_draft(st, [&]() { run_propose_selector_body(eng); });
+    graph_propose_sel_ = capture_draft(st, [&]() { run_selector_copy(eng); });
   }
 }
 
@@ -837,15 +846,24 @@ void DFlashDraft::inject(Engine& eng, int p0, int T, int feature_row) {
   else run_inject_body(eng, T);
 }
 
+void DFlashDraft::upload_proposal(Engine& eng, int anchor_tok, int pos, ProposalStaging& host) {
+  hipStream_t st = eng.stream();
+  eng.weights().embed.embed_rows(&anchor_tok, 1, host.anchor);
+  host.pos = pos;
+  CK_HIP(hipMemcpyAsync(d_prop_pos_, &host.pos, sizeof(int), hipMemcpyHostToDevice, st));
+  CK_HIP(hipMemcpyAsync(d_dx_, host.anchor, sizeof(host.anchor), hipMemcpyHostToDevice, st));
+  if (fc_.format != DraftLinear::Q4_K)
+    CK_HIP(hipMemcpyAsync(d_dx_ + H, mask_rows_ + H, 15 * H * sizeof(float), hipMemcpyDeviceToDevice, st));
+}
+
 void DFlashDraft::propose_async(Engine& eng, int anchor_tok, int pos) {
   hipStream_t st = eng.stream();
-  // Dedicated pinned staging is safe to reuse after the previous result copy.
-  // This lets us enqueue behind an in-flight injection without waiting on it.
-  eng.weights().embed.embed_rows(&anchor_tok, 1, h_proposal_->anchor);
-  h_proposal_->pos = pos;
-  CK_HIP(hipMemcpyAsync(d_pos_, &h_proposal_->pos, sizeof(int), hipMemcpyHostToDevice, st));
-  CK_HIP(hipMemcpyAsync(d_dx_, h_proposal_->anchor, H * sizeof(float), hipMemcpyHostToDevice, st));
-  CK_HIP(hipMemcpyAsync(d_dx_ + H, mask_rows_ + H, (size_t)15 * H * 4, hipMemcpyDeviceToDevice, st));
+  const int slot = proposal_slot_;
+  proposal_slot_ ^= 1;
+  // Only wait on reuse of this staging slot, never on injection or compute.
+  CK_HIP(hipEventSynchronize(ev_proposal_[slot]));
+  upload_proposal(eng, anchor_tok, pos, h_proposal_[1 + slot]);
+  CK_HIP(hipEventRecord(ev_proposal_[slot], st));
   if (graph_propose_) CK_HIP(hipGraphLaunch(graph_propose_, st));
   else run_propose_body(eng);
 }
@@ -863,17 +881,17 @@ void DFlashDraft::propose(Engine& eng, int anchor_tok, int pos, int out15[15]) {
   std::memcpy(out15, h_proposal_->picks, 15 * sizeof(int));
 }
 
+void DFlashDraft::run_selector_copy(Engine& eng) {
+  run_propose_selector_body(eng);
+  CK_HIP(hipMemcpyAsync(h_selector_, selector_output(d_part_), sizeof(*h_selector_),
+                        hipMemcpyDeviceToHost, eng.stream()));
+}
+
 const selector::SelectorBatch* DFlashDraft::propose_selector(Engine& eng, int anchor_tok, int pos) {
   hipStream_t st = eng.stream();
-  eng.weights().embed.embed_rows(&anchor_tok, 1, h_proposal_->anchor);
-  h_proposal_->pos = pos;
-  CK_HIP(hipMemcpyAsync(d_pos_, &h_proposal_->pos, sizeof(int), hipMemcpyHostToDevice, st));
-  CK_HIP(hipMemcpyAsync(d_dx_, h_proposal_->anchor, H * sizeof(float), hipMemcpyHostToDevice, st));
-  CK_HIP(hipMemcpyAsync(d_dx_ + H, mask_rows_ + H, size_t(15) * H * sizeof(float), hipMemcpyDeviceToDevice, st));
+  upload_proposal(eng, anchor_tok, pos, *h_proposal_);
   if (graph_propose_sel_) CK_HIP(hipGraphLaunch(graph_propose_sel_, st));
-  else run_propose_selector_body(eng);
-  CK_HIP(hipMemcpyAsync(h_selector_, selector_output(d_part_), sizeof(selector::SelectorBatch),
-                        hipMemcpyDeviceToHost, st));
+  else run_selector_copy(eng);
   CK_HIP(hipStreamSynchronize(st));
   return h_selector_;
 }
@@ -897,11 +915,7 @@ bool DFlashDraft::propose_tree(Engine& eng, int anchor_tok, int pos, topk::Batch
     graph_propose_tree_ = capture_draft(st, body);
     tree_output_ = pinned_out;
   }
-  eng.weights().embed.embed_rows(&anchor_tok, 1, h_proposal_->anchor);
-  h_proposal_->pos = pos;
-  CK_HIP(hipMemcpyAsync(d_pos_, &h_proposal_->pos, sizeof(int), hipMemcpyHostToDevice, st));
-  CK_HIP(hipMemcpyAsync(d_dx_, h_proposal_->anchor, H * sizeof(float), hipMemcpyHostToDevice, st));
-  CK_HIP(hipMemcpyAsync(d_dx_ + H, mask_rows_ + H, 15 * H * sizeof(float), hipMemcpyDeviceToDevice, st));
+  upload_proposal(eng, anchor_tok, pos, *h_proposal_);
   if (eng.config().use_graphs) CK_HIP(hipGraphLaunch(graph_propose_tree_, st));
   else body();
   CK_HIP(hipStreamSynchronize(st));

@@ -368,9 +368,9 @@ static __device__ __forceinline__ float softcap_dev(float x) {
   return rdna4::SOFTCAP * tanhf((x * rdna4::SOFTMULT) / rdna4::SOFTCAP);
 }
 
-extern "C" __global__ void __launch_bounds__(256)
-sample_exp_sum(const float* __restrict__ raw, const rdna4::topk::Batch* __restrict__ batch,
-               float inv_temp, float* __restrict__ out_parts) {
+static __device__ __forceinline__ void sample_exp_sum_impl(
+    const float* __restrict__ raw, const rdna4::topk::Batch* __restrict__ batch,
+    float inv_temp, float* __restrict__ out_parts) {
   using namespace rdna4;
   constexpr int kSplits = 4, kChunk = VOCAB / kSplits;
   static_assert(kChunk * kSplits == VOCAB);
@@ -408,14 +408,25 @@ sample_exp_sum(const float* __restrict__ raw, const rdna4::topk::Batch* __restri
   const float x_cut = sc_cut <= -SOFTCAP + 1e-4f ? -1e30f :
                       sc_cut >= SOFTCAP - 1e-4f ? 1e30f :
                       atanhf(sc_cut / SOFTCAP) * (SOFTCAP / SOFTMULT) - 1e-3f;
-  float acc = 0.0f;
-  for (int i = split * kChunk + tid; i < (split + 1) * kChunk; i += 256) {
-    const float x = raw[size_t(row) * VOCAB + i];
-    if (x >= x_cut) acc += expf((softcap_dev(x) - max_sc) * inv_temp);
+  // Each float4 carries four original stride-256 sums. Preserve both
+  // the scalar addition order and the descending XOR reduction tree.
+  static_assert(kChunk % 4 == 0);
+  if (tid < 64) {
+    const auto* data = reinterpret_cast<const float4*>(raw + size_t(row) * VOCAB + split * kChunk);
+    float acc[4] = {};
+    for (int i = tid; i < kChunk / 4; i += 64) {
+      const float4 v = data[i];
+      const float xs[] = {v.x, v.y, v.z, v.w};
+      #pragma unroll
+      for (int j = 0; j < 4; ++j)
+        if (xs[j] >= x_cut) acc[j] += expf((softcap_dev(xs[j]) - max_sc) * inv_temp);
+    }
+    #pragma unroll
+    for (int d = 4; d; d >>= 1)
+      #pragma unroll
+      for (int j = 0; j < 4; ++j) acc[j] += __shfl_xor(acc[j], d, 32);
+    if (!(tid & 7)) sm[tid >> 3] = (acc[0] + acc[2]) + (acc[1] + acc[3]);
   }
-  #pragma unroll
-  for (int d = 16; d; d >>= 1) acc += __shfl_xor(acc, d, 32);
-  if (!lane) sm[wave] = acc;
   lc::lds_barrier();
   if (!tid) {
     float sum = 0.0f;
@@ -423,6 +434,20 @@ sample_exp_sum(const float* __restrict__ raw, const rdna4::topk::Batch* __restri
     for (int i = 0; i < 8; ++i) sum += sm[i];
     out_parts[row * kSplits + split] = sum;
   }
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+sample_exp_sum(const float* __restrict__ raw, const rdna4::topk::Batch* __restrict__ batch,
+               float inv_temp, float* __restrict__ out_parts) {
+  sample_exp_sum_impl(raw, batch, inv_temp, out_parts);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+sample_exp_sum_dev(const float* __restrict__ raw, const rdna4::topk::Batch* __restrict__ batch,
+                   const float* __restrict__ inv_temp_ptr, float* __restrict__ out_parts) {
+  const float inv_temp = *inv_temp_ptr;
+  if (!(inv_temp > 0.0f)) return;
+  sample_exp_sum_impl(raw, batch, inv_temp, out_parts);
 }
 
 #include "../selector.h"

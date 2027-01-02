@@ -119,7 +119,20 @@ __device__ __forceinline__ void stage_tile(int tid, const PackedTile& packed,
   }
 }
 
-template<bool IsQ8, bool Verify, bool Sliding = false, bool Tree = false>
+// Stage the union once. A tile is unconditionally visible only if both
+// 16-token groups classify it as interior, even across a split-size change.
+template<bool Sliding, bool Wide>
+__device__ __forceinline__ v16::Tiles verify_tiles(int pos, int split) {
+  auto tiles = v16::tiles<Sliding>(pos, split);
+  if constexpr (Wide) {
+    const auto second = v16::tiles<Sliding>(pos + 16, split);
+    tiles.stop = second.stop;
+    tiles.interior = second.interior;
+  }
+  return tiles;
+}
+
+template<bool IsQ8, bool Verify, bool Sliding = false, bool Tree = false, bool Wide = false>
 __device__ __forceinline__ void split_k(
     const float* __restrict__ Q, const KV<IsQ8>* __restrict__ Kb,
     const KV<IsQ8>* __restrict__ Vtp, const _Float16* __restrict__ Ks,
@@ -135,7 +148,8 @@ __device__ __forceinline__ void split_k(
   constexpr bool Decode = DirectQ8 || DirectSlide;
   constexpr int ring = 2304;
   static_assert(ring % 32 == 0);
-  constexpr int T = Verify ? 16 : 1, S = Verify || Sliding ? 32 : 128;
+  static_assert(!Wide || (Shared16 && !Tree));
+  constexpr int T = Wide ? 32 : Verify ? 16 : 1, S = Verify || Sliding ? 32 : 128;
   constexpr int kstride = Verify ? HD : KV_DIM, vstride = Verify ? 32 : Sliding ? ring : PAGE_TOKENS;
   const int tid = threadIdx.x, c = tid & 15, h = (tid >> 4) & 1;
   const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
@@ -154,7 +168,7 @@ __device__ __forceinline__ void split_k(
   const int chunk = (pos + tok + S - base) / S;
   const int lo = Shared16 ? interval.lo : base + split * chunk;
   const int end = Shared16 ? interval.end : min(pos + tok + 1, lo + chunk);
-  const auto tiles = v16::tiles<Sliding>(pos, split);
+  const auto tiles = verify_tiles<Sliding, Wide>(pos, split);
   const int first = !Verify ? lo : Shared16 ? tiles.first : split * ((pos + group + S) / S);
   const int visible = pos + group + (Verify ? 8 : 1);
   const int stop = !Verify ? end : Shared16 ? tiles.stop : min(visible, (split + 1) * ((visible + S - 1) / S));
@@ -185,7 +199,9 @@ __device__ __forceinline__ void split_k(
   };
   auto prefetch = [&](int kb, int page) {
     next_page = page;
-    if constexpr (SharedQ8) load_tile(packed, tid, kb, page, kv, Kb, Vtp, Ks, Vs);
+    if constexpr (SharedQ8) {
+      if (!Wide || tid < 512) load_tile(packed, tid, kb, page, kv, Kb, Vtp, Ks, Vs);
+    }
   };
   auto tile = [&]<bool Interior>(int kb, int page) {
     const int off = kb & PAGE_MASK;
@@ -201,9 +217,11 @@ __device__ __forceinline__ void split_k(
     if constexpr (Shared16) {
       if constexpr (SharedQ8) {
         if constexpr (!Interior) prefetch(kb, page);
-        stage_tile<false>(tid, packed, nullptr, nullptr, Ksh[bank], Vsh[bank], factors[bank]);
+        if (!Wide || tid < 512)
+          stage_tile<false>(tid, packed, nullptr, nullptr, Ksh[bank], Vsh[bank], factors[bank]);
       } else {
-        stage_tile<true>(tid, packed, Ksrc, Vsrc, Ksh[bank], Vsh[bank], nullptr);
+        if (!Wide || tid < 512)
+          stage_tile<true>(tid, packed, Ksrc, Vsrc, Ksh[bank], Vsh[bank], nullptr);
       }
       if constexpr (Tree && !Interior) {
         // A logical key in this tile can live in the next physical tile.
@@ -554,6 +572,22 @@ extern "C" __global__ void __launch_bounds__(512, 8)
 lc_attn_ver16_slide(const float* Q, const _Float16* Kb, const _Float16* Vtp,
     float* pacc, float* pm, float* pl, const int* pos0p) {
   lc::split_k<false, true, true>(Q, Kb, Vtp, nullptr, nullptr, nullptr, pacc, pm, pl, pos0p);
+}
+
+// One wave per query. The first 16 waves stage KV for all 32 waves.
+// Partials are [32 splits][32 tokens][heads][HD] (m/l omit HD).
+// Supply double the ver16 scratch and pass T=32 to ver16_merge_gate.
+extern "C" __global__ void __launch_bounds__(1024, 1)
+lc_attn_ver32_q8(const float* Q, const int8_t* Kb, const int8_t* Vtp,
+    const _Float16* Ks, const _Float16* Vs,
+    const int* ptable, float* pacc, float* pm, float* pl, const int* pos0p) {
+  lc::split_k<true, true, false, false, true>(Q, Kb, Vtp, Ks, Vs, ptable, pacc, pm, pl, pos0p);
+}
+
+extern "C" __global__ void __launch_bounds__(1024, 1)
+lc_attn_ver32_slide(const float* Q, const _Float16* Kb, const _Float16* Vtp,
+    float* pacc, float* pm, float* pl, const int* pos0p) {
+  lc::split_k<false, true, true, false, true>(Q, Kb, Vtp, nullptr, nullptr, nullptr, pacc, pm, pl, pos0p);
 }
 
 extern "C" __global__ void __launch_bounds__(512, 1)

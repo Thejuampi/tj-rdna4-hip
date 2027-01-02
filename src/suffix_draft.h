@@ -2,8 +2,11 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
+#include <mutex>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace rdna4 {
@@ -33,6 +36,26 @@ struct DraftProposal {
   int support = 0;   // occurrences of the winning next token
   int total = 0;     // occurrences with a continuation
   bool has_more = false; // local source has at least 16 IDs (even if truncated)
+};
+
+// Host-only hints. Each append is a separate record. Hash hits must match
+// all six IDs in the live ring before we copy a bounded proposal.
+class CrossSessionCorpus {
+public:
+  static constexpr size_t capacity = 1u << 18;
+  static constexpr size_t gram = 6;
+  static CrossSessionCorpus* global();
+  void append(std::span<const int> tokens);
+  void enqueue(std::string_view completed);
+  DraftProposal lookup(std::span<const int> tail, const Tokenizer* tokenizer = nullptr);
+
+private:
+  std::mutex mutex_;
+  std::vector<int> ring_;
+  std::vector<uint64_t> positions_;
+  uint64_t end_ = 0;
+  std::vector<std::string> pending_;
+  size_t pending_bytes_ = 0;
 };
 
 // Snapshot of the last Engine::generate on this thread. Keep diagnostics
@@ -79,7 +102,10 @@ public:
   void append(int token);
   DraftProposal propose() const;
   // The pending anchor is already indexed. Only path is hypothetical.
-  DraftProposal continuation_after(std::span<const int> path, int limit) const;
+  DraftProposal continuation_after(std::span<const int> path, int limit, int min_match = 8) const;
+  // CopyVerify-256 accepts only long, contiguous edit or unanimous SAM runs.
+  // Return zero if fewer than 32 usable tokens fit in out.
+  int propose_copy(int* out, int max_len) const;
   // Follow a hypothetical neural prefix without adding edges or moving the live cursor.
   void extend_dflash(DraftProposal& draft) const;
   size_t reserved_bytes() const;
@@ -115,11 +141,13 @@ private:
   void advance_edit(Cursor& cursor, int token) const;
   std::string identifiers_, prefix_;
   std::array<int, 8> prefix_ids_{};
+  std::array<int, CrossSessionCorpus::gram> recent_{};
+  void seed_recent(std::span<const int> prompt);
   void prepare_text(std::span<const int> prompt);
   DraftProposal aligned() const;
 };
 
-// Latencies in ms. Priors come from v1.2.0 0K/80K/142K timings and are
+// Latencies in ms. Priors come from W4AB 0K/80K/142K timings and are
 // updated from this request's synchronized calls. No extra device events.
 class SpeculationGate {
 public:

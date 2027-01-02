@@ -1,11 +1,129 @@
 #include "suffix_draft.h"
+#include "sampler.h"
 #include "tokenizer.h"
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <string_view>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace rdna4 {
+
+CrossSessionCorpus* CrossSessionCorpus::global() {
+  static const bool enabled = [] {
+#ifdef _WIN32
+    char mode[8]{};
+    size_t len = 0;
+    if (!getenv_s(&len, mode, sizeof mode, "TJ_CROSS_SESSION_SAM") && len)
+      return std::string_view(mode) == "1";
+    MEMORYSTATUSEX mem{};
+    mem.dwLength = sizeof(mem);
+    return GlobalMemoryStatusEx(&mem) && mem.ullTotalPhys >= (16ull << 30);
+#else
+    const char* mode = std::getenv("TJ_CROSS_SESSION_SAM");
+    return mode && std::string_view(mode) == "1";
+#endif
+  }();
+  if (!enabled) return nullptr;
+  static CrossSessionCorpus corpus;
+  return &corpus;
+}
+
+namespace {
+constexpr size_t corpus_slots = 2 * CrossSessionCorpus::capacity;
+size_t corpus_slot(std::span<const int> key) {
+  uint32_t h = 2166136261u;
+  for (int id : key) h = (h ^ uint32_t(id)) * 16777619u;
+  return (h ^ (h >> 16)) & (corpus_slots - 1);
+}
+} // namespace
+
+void CrossSessionCorpus::append(std::span<const int> tokens) {
+  if (tokens.size() <= gram) return;
+  if (tokens.size() > capacity) tokens = tokens.last(capacity);
+  std::lock_guard lock(mutex_);
+  // 1 MiB of IDs and 4 MiB of absolute continuation offsets. A collision
+  // evicts an older hint. Stale offsets cannot alias after a ring wrap.
+  if (positions_.empty()) {
+    ring_.resize(capacity);
+    positions_.resize(corpus_slots);
+  }
+  auto put = [&](int id) { ring_[end_++ & (capacity - 1)] = id; };
+  put(-1);
+  size_t run = 0;
+  for (size_t i = 0; i < tokens.size(); ++i) {
+    const int id = tokens[i];
+    if (id < 0 || id >= VOCAB || is_stop_token(id)) {
+      put(-1);
+      run = 0;
+      continue;
+    }
+    if (run >= gram) positions_[corpus_slot(tokens.subspan(i-gram, gram))] = end_;
+    put(id);
+    ++run;
+  }
+}
+
+// ChatResult owns the final visible bytes, including any rewind corrections.
+// The HTTP worker cannot borrow a tokenizer from the scheduler's model lease.
+// Bound the queue and encode on the next owner-thread lookup outside the lock.
+void CrossSessionCorpus::enqueue(std::string_view completed) {
+  constexpr size_t budget = 64 * 1024;
+  if (completed.size() <= gram) return;
+  if (completed.size() > budget) completed.remove_prefix(completed.size() - budget);
+  std::lock_guard lock(mutex_);
+  if (pending_bytes_ + completed.size() > budget || pending_.size() >= 32) {
+    pending_.clear();
+    pending_bytes_ = 0;
+  }
+  pending_.emplace_back(completed);
+  pending_bytes_ += completed.size();
+}
+
+DraftProposal CrossSessionCorpus::lookup(std::span<const int> tail, const Tokenizer* tokenizer) {
+  if (tail.size() < gram) return {};
+  const auto key = tail.last(gram);
+  std::unique_lock lock(mutex_);
+  if (tokenizer && !pending_.empty()) {
+    std::vector<std::string> replies;
+    replies.swap(pending_);
+    pending_bytes_ = 0;
+    lock.unlock();
+    for (const auto& reply : replies) append(tokenizer->encode(reply));
+    lock.lock();
+  }
+  if (positions_.empty()) return {};
+  const uint64_t at = positions_[corpus_slot(key)];
+  if (at < gram || end_ - at > capacity - gram) return {};
+  auto read = [&](uint64_t pos) { return ring_[pos & (capacity - 1)]; };
+  for (size_t i = 0; i < gram; ++i) if (read(at-gram+i) != key[i]) return {};
+  DraftProposal out;
+  for (uint64_t i = at; i < end_ && out.size < kMaxDraft; ++i) {
+    const int id = read(i);
+    if (id < 0) break;
+    out.ids[out.size++] = id;
+  }
+  if (!out.size) return {};
+  out.route = DraftRoute::Suffix;
+  out.match = int(gram);
+  out.support = out.total = 1;
+  out.has_more = out.size > 15;
+  return out;
+}
+
+void SuffixDraft::seed_recent(std::span<const int> prompt) {
+  const auto tail = prompt.last(std::min(prompt.size(), recent_.size()));
+  std::copy(tail.begin(), tail.end(), recent_.end() - tail.size());
+}
 
 size_t SuffixDraft::slot(int from, int token) const {
   // Multiplicative range reduction lets us use exactly four slots per
@@ -135,6 +253,7 @@ void SuffixDraft::reset(std::span<const int> prompt, int max_new, const Tokenize
   edges_.reserve(3 * limit_);
   slots_.assign(4 * limit_, -1);
   prompt_ids_.assign(prompt.begin(), prompt.end());
+  seed_recent(prompt);
   endpoint_.reserve(2 * limit_ + 1);
   states_.push_back({0, -1, -1, 0, 0, 0});
   endpoint_.push_back(0);
@@ -204,6 +323,7 @@ bool SuffixDraft::try_extend_prompt(std::span<const int> prompt, int max_new,
   }
   peak_bytes_ = std::max(peak_bytes_, reserved_bytes());
   out = *this;
+  out.seed_recent(prompt);
   out.prompt_ids_.clear();
   out.endpoint_.clear();
   return true;
@@ -249,6 +369,8 @@ void SuffixDraft::append(int token) {
     return;
   }
   extend(token, true);
+  std::move(recent_.begin()+1, recent_.end(), recent_.begin());
+  recent_.back() = token;
   advance_edit(edit_cursor_, token);
   if (!identifiers_.empty() && generated_ < int(prefix_ids_.size())) {
     prefix_ids_[generated_] = token;
@@ -285,6 +407,12 @@ DraftProposal SuffixDraft::propose() const {
     if (out.size) return out;
   }
   const int match = longest_match();
+  if (match < 4 && states_[last_].length >= int(recent_.size())) {
+    if (auto* corpus = CrossSessionCorpus::global()) {
+      auto hint = corpus->lookup(recent_, tokenizer_);
+      if (hint.size) return hint;
+    }
+  }
   if (match < 3) return {};
 
   // link(last) represents the longest *previously* occurring suffix. Every
@@ -335,11 +463,11 @@ int SuffixDraft::follow(int v, std::span<const int> path, int& match) const {
   return v;
 }
 
-DraftProposal SuffixDraft::continuation_after(std::span<const int> path, int limit) const {
+DraftProposal SuffixDraft::continuation_after(std::span<const int> path, int limit, int min_match) const {
   if (!limit_ || !last_ || limit <= 0) return {};
   int match;
   int v = follow(path.empty() ? states_[last_].link : last_, path, match);
-  if (match < 8) return {};
+  if (match < min_match) return {};
   DraftProposal out;
   // Unanimity is structural even where online occurrence counts are
   // approximate. Stop at the first fork or terminal, including in a tail.
@@ -355,6 +483,30 @@ DraftProposal SuffixDraft::continuation_after(std::span<const int> path, int lim
   }
   out.has_more = out.size > 15;
   return out;
+}
+
+int SuffixDraft::propose_copy(int* out, int max_len) const {
+  if (!limit_ || !generated_ || !out || max_len <= kMaxDraft) return 0;
+  auto usable = [](int id) { return id >= 0 && id < VOCAB && !is_stop_token(id); };
+  int n = 0;
+  if (!edit_cursor_.gap && edit_cursor_.pos < int(edit_.size())) {
+    const int available = std::min(max_len, int(edit_.size()) - edit_cursor_.pos);
+    const int* src = edit_.data() + edit_cursor_.pos;
+    while (n < available && usable(src[n])) ++n;
+    if (n > kMaxDraft) std::copy_n(src, n, out);
+  } else if (longest_match() >= 32) {
+    // Require a proven 32-token verbatim streak before escalating past verify32
+    // so short 12..31-token citations in long prompts never pay a 256-row prefill.
+    // One outgoing edge proves unanimity even for approximate online counts.
+    int v = states_[last_].link;
+    while (n < max_len && states_[v].degree == 1) {
+      const auto& edge = edges_[states_[v].head];
+      if (!usable(edge.token)) break;
+      out[n++] = edge.token;
+      v = edge.to;
+    }
+  }
+  return n > kMaxDraft ? n : 0;
 }
 
 void SuffixDraft::extend_dflash(DraftProposal& draft) const {
@@ -628,16 +780,16 @@ DraftProposal SuffixDraft::aligned() const {
 }
 
 SpeculationGate::SpeculationGate(int context) {
-  // v1.2.0 paired timings. Keep the previous 2x depth cap beyond 142K.
+  // W4AB paired timings. Keep the previous 2x depth cap beyond 142K.
   const double k = std::clamp(context / 1024.0, 0.0, 284.0);
   auto prior = [k](double start, double middle, double end) {
     return k <= 80 ? start + (middle - start) * (k / 80)
                    : middle + (end - middle) * ((k - 80) / 62);
   };
-  decode_ms_ = prior(21.16, 22.54, 23.25);
-  verify16_ms_ = prior(22.95, 26.26, 28.23);
-  verify32_ms_ = prior(29.15, 35.38, 39.48);
-  draft_ms_ = prior(4.48, 5.19, 5.21);
+  decode_ms_ = prior(21.47, 23.21, 23.94);
+  verify16_ms_ = prior(23.31, 26.52, 28.50);
+  verify32_ms_ = prior(29.42, 35.58, 39.64);
+  draft_ms_ = prior(4.67, 5.33, 5.40);
 }
 
 SpeculationGate::Band SpeculationGate::band(const DraftProposal& draft) {

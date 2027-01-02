@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <climits>
 #include <cmath>
+#include <concepts>
 #include <cstring>
 #include <cstdlib>
 #include <exception>
@@ -536,7 +537,8 @@ size_t Engine::workspace_layout(int M, bool gguf, bool allocate) {
   // All heads run after the FFN slots die. The wide head uses both slots.
   size_t o_logits   = gguf && (size_t)M * INTER >= 16ull * VOCAB
                         ? o_m1 : reserve((size_t)16 * VOCAB * 4);
-  const size_t pos_bytes = cfg_.max_slots == 2 ? sizeof(VerifyBatch2Position) : sizeof(VerifyPosition);
+  static_assert(sizeof(VerifyPosition) + sizeof(float) <= sizeof(VerifyLanePosition));
+  const size_t pos_bytes = cfg_.max_slots == 2 ? sizeof(VerifyBatch2Position) : sizeof(VerifyLanePosition);
   size_t o_pos      = reserve(pos_bytes);
   size_t o_pid      = reserve(32 * 4);
   size_t o_pval     = reserve(32 * 4);
@@ -571,6 +573,7 @@ size_t Engine::workspace_layout(int M, bool gguf, bool allocate) {
   d_attn_l_       = reinterpret_cast<float*>(ptr(o_al));
   d_logits_batch_ = reinterpret_cast<float*>(ptr(o_logits));
   d_pos_          = reinterpret_cast<int*>(ptr(o_pos));
+  d_inv_temp_     = reinterpret_cast<float*>(ptr(o_pos + sizeof(VerifyPosition)));
   d_pick_ids_     = reinterpret_cast<int*>(ptr(o_pid));
   d_pick_vals_    = reinterpret_cast<float*>(ptr(o_pval));
 
@@ -586,6 +589,7 @@ size_t Engine::workspace_layout(int M, bool gguf, bool allocate) {
 }
 
 void Engine::free_workspace() {
+  d_inv_temp_ = nullptr;
   if (d_arena_) { (void)hipFree(d_arena_); d_arena_ = nullptr; }
   for (int s = 0; s < 2; s++) {
     if (ev_h2d_[s]) { (void)hipEventDestroy(ev_h2d_[s]); ev_h2d_[s] = nullptr; }
@@ -811,7 +815,14 @@ void Engine::embed_to_gpu(const int* ids, int T, float* d_dst) {
   record_h2d(slot);
 }
 
+hipGraphExec_t& Engine::sampled_graph(bool tree) {
+  const int lane = kv_.shared ? kv_.shared->bound : 0;
+  return tree ? graph_ver16_tree_sampled_[lane] : graph_ver16_sampled_[lane];
+}
+
 void Engine::destroy_graphs() {
+  for (auto& g : graph_ver16_sampled_) if (g) (void)hipGraphExecDestroy(std::exchange(g, nullptr));
+  for (auto& g : graph_ver16_tree_sampled_) if (g) (void)hipGraphExecDestroy(std::exchange(g, nullptr));
   if (graph_dec1_)   { (void)hipGraphExecDestroy(graph_dec1_);   graph_dec1_   = nullptr; }
   if (graph_ver16_tree_) { (void)hipGraphExecDestroy(graph_ver16_tree_); graph_ver16_tree_ = nullptr; }
   if (graph_ver32_)  { (void)hipGraphExecDestroy(graph_ver32_);  graph_ver32_  = nullptr; }
@@ -820,10 +831,11 @@ void Engine::destroy_graphs() {
   graph_kv_gen_ = UINT64_MAX;
 }
 
-void Engine::ensure_graphs(bool need_ver32, bool need_tree) {
+void Engine::ensure_graphs(bool need_ver32, bool need_tree, bool sampled_top128) {
   if (!cfg_.use_graphs) return;
   const bool current = graph_dec1_ && graph_ver16_ && graph_pre256_ && graph_kv_gen_ == kv_.generation;
-  if (current && (!need_ver32 || graph_ver32_) && (!need_tree || graph_ver16_tree_)) return;
+  if (current && (!need_ver32 || graph_ver32_) &&
+      (sampled_top128 ? sampled_graph(need_tree) != nullptr : !need_tree || graph_ver16_tree_)) return;
   if (!current) destroy_graphs();
 
   hipStream_t saved = stream_;
@@ -864,7 +876,17 @@ void Engine::ensure_graphs(bool need_ver32, bool need_tree) {
     return exec;
   };
 
-  if (need_tree && !graph_ver16_tree_)
+  if (sampled_top128 && !sampled_graph(need_tree)) {
+    ensure_top128_host(true);
+    (void)get_fn("sample_top128_tiles");
+    (void)get_fn("sample_top128_rows");
+    (void)get_fn("sample_exp_sum_dev");
+    sampled_graph(need_tree) = capture([&]() {
+      run_forward_body(16, true, need_tree);
+      run_verify_head(16, true);
+    });
+  }
+  if (need_tree && !sampled_top128 && !graph_ver16_tree_)
     graph_ver16_tree_ = capture([&]() { run_forward_body(16, true, true); run_verify_head(16); });
   if (need_ver32 && !graph_ver32_ && can_verify32())
     graph_ver32_ = capture([&]() { run_forward_body(32, true); run_verify_head(32); });
@@ -1452,9 +1474,16 @@ void Engine::run_forward_impl(int T, bool with_head, bool tree, const PairInput*
     constexpr int input_groups = HEADS + KVH + Q_DIM / (4 * HD);
     bool full = is_full_layer(li);
     int S = (T == 1 && full) ? 128 : 32;
+    const bool single_v32_attn = !Paired && wide && !tree &&
+        size_t(cfg_.max_t) * INTER >= 32ull * 32 * (Q_DIM + 2 * HEADS);
+    float* v32_acc = single_v32_attn ? d_m2_ : d_attn_acc_;
+    float* v32_m   = single_v32_attn ? v32_acc + 32 * 32 * Q_DIM : d_attn_m_;
+    float* v32_l   = single_v32_attn ? v32_m + 32 * 32 * HEADS : d_attn_l_;
     // Merge immediately, before the next group reuses the 16-query scratch.
+    // Single-slot verify32 borrows the dead d_m2_ FFN slot (16.25 <= 19.5 MiB)
+    // so all 32 queries share one KV cache pass with zero extra VRAM.
     auto verify_attention = [&](auto launch) {
-      int group = 16;
+      int group = single_v32_attn ? 32 : 16;
       for (int t = 0; t < T; t += group) {
         auto* q = d_qbuf_ + t * Q_DIM;
         const int lane = t / group;
@@ -1462,7 +1491,7 @@ void Engine::run_forward_impl(int T, bool with_head, bool tree, const PairInput*
         launch(q, pos, lane);
         auto* gate = d_gatebuf_ + t * Q_DIM;
         auto* out = d_zh_ + t * Q_DIM;
-        void* am[] = {&d_attn_acc_, &d_attn_m_, &d_attn_l_, &out, &group, &S, &gate};
+        void* am[] = {&v32_acc, &v32_m, &v32_l, &out, &group, &S, &gate};
         launch_timed(7, "ver16_merge_gate", group * HEADS, 1, 1, 128, am);
       }
     };
@@ -1495,8 +1524,10 @@ void Engine::run_forward_impl(int T, bool with_head, bool tree, const PairInput*
             ptable = pair->slots[lane].pages[fi];
             tree = (pair->tree_mask >> lane) & 1;
           }
-          void* aa[] = {&q, &kb, &vb, &ks, &vs, &ptable, &d_attn_acc_, &d_attn_m_, &d_attn_l_, &pos};
-          launch_timed(6, tree ? "tree_attn_ver16_q8" : "lc_attn_ver16_q8", KVH * S, 1, 1, 512, aa);
+          void* aa[] = {&q, &kb, &vb, &ks, &vs, &ptable, &v32_acc, &v32_m, &v32_l, &pos};
+          launch_timed(6, single_v32_attn ? "lc_attn_ver32_q8" :
+                          tree ? "tree_attn_ver16_q8" : "lc_attn_ver16_q8",
+                       KVH * S, 1, 1, single_v32_attn ? 1024 : 512, aa);
         });
       } else if (T > 16) {
         // Split count depends only on T. Graph replays read the position
@@ -1547,8 +1578,10 @@ void Engine::run_forward_impl(int T, bool with_head, bool tree, const PairInput*
             vb = pair->slots[lane].slide_v + offset;
             tree = (pair->tree_mask >> lane) & 1;
           }
-          void* aa[] = {&q, &kb, &vb, &d_attn_acc_, &d_attn_m_, &d_attn_l_, &pos};
-          launch_timed(5, tree ? "tree_attn_ver16_slide" : "lc_attn_ver16_slide", KVH * S, 1, 1, 512, aa);
+          void* aa[] = {&q, &kb, &vb, &v32_acc, &v32_m, &v32_l, &pos};
+          launch_timed(5, single_v32_attn ? "lc_attn_ver32_slide" :
+                          tree ? "tree_attn_ver16_slide" : "lc_attn_ver16_slide",
+                       KVH * S, 1, 1, single_v32_attn ? 1024 : 512, aa);
         });
       } else if (T > 16) {
         void* aa[] = {&d_qbuf_, &kb, &vb, &d_attnbuf_, &d_pos_, &T};
@@ -1733,16 +1766,21 @@ void Engine::run_head_t1(int T) {
   }
 }
 
-void Engine::run_verify_head(int T) {
+void Engine::run_verify_head(int T, bool sampled_top128, int first) {
   int hdim = H, mode1 = 1, vocab = VOCAB;
   float eps = RMS_EPS;
   // The last FFN is done. d_h_ holds the wide norm and d_logits_batch_
   // spans the contiguous d_m1_ + d_m2_ slots when can_verify32() is true.
   auto* norm = T == 32 ? d_h_ : d_xnorm_;
-  void* an[] = {&d_x_, &weights_.final_norm, &norm, &hdim, &eps, &mode1};
+  float* residual = first ? d_x_ + size_t(first) * H : d_x_;
+  void* an[] = {&residual, &weights_.final_norm, &norm, &hdim, &eps, &mode1};
   launch_timed(0, "rms_norm", T, 1, 1, 256, an);
   if (T == 32) run_gguf_linear(weights_.g_head, norm, d_logits_batch_, T, false, 9, nullptr, true);
   else run_lm_head_t16(norm);
+  if (sampled_top128) {
+    enqueue_top128(d_logits_batch_, *h_top128_, 0.0, d_inv_temp_);
+    return;
+  }
   if (weights_.is_gguf) {
     // Reuse the dead projection scratch. Sampled verification still owns
     // every FP32 logit, including the last partial 1024-column group.
@@ -1861,34 +1899,43 @@ void Engine::commit_tree(uint64_t path, int rows) {
   launch_kernel("tree_commit", 52 + (cache.features ? (5 * H) / KV_DIM : 0), 1, 1, KV_DIM, args);
 }
 
-void Engine::submit_verify(const int* ids, int pos0, int T, const VerifyPosition* layout) {
+void Engine::submit_verify(const int* ids, int pos0, int T, const VerifyPosition* layout,
+                           bool sampled_top128, double exp_temp) {
+  if (sampled_top128 && T != 16) throw std::invalid_argument("Sampled head requires verify16");
   if (layout && (T != 16 || layout->pos != pos0))
     throw std::invalid_argument("Tree layout must match the verify16 prefix");
   assert_kv_writable(pos0, T);
   guard_prefix_write(pos0);
   kv_.ensure_tokens(pos0 + T);
-  ensure_graphs(T == 32, layout != nullptr);
+  ensure_graphs(T == 32, layout != nullptr, sampled_top128);
+  if (sampled_top128 && !cfg_.use_graphs) ensure_top128_host(true);
   int slot = h2d_slot_ & 1;
   h2d_slot_ ^= 1;
   wait_h2d(slot);
   weights_.embed.embed_rows(ids, T, h_eraw_[slot]);
-  if (layout) {
-    std::memcpy(h_pos_[slot], layout, sizeof(*layout));
-    CK_HIP(hipMemcpyAsync(d_pos_, h_pos_[slot], sizeof(*layout), hipMemcpyHostToDevice, stream_));
-  } else {
+  size_t bytes = layout ? sizeof(*layout) : (T / 16) * sizeof(int);
+  if (layout) std::memcpy(h_pos_[slot], layout, bytes);
+  else {
     *h_pos_[slot] = pos0;
     if (T == 32) h_pos_[slot][1] = pos0 + 16;
-    CK_HIP(hipMemcpyAsync(d_pos_, h_pos_[slot], (T / 16) * sizeof(int), hipMemcpyHostToDevice, stream_));
   }
+  if (sampled_top128) {
+    // Both position and temperature travel in one event-protected pinned copy.
+    const float inv_temp = exp_temp > 0.0 ? float(1.0 / exp_temp) : 0.0f;
+    std::memcpy(reinterpret_cast<char*>(h_pos_[slot]) + sizeof(VerifyPosition), &inv_temp, sizeof(inv_temp));
+    bytes = sizeof(VerifyPosition) + sizeof(inv_temp);
+  }
+  CK_HIP(hipMemcpyAsync(d_pos_, h_pos_[slot], bytes, hipMemcpyHostToDevice, stream_));
   CK_HIP(hipMemcpyAsync(d_eraw_, h_eraw_[slot], (size_t)T * H * 4, hipMemcpyHostToDevice, stream_));
   record_h2d(slot);
 
-  auto graph = layout ? graph_ver16_tree_ : T == 32 ? graph_ver32_ : graph_ver16_;
+  auto graph = sampled_top128 ? sampled_graph(layout != nullptr) :
+               layout ? graph_ver16_tree_ : T == 32 ? graph_ver32_ : graph_ver16_;
   if (cfg_.use_graphs && graph) {
     CK_HIP(hipGraphLaunch(graph, stream_));
   } else {
     run_forward_body(T, true, layout != nullptr);
-    run_verify_head(T);
+    run_verify_head(T, sampled_top128);
   }
 }
 
@@ -1911,18 +1958,77 @@ void Engine::verify32(const int* ids, int pos0, int* picks, float* logits) {
   read_verify(32, picks, logits);
 }
 
-const topk::Batch* Engine::read_top128(double temp, double* out_exp_sum) {
+// Price only a long extension of a path already selected for verify32.
+// Keep the lookup dependent so this host also builds with the 31-ID SAM.
+template<class Source>
+static int copy_proposal(const Source& source, int* out, int remaining, int room) {
+  constexpr int min_copy = 48;
+  const int capacity = room >= 256 ? 256 : room >= 128 ? 128 : room >= 64 ? 64 : 0;
+  const int limit = std::min(remaining, capacity) - 1; // exclude the pending anchor
+  if (limit < min_copy) return 0;
+  if constexpr (requires { { source.propose_copy(out, limit) } -> std::convertible_to<int>; }) {
+    const int n = source.propose_copy(out, limit);
+    if (n < min_copy || n > limit) return 0;
+    const int valid = int(std::find_if(out, out + n, [](int id) {
+      return id < 0 || id >= VOCAB || is_stop_token(id);
+    }) - out);
+    if (valid >= min_copy) return valid;
+  }
+  return 0;
+}
+
+template<class Emit>
+int Engine::verify_copy(const int* ids, int width, int active, Emit emit, double& device_ms) {
+  // forward_tokens ensures KV capacity. submit_prefill checks CoW and the
+  // prefix, then leaves all residuals and teacher features live. Even a
+  // row-zero mismatch leaves at most 255 rejected rows in the target ring.
+  static_assert(WINP - WIN >= 256);
+  double start = now_ms();
+  forward_tokens(ids, width, pos_);
+  target_writes_.record(pos_ + width);
+  for (int off = 0; off < active; off += 32) {
+    int picks[32];
+    run_verify_head(32, false, off);
+    read_verify(32, picks, nullptr);
+    device_ms += now_ms() - start;
+
+    // The last pick in a group is its bonus, but also predicts the
+    // next group's anchor. Check that seam before launching another head.
+    DraftProposal group;
+    group.size = std::min(31, active - off - 1);
+    std::copy_n(ids + off + 1, group.size, group.ids.begin());
+    bool more = false;
+    const int n = commit_target_first(group, [&](int i) { return picks[i]; },
+                                     [&](int id) { return more = emit(id); });
+    if (!more || n < 32 || off + n == active || picks[31] != ids[off + n]) return off + n;
+    start = now_ms();
+  }
+  throw std::logic_error("empty copy verification");
+}
+
+static constexpr size_t exp_bytes = size_t(topk::rows) * 4 * sizeof(float);
+
+void Engine::ensure_top128_host(bool need_exp) {
   if (!h_top128_)
     CK_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_top128_), sizeof(topk::Batch), hipHostMallocDefault));
+  if (need_exp && !h_exp_parts_)
+    CK_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_exp_parts_), exp_bytes, hipHostMallocDefault));
+}
+
+const topk::Batch* Engine::read_top128(double temp, double* out_exp_sum) {
+  ensure_top128_host(temp > 0.0 && out_exp_sum);
   read_top128_into(d_logits_batch_, *h_top128_, temp, out_exp_sum);
   return h_top128_;
 }
 
 void Engine::read_top128_into(float* logits, topk::Batch& host, double temp, double* out_exp_sum) {
-  constexpr size_t exp_bytes = size_t(topk::rows) * 4 * sizeof(float);
   const bool need_exp = temp > 0.0 && out_exp_sum;
-  if (need_exp && !h_exp_parts_)
-    CK_HIP(hipHostMalloc(reinterpret_cast<void**>(&h_exp_parts_), exp_bytes, hipHostMallocDefault));
+  if (need_exp && !h_exp_parts_) ensure_top128_host(true);
+  enqueue_top128(logits, host, need_exp ? temp : 0.0, nullptr);
+  finish_top128(need_exp ? out_exp_sum : nullptr);
+}
+
+void Engine::enqueue_top128(float* logits, topk::Batch& host, double temp, float* device_inv_temp) {
   // The graph has finished with projection scratch. Leave the original logits
   // intact until the last reached row in case a mask or cutoff needs them.
   auto* parts = reinterpret_cast<topk::Entry*>(d_part_);
@@ -1932,16 +2038,22 @@ void Engine::read_top128_into(float* logits, topk::Batch& host, double temp, dou
   void* rows[] = {&parts, &out};
   launch_kernel("sample_top128_rows", 1, topk::rows, 1, topk::threads, rows);
   float* exp_dev = reinterpret_cast<float*>(out + 1);
-  if (need_exp) {
+  if (device_inv_temp) {
+    void* es[] = {&logits, &out, &device_inv_temp, &exp_dev};
+    launch_kernel("sample_exp_sum_dev", 4, topk::rows, 1, topk::threads, es);
+  } else if (temp > 0.0) {
     float inv_temp = static_cast<float>(1.0 / temp);
     void* es[] = {&logits, &out, &inv_temp, &exp_dev};
     launch_kernel("sample_exp_sum", 4, topk::rows, 1, topk::threads, es);
   }
   CK_HIP(hipMemcpyAsync(&host, out, sizeof(*out), hipMemcpyDeviceToHost, stream_));
-  if (need_exp)
+  if (device_inv_temp || temp > 0.0)
     CK_HIP(hipMemcpyAsync(h_exp_parts_, exp_dev, exp_bytes, hipMemcpyDeviceToHost, stream_));
+}
+
+void Engine::finish_top128(double* out_exp_sum) {
   CK_HIP(hipStreamSynchronize(stream_));
-  if (need_exp) {
+  if (out_exp_sum) {
     for (int r = 0; r < topk::rows; ++r) {
       const float* p = h_exp_parts_ + r * 4;
       out_exp_sum[r] = double(p[0]) + double(p[1]) + double(p[2]) + double(p[3]);
@@ -2719,6 +2831,13 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
   }
 
   const bool use_spec = cfg_.use_spec && max_new >= 3 && P + 16 < cfg_.max_ctx;
+  const bool copy_enabled = use_spec && !sampler_active && cfg_.max_t == 256 && can_verify32() && [] {
+    char* value = nullptr;
+    _dupenv_s(&value, nullptr, "TJ_COPY_VERIFY");
+    const bool enabled = !value || std::strcmp(value, "0") != 0;
+    std::free(value);
+    return enabled;
+  }();
   const bool sampled_spec = use_spec && cfg_.spec_sample != SpecSample::Off;
   const bool reject = sampled_spec && cfg_.spec_sample == SpecSample::Reject && req.sampler.temp > 0;
   const bool tree_mode = reject && weights_.is_gguf && !cfg_.draft_path.empty() && !req.sampler.has_penalties();
@@ -2884,12 +3003,19 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
   auto commit_rows = [&](int rows) {
     target_writes_.record(pos_ + rows);
     if (draft_on && !draft_disabled) {
-      auto inject = [&](int offset, int count) {
-        if constexpr (Batch) seq->inject(pos_ + offset, count, offset);
-        else draft_->inject(*this, pos_ + offset, count, offset);
-      };
-      inject(0, std::min(rows, 16));
-      if (rows > 16) inject(16, rows - 16);
+      for (int off = 0; off < rows; off += 16) {
+        const int count = std::min(16, rows - off);
+        if constexpr (Batch) {
+          // The slot adapter only binds feature offsets 0 and 16. Like
+          // DFlashDraft::inject, recycle the consumed first slice in order.
+          if (seq->gpu && off >= 32) {
+            constexpr size_t stride = 5 * H;
+            CK_HIP(hipMemcpyAsync(d_draft_feats_, d_draft_feats_ + off * stride,
+                                  count * stride * sizeof(float), hipMemcpyDeviceToDevice, stream_));
+            seq->inject(pos_ + off, count, 0);
+          } else seq->inject(pos_ + off, count, off);
+        } else draft_->inject(*this, pos_ + off, count, off);
+      }
       draft_writes_.record(pos_ + rows);
     }
   };
@@ -2953,7 +3079,7 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
       if (!live_cache && !sampled_spec && !draft_writes_.retains(pos_, WIN, draft_ring)) draft_disabled = true;
       if (req.on_rewind) req.on_rewind(keep);
 
-      // Verification may have written another 31 rows beyond the committed prefix.
+      // Verification may have written another 255 rows beyond the committed prefix.
       // If the sliding ring wrapped, resizing the token history cannot restore it.
       if (!target_writes_.retains(new_pos, WIN, WINP)) {
         int from = 0;
@@ -3017,7 +3143,12 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
     if (can_spec) {
       DraftProposal candidate = propose_local();
       spec.local_16 += candidate.has_more;
-      const bool allow_wide = !sampling && rem > 16 && can_verify32() && pos_ + 32 <= cfg_.max_ctx;
+      Sampler& live = escaping ? *escape_sampler : sampler;
+      const bool use_top128 = sampling && live.params().can_use_top128(allowed);
+      const bool local = candidate.route == DraftRoute::Edit || candidate.route == DraftRoute::Bytes ||
+                         candidate.route == DraftRoute::Suffix;
+      const bool allow_wide = (!Batch || !seq->paired) && rem > 16 && can_verify32() &&
+                              pos_ + 32 <= cfg_.max_ctx && (!sampling || (use_top128 && local));
       if (!allow_wide) candidate.size = std::min(candidate.size, 15);
       const bool draft_ready = draft_on && !draft_disabled && draft_writes_.retains(pos_, WIN, draft_ring);
       auto route = gate.choose(candidate, draft_ready, rem);
@@ -3094,7 +3225,7 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
             candidate.ids[d] = best.id;
           }
         }
-        if (allow_wide && indexed) {
+        if (!sampling && allow_wide && indexed) {
           suffix.extend_dflash(candidate);
           // A suffix from a multimodal prompt may reach an image placeholder.
           auto end = std::find_if(candidate.ids.begin() + 15, candidate.ids.begin() + candidate.size,
@@ -3137,26 +3268,50 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
       // Price only reachable rows. A neural proposal is a sunk cost here.
       const auto stop = std::find_if(candidate.ids.begin(), candidate.ids.begin() + candidate.size, is_stop_token);
       const int horizon = std::min(rem, 1 + static_cast<int>(stop - candidate.ids.begin()));
-      const int width = allow_wide ? gate.width(candidate, horizon) : 16;
+      int width = allow_wide && !use_tree && (!sampling || route != DraftRoute::DFlash)
+                      ? gate.width(candidate, horizon) : 16;
       if (!use_tree && route == DraftRoute::DFlash &&
           gate.expected_tps(candidate, horizon, true, width) <= gate.expected_tps({}, horizon))
         route = DraftRoute::None;
       if (route != DraftRoute::None) {
         candidate.size = std::min(candidate.size, width - 1);
-        int ids[32] = {anchor};
+        int ids[256];
+        ids[0] = anchor;
+        int copy_rows = 0;
+        if (copy_enabled && !sampling && !allowed && width == 32 &&
+            (route == DraftRoute::Edit || route == DraftRoute::Suffix)) {
+          int room = cfg_.max_ctx - pos_;
+          if constexpr (Batch) {
+            // The owner guarantees only 32 mapped rows at Decode.
+            // Never grow past the lane's existing grant for a copy.
+            const auto& pages = kv_.shared->pages[seq->lane];
+            room = std::min(room, int(pages.map.size()) * PAGE_TOKENS - pos_);
+          }
+          if (const int n = copy_proposal(suffix, ids + 1, rem, room)) {
+            copy_rows = 1 + n;
+            width = copy_rows <= 64 ? 64 : copy_rows <= 128 ? 128 : 256;
+            std::fill(ids + copy_rows, ids + width, 0);
+          }
+        }
         if (use_tree) std::copy_n(tree.token, 16, ids);
-        else std::copy_n(candidate.ids.begin(), candidate.size, ids + 1);
+        else if (!copy_rows) {
+          std::copy_n(candidate.ids.begin(), candidate.size, ids + 1);
+          std::fill(ids + 1 + candidate.size, ids + width, 0);
+        }
         guard_decode_growth(width);
         // Exclude first-use graph capture from the gate and watchdog timings.
         if constexpr (Batch) {
           seq->width = width;
           seq->tree = use_tree;
           seq->position = use_tree ? tree.layout : linear_position(pos_);
-          std::copy_n(ids, width, seq->ids);
+          if (!copy_rows) std::copy_n(ids, width, seq->ids);
           seq->yield(Phase::Verify);
-        } else if (width == 32 || use_tree) ensure_graphs(width == 32, use_tree);
+        }
+        const bool paired = Batch && seq->paired;
+        const bool sampled_graph_head = width == 16 && !paired && use_top128 && cfg_.use_graphs && cap_stream_;
+        if (sampled_graph_head) ensure_graphs(false, use_tree, true);
+        else if (!Batch && (width == 32 || use_tree)) ensure_graphs(width == 32, use_tree);
         const double t_st = now_ms();
-        Sampler& live = escaping ? *escape_sampler : sampler;
         const topk::Batch* compact = nullptr;
         float* full = nullptr;
         // Reuse the decode buffer for one reached row. Reading row zero
@@ -3171,31 +3326,38 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
           CK_HIP(hipStreamSynchronize(stream_));
           return logits_buf.data();
         };
-        const bool paired = Batch && seq->paired;
         double row_exp[16]{};
-        const double exp_temp = sampling && live.params().can_use_top128(allowed) &&
+        const double exp_temp = use_top128 &&
             live.params().top_k == 0 && live.params().top_p < 1.0 && live.params().min_p == 0.0
             ? live.params().temp : 0.0;
         if (paired) {
-          if (sampling && live.params().can_use_top128(allowed)) {
+          if (use_top128) {
             seq->gpu->read_top128(seq->lane * 16, seq->top, exp_temp, exp_temp > 0.0 ? seq->top_exp_sum : nullptr);
             compact = &seq->top;
           } else if (!sampling) std::copy_n(seq->picks, 16, picks);
         } else if (sampling) {
-          submit_verify(ids, pos_, 16, use_tree ? &tree.layout : nullptr);
-          if (live.params().can_use_top128(allowed)) compact = read_top128(exp_temp, exp_temp > 0.0 ? row_exp : nullptr);
+          if (width == 32) submit_verify(ids, pos_, 32, nullptr);
+          else submit_verify(ids, pos_, 16, use_tree ? &tree.layout : nullptr, sampled_graph_head, exp_temp);
+          double* sums = exp_temp > 0.0 ? row_exp : nullptr;
+          if (sampled_graph_head) {
+            finish_top128(sums);
+            compact = h_top128_;
+          } else if (use_top128) compact = read_top128(exp_temp, sums);
           else full = (Batch || reject) ? read_single(0) : read_logit_rows(0, 16);
         } else if (width == 32) {
           verify32(ids, pos_, picks);
         } else if (use_tree) {
           submit_verify(ids, pos_, 16, &tree.layout);
           read_verify(16, picks, nullptr);
-        } else {
+        } else if (!copy_rows) {
           verify16(ids, pos_, picks);
         }
-        target_writes_.record(pos_ + width);
-        const double verify_ms = now_ms() - t_st;
-        check_wddm_thrash(verify_ms, 68.0);
+        double verify_ms = 0;
+        if (!copy_rows) {
+          target_writes_.record(pos_ + width);
+          verify_ms = now_ms() - t_st;
+          check_wddm_thrash(verify_ms, 68.0);
+        }
         double sample_ms = 0;
         auto pick_row = [&](int row) {
           if (!sampling) return picks[row];
@@ -3205,10 +3367,18 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
           resident_ids_.push_back(ids[row]);
           if (mixed) append_history(ids[row]);
           const double start = now_ms();
-          const int next = live.sample_row(compact, row, history, allowed, [&](int r) {
+          // Linear walks only move forward. Reuse the same pinned batch
+          // and sums once row 16 is reached. d_part_ never aliases logits.
+          if (row == 16) {
+            read_top128_into(d_logits_batch_ + size_t(16) * VOCAB, *h_top128_, exp_temp,
+                             exp_temp > 0.0 ? row_exp : nullptr);
+          }
+          const int local_row = row % topk::rows;
+          const int next = live.sample_row(compact, local_row, history, allowed, [&](int r) {
+            if (width == 32) return read_single(row);
             if (Batch || reject) return full && !r ? full : read_single(r);
             return full ? full + r * VOCAB : read_logit_rows(r, 1);
-          }, -1, exp_temp > 0.0 ? (paired ? seq->top_exp_sum[row] : row_exp[row]) : -1.0);
+          }, -1, exp_temp > 0.0 ? (paired ? seq->top_exp_sum[row] : row_exp[local_row]) : -1.0);
           sample_ms += now_ms() - start;
           if (escaping) --escape_steps;
           return next;
@@ -3223,7 +3393,11 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
         };
         int committed = 0;
         bool final_match = false;
-        if (use_tree) {
+        if (copy_rows) {
+          committed = verify_copy(ids, width, copy_rows, emit, verify_ms);
+          // A healthy full prefill already exceeds the verify32 watchdog.
+          check_wddm_thrash(verify_ms, 68.0 * (width / 32));
+        } else if (use_tree) {
           const auto result = tree.walk(pick_row, emit);
           committed = result.rows;
           final_match = result.final_match;
@@ -3240,7 +3414,10 @@ GenResult Engine::generate_impl(const GenRequest& req, SequenceState* seq) {
         if constexpr (Batch) if (paired) seq->yield(Phase::Walked);
         const double inject = now_ms();
         commit_rows(committed);
-        gate.observe_verify(candidate, committed, paired ? 0.0 : verify_ms + sample_ms + (now_ms() - inject),
+        // Copy prefill latency is not a verify32 sample. Feed only the
+        // observed prefix of the original proposal to the acceptance model.
+        gate.observe_verify(candidate, copy_rows ? std::min(committed, candidate.size + 1) : committed,
+                            paired || copy_rows ? 0.0 : verify_ms + sample_ms + (now_ms() - inject),
                             Batch && seq->proposed ? 0.0 : proposal_ms);
         if (!sampling) {
           // Tree rows are in score order. Mirror the GPU gather in the

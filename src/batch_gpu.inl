@@ -56,6 +56,13 @@ inline bool target(const SlotDeviceView& s) {
   return s.slide_k && s.slide_v && std::all_of(s.pages.begin(), s.pages.end(), [](auto p){ return p; });
 }
 inline bool half(int first) { return first == 0 || first == 16; }
+
+// The two anchor uploads and positions occupy the first 2*H+2 floats.
+// Use a fixed pinned address for graph replay, independent of h2d_slot_.
+inline void* pair_readback(float* staging) {
+  static_assert(2 * sizeof(selector::SelectorBatch) <= (32 - 3) * H * sizeof(float));
+  return staging + 3*H;
+}
 } // namespace batch_detail
 
 struct BatchGpu::Cache {
@@ -161,6 +168,10 @@ void BatchGpu::refresh() {
                       "draft_bf16_conv_pair", "draft_qkv32_pair", "draft_out32_pair",
                       "draft_gate_up32_pair", "draft_head_iq4_xs_pair", "draft_pick_final_pair"})
       e.get_fn(name);
+    if (e.draft()->has_selector() && e.draft()->fast_head(e)) {
+      for (auto name : {"draft_selector_hidden", "draft_top16_tiles", "draft_top16_rows"})
+        e.get_fn(name);
+    }
     if (e.draft()->fc_.format == DraftLinear::NpzQ4) {
       for (auto name : {"gemv_q4_f32", "prep_quant_plain", "gemm_q4_i8_sk128_f32",
                         "gemm_q4_i8_r128_f32", "draft_conv", "add_into", "draft_norm_rope",
@@ -466,7 +477,7 @@ bool BatchGpu::propose_pair(const PairInput& input, int out[2][15]) {
   char mode[16]{};
   size_t size = 0;
   if (getenv_s(&size, mode, sizeof mode, "TJ_DFLASH_PROPOSE_PAIR") ||
-      (size && std::strcmp(mode, "1")) || !d || !d->ready() || !d->fast_head(e) ||
+      (size && !std::strcmp(mode, "0")) || !d || !d->ready() || !d->fast_head(e) ||
       !e.can_verify32() || d->maxt_ < 32 || !d->d_half_ || !out) return false;
   int anchors[2] = {input.ids[0], input.ids[16]};
   int pos[2] = {input.positions[0].pos, input.positions[1].pos};
@@ -493,9 +504,16 @@ bool BatchGpu::propose_pair(const PairInput& input, int out[2][15]) {
   }
   e.record_h2d(b);
   cache_->pair.run(e.cfg_.use_graphs, e.stream_, e.cap_stream_, [&] { proposal_body(input); });
-  CK_HIP(hipMemcpyAsync(e.h_pick_ids_, e.d_pick_ids_, 32*sizeof(int), hipMemcpyDeviceToHost, e.stream_));
+  if (!d->has_selector())
+    CK_HIP(hipMemcpyAsync(e.h_pick_ids_, e.d_pick_ids_, 32*sizeof(int), hipMemcpyDeviceToHost, e.stream_));
   CK_HIP(hipStreamSynchronize(e.stream_));
-  for (int s = 0; s < 2; ++s) std::memcpy(out[s], e.h_pick_ids_ + s*16 + 1, 15*sizeof(int));
+  if (d->has_selector()) {
+    selector::SelectorBatch batch[2];
+    std::memcpy(batch, batch_detail::pair_readback(e.h_eraw_[0]), sizeof(batch));
+    for (int s = 0; s < 2; ++s) d->selector_view(&batch[s]).decode_linear(anchors[s], out[s]);
+  } else {
+    for (int s = 0; s < 2; ++s) std::memcpy(out[s], e.h_pick_ids_ + s*16 + 1, 15*sizeof(int));
+  }
   return true;
 }
 
@@ -579,6 +597,29 @@ void BatchGpu::proposal_body(const PairInput& input) {
   }
   void* head[] = {&half, &e.weights_.g_head.data, &logits};
   e.launch_kernel("draft_head_iq4_xs_pair", (VOCAB+127)/128, 1, 1, 256, head);
+  if (d.has_selector()) {
+    // Both lanes share tile scratch in stream order. Keep both results
+    // past the partials and preserve logits for a subsequent tree read.
+    constexpr size_t offset = (selector::kPartials * sizeof(topk::Entry) + 15) & ~size_t(15);
+    static_assert(offset + 2*sizeof(selector::SelectorBatch) <= 8*16*INTER*sizeof(float));
+    auto* partial = reinterpret_cast<topk::Entry*>(parts);
+    auto* batch = reinterpret_cast<selector::SelectorBatch*>(reinterpret_cast<uint8_t*>(parts) + offset);
+    for (int s = 0; s < 2; ++s) {
+      auto* xh = half + s*16*H;
+      auto* hidden = &batch[s].hidden[0][0];
+      void* proj[] = {&xh, &d.d_sel_hidden_, &hidden};
+      e.launch_kernel("draft_selector_hidden", selector::kRank, 1, 1, 256, proj);
+      auto* raw = logits + (s*16 + 1)*VOCAB; // row zero is the anchor
+      void* tiles[] = {&raw, &partial};
+      e.launch_kernel("draft_top16_tiles", topk::tiles, selector::kRows, 1, topk::threads, tiles);
+      auto* top = &batch[s].top[0][0];
+      void* rows[] = {&partial, &top};
+      e.launch_kernel("draft_top16_rows", 1, selector::kRows, 1, topk::threads, rows);
+    }
+    CK_HIP(hipMemcpyAsync(batch_detail::pair_readback(e.h_eraw_[0]), batch, 2*sizeof(*batch),
+                          hipMemcpyDeviceToHost, e.stream_));
+    return;
+  }
   for (int s = 0; s < 2; ++s) {
     auto* raw = logits + s*16*VOCAB;
     constexpr int blocks_per_row = (VOCAB+1023)/1024;

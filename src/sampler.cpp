@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <charconv>
 #include <cmath>
 #include <iterator>
@@ -36,6 +37,32 @@ int read_req_int(const json::Value& req, const char* key, int def) {
     throw std::invalid_argument("Invalid Muse sampling parameters");
   }
   return static_cast<int>(v->as_int());
+}
+
+// Wide nuclei need all ranks. Stable radix passes preserve ascending ID
+// ties, including signed zero. Use the back half of the reusable ID buffer.
+void rank_scores(const float* scores, size_t n, std::vector<int>& ids) {
+  auto key = [&](int i) {
+    const float x = scores[i];
+    if (std::isnan(x)) return 0xff800000u; // same as -infinity
+    const uint32_t bits = x == 0 ? 0u : std::bit_cast<uint32_t>(x);
+    return bits >> 31 ? bits : bits ^ 0x7fffffffu;
+  };
+  ids.resize(2*n);
+  int *dst = ids.data() + n, *src = ids.data();
+  for (int shift = 0; shift < 32; shift += 8) {
+    size_t offsets[256]{};
+    auto digit = [&](int i) { return (key(i) >> shift) & 255; };
+    for (size_t i = 0; i < n; ++i) ++offsets[digit(int(i))];
+    size_t sum = 0;
+    for (auto& o : offsets) { const auto count = o; o = sum; sum += count; }
+    for (size_t i = 0; i < n; ++i) {
+      const int id = shift ? src[i] : int(i);
+      dst[offsets[digit(id)]++] = id;
+    }
+    std::swap(src, dst);
+  }
+  ids.resize(n);
 }
 
 } // namespace
@@ -135,7 +162,9 @@ int Sampler::try_top128(const topk::Batch& batch, int row, double total_exp_gpu)
   size_t cut = 0;
   if (total_exp_gpu > 0.0 && std::isfinite(total_exp_gpu) && params_.min_p == 0.0 && params_.top_k == 0) {
     // Both extremes of the GPU error interval must select the same nucleus.
-    constexpr double kGpuRelErr = 1e-3;
+    // Measured worst relative error 8.51e-6 over T=0.6..1.0. Keep the
+    // wider interval outside the calibrated range.
+    const double kGpuRelErr = params_.temp >= 0.6 && params_.temp <= 1.0 ? 5e-5 : 1e-3;
     const double total_upper = std::min(sum_w + tail_max, std::max(sum_w, total_exp_gpu * (1.0 + kGpuRelErr) + 1e-6));
     const double total_lower = std::max(sum_w, total_exp_gpu * (1.0 - kGpuRelErr) - 1e-6);
     for (size_t i = 0; i < topk::width; ++i) {
@@ -227,7 +256,10 @@ int Sampler::pick(const float* scores,
 
   // O(A) masked path without penalties: avoid copying the full 202K vocabulary.
   const bool compact_masked = allowed_ids && !has_penalties;
-  if (!compact_masked) {
+  const bool nucleus = !allowed_ids && avoid < 0 && !has_penalties && vocab > 256 &&
+                       params_.temp > 0 && params_.top_k == 0 &&
+                       params_.min_p == 0 && params_.top_p < 1;
+  if (!compact_masked && !nucleus) {
     work_.resize(static_cast<size_t>(vocab));
     for (int i = 0; i < vocab; ++i) work_[i] = score_at(i);
 
@@ -254,7 +286,7 @@ int Sampler::pick(const float* scores,
     }
   }
 
-  auto val = [&](int id) -> double { return compact_masked ? score_at(id) : work_[id]; };
+  auto val = [&](int id) -> double { return compact_masked || nucleus ? score_at(id) : work_[id]; };
 
   if (params_.temp == 0.0) {
     if (!allowed_ids) {
@@ -281,7 +313,7 @@ int Sampler::pick(const float* scores,
     return best_id;
   }
 
-  if (!allowed_ids) {
+  if (!allowed_ids && !nucleus) {
     cands.resize(static_cast<size_t>(vocab));
     std::iota(cands.begin(), cands.end(), 0);
   }
@@ -292,7 +324,50 @@ int Sampler::pick(const float* scores,
     return a < b;
   };
 
-  if (params_.top_k > 0 && static_cast<size_t>(params_.top_k) < cands.size()) {
+  if (nucleus) {
+    double peak = -std::numeric_limits<double>::infinity();
+    for (int i = 0; i < vocab; ++i) peak = std::max(peak, double(scores[i]));
+    if (!std::isfinite(peak)) {
+      for (int i = 0; i < vocab; ++i) if (score_at(i) == peak) return i;
+    }
+    const double temp = params_.temp;
+    const double prefix = peak - 12 * temp;
+    const double underflow = peak - 710 * temp;
+    double total = 0;
+    for (int i = 0; i < vocab; ++i) {
+      const double x = scores[i];
+      if (x >= prefix) cands.push_back(i);
+      if (!(x >= underflow)) continue; // includes NaNs
+      const double z = (x - peak) / temp;
+      // Once the sum reaches one, exp(-40) is below half an ulp.
+      // Earlier small terms must still be added in original ID order.
+      if (z >= -40 || total < 1) total += std::exp(z);
+    }
+    // Only ranks are filtered. If the exact nucleus extends past this
+    // prefix, restore every rank before continuing the reference walk.
+    bool ranked = cands.size() > 8192;
+    if (ranked) rank_scores(scores, vocab, cands);
+    else {
+      if (cands.size() > 256) {
+        std::nth_element(cands.begin(), cands.begin()+256, cands.end(), cmp_desc);
+        cands.resize(256);
+      }
+      std::sort(cands.begin(), cands.end(), cmp_desc);
+    }
+    double cumulative = 0;
+    for (size_t i = 0; i < 256; ++i) {
+      if (i == cands.size()) {
+        rank_scores(scores, vocab, cands);
+        ranked = true;
+      }
+      cumulative += std::exp((score_at(cands[i]) - peak) / temp) / total;
+      if (cumulative >= params_.top_p) {
+        cands.resize(i+1);
+        break;
+      }
+      if (i == 255 && !ranked) rank_scores(scores, vocab, cands);
+    }
+  } else if (params_.top_k > 0 && static_cast<size_t>(params_.top_k) < cands.size()) {
     const size_t k = static_cast<size_t>(params_.top_k);
     std::nth_element(cands.begin(), cands.begin() + static_cast<ptrdiff_t>(k), cands.end(), cmp_desc);
     cands.resize(k);
@@ -389,7 +464,10 @@ int Sampler::pick(const float* scores,
   // top_p cutoff: first index where cumsum >= top_p, inclusive (matching np.searchsorted(cumsum, top_p) + 1).
   double cum = 0.0;
   size_t cut = w.size();
-  for (size_t i = 0; i < w.size(); ++i) {
+  // The first 256 ranks used the ID-order denominator above. Repeating
+  // top-p on that already truncated prefix would change the distribution.
+  const bool already_cut = nucleus && cands.size() <= 256;
+  for (size_t i = 0; !already_cut && i < w.size(); ++i) {
     cum += w[i] / sum_w;
     if (cum >= params_.top_p) {
       cut = i + 1;

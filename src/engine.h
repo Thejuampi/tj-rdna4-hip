@@ -131,7 +131,7 @@ public:
   void upload_pos(int pos0, int slot);
   void wait_h2d(int slot);
   void record_h2d(int slot);
-  void ensure_graphs(bool need_ver32 = false, bool need_tree = false);
+  void ensure_graphs(bool need_ver32 = false, bool need_tree = false, bool sampled_top128 = false);
   void destroy_graphs();
   void profile_at(int pos0);
 
@@ -183,8 +183,15 @@ private:
   void apply_weight_delta_split4(int layer, int branch, int T, float* y, const float* part,
                                  const float* x, const _Float16* packed);
   void run_head_t1(int T);
-  void run_verify_head(int T);
-  void submit_verify(const int* ids, int pos0, int T, const VerifyPosition* layout = nullptr);
+  void run_verify_head(int T, bool sampled_top128 = false, int first = 0);
+  template<class Emit>
+  int verify_copy(const int* ids, int width, int active, Emit emit, double& device_ms);
+  void submit_verify(const int* ids, int pos0, int T, const VerifyPosition* layout = nullptr,
+                     bool sampled_top128 = false, double exp_temp = 0.0);
+  hipGraphExec_t& sampled_graph(bool tree);
+  void ensure_top128_host(bool need_exp);
+  void enqueue_top128(float* logits, topk::Batch& host, double temp, float* device_inv_temp);
+  void finish_top128(double* out_exp_sum);
   void commit_tree(uint64_t path, int rows);
   void read_verify(int T, int* picks, float* logits);
   const topk::Batch* read_top128(double temp = 0.0, double* out_exp_sum = nullptr);
@@ -232,6 +239,9 @@ private:
   bool graphs_warmed_ = false;
   hipGraphExec_t graph_dec1_ = nullptr;     // forward(1) + head(1) + argmax(1)
   hipGraphExec_t graph_ver16_tree_ = nullptr; // captured on first branched verify
+  // SequenceState swaps the ordinary handles. Index lazy sampled handles by KV binding.
+  hipGraphExec_t graph_ver16_sampled_[2]{};
+  hipGraphExec_t graph_ver16_tree_sampled_[2]{};
   hipGraphExec_t graph_ver32_ = nullptr;    // captured on first wide verify
   hipGraphExec_t graph_ver16_ = nullptr;    // forward(16) FP16 + head(16) + argmax(16)
   hipGraphExec_t graph_pre256_ = nullptr;   // forward(256)
@@ -266,6 +276,7 @@ private:
   float* d_attn_m_ = nullptr;
   float* d_attn_l_ = nullptr;
   float* d_logits_batch_ = nullptr; // 16 rows, or 32 across both FFN slots
+  float* d_inv_temp_ = nullptr;     // tail of the single-lane position upload
   int* d_pos_ = nullptr;            // one or two linear bases, or a VerifyPosition
   int* d_pick_ids_ = nullptr;       // [32]
   float* d_pick_vals_ = nullptr;    // [32]
